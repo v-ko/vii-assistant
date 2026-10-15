@@ -3,9 +3,9 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QUrl
-from PySide6.QtGui import QAction, QScreen
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap, QScreen
 from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
-from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from sivkit.loop import set_main_loop
 from sivkit.platform.qt_widgets.qt_main_loop import QtMainLoop
 
@@ -27,6 +27,7 @@ from assistant.utils.misc import get_screen_by_name
 log = logging.getLogger(__name__)
 
 QML_DIR = Path(__file__).resolve().parent.parent / "components"
+TRAY_ICON_GLYPH = "\u2164"  # ROMAN NUMERAL FIVE
 
 
 class ViiQmlApp(QApplication):
@@ -109,9 +110,7 @@ class ViiQmlApp(QApplication):
     def setup_tray_icon(self):
         self.tray_icon = QSystemTrayIcon()
         self.tray_icon.setToolTip("Desktop Screenshot Assistant")
-        self.tray_icon.setIcon(
-            self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
-        )
+        self.tray_icon.setIcon(self._glyph_icon(TRAY_ICON_GLYPH))
 
         tray_menu = QMenu()
 
@@ -126,6 +125,20 @@ class ViiQmlApp(QApplication):
         self.tray_icon.setContextMenu(tray_menu)
         self.tray_icon.activated.connect(self._on_tray_icon_activated)
         self.tray_icon.show()
+
+    def _glyph_icon(self, glyph: str, size: int = 64) -> QIcon:
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        font = QFont()
+        font.setBold(True)
+        font.setPixelSize(int(size * 0.9))
+        painter.setFont(font)
+        painter.setPen(QColor(self.palette().windowText().color()))
+        painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, glyph)
+        painter.end()
+        return QIcon(pixmap)
 
     def _on_tray_icon_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
