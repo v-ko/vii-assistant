@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import torch
+import transformers
 from PIL import Image
 from transformers import AutoProcessor, TextIteratorStreamer
 
@@ -71,7 +72,9 @@ class ModelManager:
 
                 spec = MODEL_SPECS[model_key]
                 model_id = spec["id"]
-                model_class = spec["class"]
+                # Model classes are stored as strings in the config; resolve
+                # them here, inside the inference-only loader.
+                model_class = getattr(transformers, spec["class"])
                 dtype = self._select_dtype(precision)
 
                 processor = await asyncio.to_thread(

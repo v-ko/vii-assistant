@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, cast
 
 import numpy as np
 import torch
+import transformers
 from PIL import Image
 from torch import nn
 from transformers import AutoProcessor, Qwen3VLForConditionalGeneration as QwenModel
@@ -56,7 +57,7 @@ def main() -> None:
 
     print(f"Loading processor and model from {config.model_id} ...")
     processor = AutoProcessor.from_pretrained(config.model_id)
-    modelClass = MODEL_SPECS[DEFAULT_MODEL_KEY]["class"]
+    modelClass = getattr(transformers, MODEL_SPECS[DEFAULT_MODEL_KEY]["class"])
     model = modelClass.from_pretrained(config.model_id, torch_dtype=dtype)
     model.to(device)  # type: ignore[call-arg]
     model.eval()

@@ -1,7 +1,6 @@
-from transformers import (
-    Qwen3_5ForConditionalGeneration,
-    Qwen3VLForConditionalGeneration,
-)
+# Model classes are stored as plain strings (e.g. "Qwen3VLForConditionalGeneration")
+# and resolved by the inference-only model loader.  Importing transformers here
+# would pull torch + torchvision into every desktop startup (~4.8 s measured).
 
 # Allowed (width, height) resolutions per model — populated via
 # scripts/probe_preprocessor_resolutions.py.  Keep sorted by area ascending.
@@ -42,7 +41,7 @@ _GEMMA4_RESOLUTIONS: list[tuple[int, int]] = sorted(
 MODEL_SPECS = {
     "qwen3_vl_4b": {
         "id": "Qwen/Qwen3-VL-4B-Instruct",
-        "class": Qwen3VLForConditionalGeneration,
+        "class": "Qwen3VLForConditionalGeneration",
         "display_name": "Qwen3-VL 4B",
         "vision": True,
         "allowed_resolutions": _QWEN3_VL_RESOLUTIONS,
@@ -51,7 +50,7 @@ MODEL_SPECS = {
     },
     "qwen3_vl_30b_a3b": {
         "id": "Qwen/Qwen3-VL-30B-A3B-Instruct",
-        "class": Qwen3VLForConditionalGeneration,
+        "class": "Qwen3VLForConditionalGeneration",
         "display_name": "Qwen3-VL 30B (A3B)",
         "vision": True,
         "allowed_resolutions": _QWEN3_VL_RESOLUTIONS,
@@ -60,7 +59,7 @@ MODEL_SPECS = {
     },
     "gui_owl_1_5_4b": {
         "id": "mPLUG/GUI-Owl-1.5-4B-Instruct",
-        "class": Qwen3VLForConditionalGeneration,
+        "class": "Qwen3VLForConditionalGeneration",
         "display_name": "GUI-Owl 1.5 4B",
         "vision": True,
         "allowed_resolutions": _QWEN3_VL_RESOLUTIONS,
@@ -69,7 +68,7 @@ MODEL_SPECS = {
     },
     "qwen3_5_4b": {
         "id": "Qwen/Qwen3.5-4B",
-        "class": Qwen3_5ForConditionalGeneration,
+        "class": "Qwen3_5ForConditionalGeneration",
         "display_name": "Qwen3.5 4B",
         "vision": True,
         "allowed_resolutions": _QWEN3_VL_RESOLUTIONS,
@@ -172,10 +171,6 @@ DEFAULT_MODEL_KEY = "qwen3_vl_4b"
 
 AVAILABLE_MODELS: dict[str, str] = {"none": "No model"}
 AVAILABLE_MODELS.update({k: v["display_name"] for k, v in MODEL_SPECS.items()})
-
-MODEL_CLASS_MAP = {
-    spec["id"]: spec["class"] for spec in MODEL_SPECS.values() if "class" in spec
-}
 
 
 def get_resolution_for_model(
