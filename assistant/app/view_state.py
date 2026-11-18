@@ -3,6 +3,7 @@ from __future__ import annotations
 from PySide6.QtCore import QObject, Signal
 
 from assistant.app.inference_status_view_state import InferenceStatusViewState
+from assistant.app.phone_view_state import PhoneViewState
 from assistant.app.screen_info import ScreenInfoVS
 from assistant.app.settings_view_state import AssistantSettingsViewState
 from assistant.components.context_viewer.view_state import ContextViewerState
@@ -25,6 +26,7 @@ class AppViewState(QObject):
     overlay_VS: OverlayViewState
     settings_modal_VS: SettingsModalViewState
     inference_status_VS: InferenceStatusViewState
+    phone_VS: PhoneViewState
     snippet_overlays: list[SnippetOverlayViewState]
 
     def __init__(self, parent: QObject | None = None) -> None:
@@ -33,6 +35,7 @@ class AppViewState(QObject):
         self.context_VS = ContextViewerState(parent=self)
         self.overlay_VS = OverlayViewState(parent=self)
         self.inference_status_VS = InferenceStatusViewState(parent=self)
+        self.phone_VS = PhoneViewState(parent=self)
         self._recording_overlay_VS: RecordingOverlayViewState | None = None
         self.settings_modal_VS = SettingsModalViewState(parent=self)
         self.snippet_overlays = []

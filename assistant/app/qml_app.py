@@ -66,6 +66,7 @@ class ViiQmlApp(QApplication):
         ctx = self.engine.rootContext()
         ctx.setContextProperty("settingsState", self.view_state.settings_VS)
         ctx.setContextProperty("inferenceStatusVS", self.view_state.inference_status_VS)
+        ctx.setContextProperty("phoneVS", self.view_state.phone_VS)
         ctx.setContextProperty("contextState", self.view_state.context_VS)
         ctx.setContextProperty("contextModel", self.context_model)
         ctx.setContextProperty("terminalState", self.terminal_state)

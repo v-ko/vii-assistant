@@ -11,6 +11,12 @@ class ViiConfig(Entity):
     selected_model: str = ""
     max_new_tokens: int = 4096
     transcription: dict = attrs.Factory(lambda: {"input_device": ""})
+    # XMPP account that the phone page logs in with, and the paired phone: the page's TrustedDevice
+    # (publicKey, name, pairedAt, lastSeen), or None. new_password is set after a removal, until the
+    # page reports that the server uses it.
+    phone: dict = attrs.Factory(
+        lambda: {"service": "", "account": "", "password": "", "device": None}
+    )
 
     @property
     def input_device(self) -> str:

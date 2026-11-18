@@ -1,0 +1,3 @@
+#!/bin/sh
+# Capacitor calls ./gradlew; the Gradle and JDK versions are pinned in the repo's mise.toml.
+exec mise exec -- gradle "$@"

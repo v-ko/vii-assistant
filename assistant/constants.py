@@ -38,6 +38,9 @@ MAX_SAVED_RECORDINGS = 5
 # Experiment configs (project root level)
 EXPERIMENTS_DIR = Path(__file__).resolve().parent.parent / "experiments"
 
+# Phone page build (`npm run build:desktop` in phone/page)
+PHONE_PAGE_DIST = Path(__file__).resolve().parent / "phone" / "_web_app_dist"
+
 # Experiment run outputs (results, sample images, stats)
 EXPERIMENT_RESULTS_DIR = Path.home() / "vii" / "experiments"
 

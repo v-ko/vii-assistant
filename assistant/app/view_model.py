@@ -11,6 +11,7 @@ import logging
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
+from assistant.actions.phone import toggle_phone_listening
 from assistant.actions.terminal import (
     add_tool_prompt,
     attach_clipboard,
@@ -86,6 +87,10 @@ class AppViewModel(QObject):
         from assistant.actions.app import stop_assistant
 
         stop_assistant()
+
+    @Slot()
+    def togglePhoneListening(self):
+        toggle_phone_listening()
 
     # ── Capture slots ────────────────────────────────────────────
 

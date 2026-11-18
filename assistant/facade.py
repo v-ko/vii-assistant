@@ -60,6 +60,9 @@ class Facade:
             selected_model=config_data.get("selected_model", ""),
             max_new_tokens=int(config_data.get("max_new_tokens", 4096)),
             transcription=config_data.get("transcription", {"input_device": ""}),
+            phone=config_data.get(
+                "phone", {"service": "", "account": "", "password": "", "device": None}
+            ),
         )
         self._config_store.insert_one(entity)
 
@@ -190,9 +193,10 @@ class Facade:
         # Register config projector — fires on every config store change
         settings_modal_vs = app_state.settings_modal_VS
         ts_vs = settings_modal_vs.transcription_section_vs
+        phone_vs = settings_modal_vs.phone_section_vs
 
         def _on_config_changed(delta: Delta, origin: str | None = None) -> None:
-            project_config(self.get_config(), settings_state, ts_vs)
+            project_config(self.get_config(), settings_state, ts_vs, phone_vs)
 
         self._config_store.add_on_changes_callback(_on_config_changed)
 
@@ -212,7 +216,7 @@ class Facade:
                 settings_state.selected_experiment_config = configs[0].path
 
         # Run projector once for initial seeding
-        project_config(self.get_config(), settings_state, ts_vs)
+        project_config(self.get_config(), settings_state, ts_vs, phone_vs)
 
         settings_state._project_manager = self.project_manager
         settings_state.reload_project_documents()

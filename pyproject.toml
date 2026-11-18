@@ -16,6 +16,7 @@ dependencies = [
   "sivkit",
   "pytesseract",
   "httpx",
+  "segno",
 ]
 
 [project.scripts]

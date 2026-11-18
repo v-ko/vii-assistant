@@ -48,6 +48,27 @@ class TranscriptionSectionViewState(QObject):
         self.selected_input_device_changed.emit()
 
 
+class PhoneSectionViewState(QObject):
+    """State for the phone section in the settings modal."""
+
+    account_changed = Signal()
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._account: dict = {}
+
+    @property
+    def account(self) -> dict:
+        return self._account
+
+    @account.setter
+    def account(self, value: dict) -> None:
+        if self._account == value:
+            return
+        self._account = value
+        self.account_changed.emit()
+
+
 class SettingsModalViewState(QObject):
     """Top-level view state for the settings modal."""
 
@@ -56,6 +77,7 @@ class SettingsModalViewState(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.transcription_section_vs = TranscriptionSectionViewState(parent=self)
+        self.phone_section_vs = PhoneSectionViewState(parent=self)
         self._visible: bool = False
 
     @property

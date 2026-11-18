@@ -1,11 +1,17 @@
+import hmac
 from typing import Any
 
 import sivkit
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 
+import assistant.actions.app as app_actions
+import assistant.actions.phone as phone_actions
 import assistant.actions.terminal as terminal_actions
+import assistant.procedures.recording as recording
+import assistant.procedures.snippet as snippet
 from assistant.facade import vii
+from assistant.phone.page_token import PAGE_TOKEN
 
 # Create the FastAPI app
 router = APIRouter()
@@ -35,27 +41,21 @@ def toggle_terminal() -> CommandResponse:
 @router.post("/stop", response_model=CommandResponse)
 def stop_assistant() -> CommandResponse:
     """Interrupt assistant execution."""
-    from assistant.actions.app import stop_assistant as _stop
-
-    sivkit.call_delayed(_stop, 0)
+    sivkit.call_delayed(app_actions.stop_assistant, 0)
     return CommandResponse(success=True, message="Assistant stopped")
 
 
 @router.post("/toggle_recording", response_model=CommandResponse)
 def toggle_recording() -> CommandResponse:
     """Toggle audio recording for transcription."""
-    from assistant.procedures.recording import toggle_recording as _toggle
-
-    sivkit.call_delayed(_toggle, 0)
+    sivkit.call_delayed(recording.toggle_recording, 0)
     return CommandResponse(success=True, message="Recording toggled")
 
 
 @router.post("/snippet", response_model=CommandResponse)
 def take_snippet() -> CommandResponse:
     """Activate screen snippet overlay for region selection."""
-    from assistant.procedures.snippet import start_snippet
-
-    sivkit.call_delayed(start_snippet, 0)
+    sivkit.call_delayed(snippet.start_snippet, 0)
     return CommandResponse(success=True, message="Snippet overlay activated")
 
 
@@ -88,3 +88,49 @@ def supervised_error(body: SupervisedErrorRequest) -> CommandResponse:
     gate = vii.project_manager.hybrid_segment_service.supervised_gate
     sivkit.call_delayed(gate.submit_error, 0, args=[body.correction])
     return CommandResponse(success=True, message="Marked error")
+
+
+# ── Phone page routes ────────────────────────────────────────────────
+
+
+def require_page_token(authorization: str = Header(default="")) -> None:
+    if not hmac.compare_digest(authorization.encode(), f"Bearer {PAGE_TOKEN}".encode()):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+class PairingTextRequest(BaseModel):
+    text: str
+
+
+# The page's TrustedDevice from sivkit.
+class PhoneDevice(BaseModel):
+    publicKey: str
+    name: str
+    pairedAt: str
+    lastSeen: str | None = None
+
+
+@router.post("/phone/pairing_text", dependencies=[Depends(require_page_token)])
+def phone_pairing_text(body: PairingTextRequest) -> CommandResponse:
+    sivkit.call_delayed(phone_actions.set_pairing_text, 0, args=[body.text])
+    return CommandResponse(success=True, message="Pairing text shown")
+
+
+@router.post("/phone/pairing_expired", dependencies=[Depends(require_page_token)])
+def phone_pairing_expired() -> CommandResponse:
+    sivkit.call_delayed(phone_actions.end_pairing, 0)
+    return CommandResponse(success=True, message="Pairing ended")
+
+
+@router.post("/phone/device", dependencies=[Depends(require_page_token)])
+def phone_device(body: PhoneDevice) -> CommandResponse:
+    sivkit.call_delayed(
+        phone_actions.save_phone_device, 0, args=[body.model_dump(exclude_none=True)]
+    )
+    return CommandResponse(success=True, message="Phone saved")
+
+
+@router.post("/phone/password_changed", dependencies=[Depends(require_page_token)])
+def phone_password_changed() -> CommandResponse:
+    sivkit.call_delayed(phone_actions.password_changed, 0)
+    return CommandResponse(success=True, message="Password saved")

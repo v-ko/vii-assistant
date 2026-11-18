@@ -77,7 +77,7 @@ def project_screen_layout(
 # ── Config projector ─────────────────────────────────────────────────────────
 
 
-def project_config(cfg: ViiConfig, settings_vs, transcription_vs) -> None:
+def project_config(cfg: ViiConfig, settings_vs, transcription_vs, phone_vs) -> None:
     """Project AppConfig changes onto view states.
 
     Called via closure from the config store's on_changes_callback.
@@ -88,6 +88,8 @@ def project_config(cfg: ViiConfig, settings_vs, transcription_vs) -> None:
 
     # Transcription settings
     transcription_vs.selected_input_device = cfg.transcription.get("input_device", "")
+
+    phone_vs.account = cfg.phone
 
 
 # ── Inference status projector ─────────────────────────────────────

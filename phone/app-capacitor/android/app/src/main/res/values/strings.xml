@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Vii Phone</string>
+    <string name="title_activity_main">Vii Phone</string>
+    <string name="package_name">org.misli.vii_phone_capacitor</string>
+    <string name="custom_url_scheme">org.misli.vii_phone_capacitor</string>
+</resources>

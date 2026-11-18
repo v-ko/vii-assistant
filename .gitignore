@@ -2,6 +2,9 @@
 *.egg-info
 node_modules
 .env
+*.review.snapshot.json
+*.review.snapshot.json.tmp-*
+assistant/phone/_web_app_dist/
 
 .VSCodeCounter
 
@@ -9,6 +12,8 @@ fusion-py-src
 
 .vscode/
 papers/*
+/build/
+/builds/
 
 vii-work-log.md
 research-notes.md
@@ -17,6 +22,7 @@ deliverable-work.md
 experiments/*.json
 experiments/comparisons/
 tmp/*
+transcription-presentation/
 
 assistant/scripts/build_paper_corpus.py
 run_inference_server.sh

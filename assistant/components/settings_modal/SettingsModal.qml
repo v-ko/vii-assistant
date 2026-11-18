@@ -57,7 +57,7 @@ Popup {
                 anchors.margins: 8
                 anchors.topMargin: 16
                 boundsBehavior: Flickable.StopAtBounds
-                model: ["Transcription"]
+                model: ["Transcription", "Phone"]
                 currentIndex: 0
 
                 delegate: ItemDelegate {
@@ -172,6 +172,125 @@ Popup {
                 }
 
                 Item { Layout.fillHeight: true }
+            }
+
+            // ── Phone section ──
+            // Scrolls, because the pairing QR code is taller than the modal on small screens.
+            ScrollView {
+                id: phoneScroll
+                contentWidth: availableWidth
+
+                ColumnLayout {
+                    id: phoneSection
+                    width: phoneScroll.availableWidth
+                    spacing: 16
+
+                    function saveAccount() {
+                        settingsModalVM.setPhoneAccount(phoneService.text, phoneAccount.text, phonePassword.text)
+                    }
+
+                    Label {
+                        text: "Phone"
+                        font.pixelSize: 18
+                        font.bold: true
+                        color: palette.text
+                    }
+
+                    Label {
+                        text: "XMPP account for calls from the phone app. Changes apply the next time listening starts."
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                        color: palette.text
+                    }
+
+                    GridLayout {
+                        columns: 2
+                        columnSpacing: 12
+                        Layout.fillWidth: true
+
+                        Label { text: "WebSocket URL"; color: palette.text }
+                        TextField {
+                            id: phoneService
+                            Layout.fillWidth: true
+                            placeholderText: "wss://example.org/xmpp-websocket"
+                            text: settingsModalVM.phoneAccount.service ?? ""
+                            onEditingFinished: phoneSection.saveAccount()
+                        }
+
+                        Label { text: "Account"; color: palette.text }
+                        TextField {
+                            id: phoneAccount
+                            Layout.fillWidth: true
+                            placeholderText: "user@example.org"
+                            text: settingsModalVM.phoneAccount.account ?? ""
+                            onEditingFinished: phoneSection.saveAccount()
+                        }
+
+                        Label { text: "Password"; color: palette.text }
+                        TextField {
+                            id: phonePassword
+                            Layout.fillWidth: true
+                            echoMode: TextInput.Password
+                            text: settingsModalVM.phoneAccount.password ?? ""
+                            onEditingFinished: phoneSection.saveAccount()
+                        }
+                    }
+
+                    Label {
+                        readonly property var device: settingsModalVM.phoneAccount.device
+                        text: (device ? "Paired phone: " + device.name
+                                        + ", paired on " + new Date(device.pairedAt).toLocaleString()
+                                        + (device.lastSeen ? ", last seen " + new Date(device.lastSeen).toLocaleString() : "")
+                                        + "."
+                                      : "No phone is paired.")
+                              + " Pairing a phone replaces the paired phone."
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                        color: palette.text
+                    }
+
+                    RowLayout {
+                        spacing: 8
+
+                        Button {
+                            text: phoneVS.pairing ? "Cancel pairing" : "Pair a phone"
+                            onClicked: phoneVS.pairing ? settingsModalVM.cancelPhonePairing()
+                                                       : settingsModalVM.startPhonePairing()
+                        }
+
+                        // Also changes the XMPP password, because the removed phone knows it.
+                        Button {
+                            text: "Remove"
+                            visible: !!settingsModalVM.phoneAccount.device
+                            onClicked: settingsModalVM.removePhone()
+                        }
+                    }
+
+                    Image {
+                        visible: source != ""
+                        source: settingsModalVM.pairingQr
+                        smooth: false
+                    }
+
+                    // The phone app reads this text once to pair.
+                    TextArea {
+                        id: pairingText
+                        visible: phoneVS.pairing_text !== ""
+                        Layout.fillWidth: true
+                        readOnly: true
+                        wrapMode: TextEdit.WrapAnywhere
+                        text: phoneVS.pairing_text
+                    }
+
+                    Button {
+                        text: "Copy pairing text"
+                        visible: pairingText.visible
+                        onClicked: {
+                            pairingText.selectAll()
+                            pairingText.copy()
+                        }
+                    }
+                }
             }
         }
     }

@@ -8,9 +8,16 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+import segno
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 
+from assistant.actions.phone import (
+    remove_phone,
+    set_phone_account,
+    set_phone_listening,
+    start_pairing,
+)
 from assistant.actions.terminal import set_input_device, set_settings_modal_visible
 from assistant.constants import RECORDINGS_DIR
 from assistant.facade import vii
@@ -30,11 +37,15 @@ class SettingsModalViewModel(QObject):
     sample_file_progress_changed = Signal()
     available_input_devices_changed = Signal()
     selected_input_device_index_changed = Signal()
+    phone_account_changed = Signal()
+    pairing_qr_changed = Signal()
 
     def __init__(self, app_state: AppViewState, parent: QObject | None = None) -> None:
         super().__init__(parent)
         vs = app_state.settings_modal_VS
         vs.visible_changed.connect(self.visible_changed)
+        vs.phone_section_vs.account_changed.connect(self.phone_account_changed)
+        app_state.phone_VS.pairing_text_changed.connect(self.pairing_qr_changed)
         vs.transcription_section_vs.sample_file_progress_changed.connect(
             self.sample_file_progress_changed
         )
@@ -101,6 +112,16 @@ class SettingsModalViewModel(QObject):
                 return i + 1  # +1 because index 0 is "System Default"
         return 0
 
+    @Property("QVariantMap", notify=phone_account_changed)
+    def phoneAccount(self) -> dict:
+        return vii.app.view_state.settings_modal_VS.phone_section_vs.account
+
+    # The pairing text as a PNG data URI, empty while there is no text.
+    @Property(str, notify=pairing_qr_changed)
+    def pairingQr(self) -> str:
+        text = vii.app.view_state.phone_VS.pairing_text
+        return segno.make_qr(text).png_data_uri(scale=4) if text else ""
+
     # ── Slots ──
 
     @Slot()
@@ -126,6 +147,22 @@ class SettingsModalViewModel(QObject):
                 device_id = ""
 
         set_input_device(device_id)
+
+    @Slot(str, str, str)
+    def setPhoneAccount(self, service: str, account: str, password: str) -> None:
+        set_phone_account(service, account, password)
+
+    @Slot()
+    def startPhonePairing(self) -> None:
+        start_pairing()
+
+    @Slot()
+    def cancelPhonePairing(self) -> None:
+        set_phone_listening(False)
+
+    @Slot()
+    def removePhone(self) -> None:
+        remove_phone()
 
     @Slot(str)
     def transcribeFile(self, file_path: str) -> None:

@@ -80,11 +80,16 @@ def main(command, measure_command_send_time):
 
         sys.exit(1)
 
+    from PySide6.QtWebEngineQuick import QtWebEngineQuick
+
     from assistant.app.init_app import init_app
     from assistant.facade import vii
     from assistant.inference.context import ContextManager
     from assistant.server.desktop_server import DesktopServer
     from assistant.services.project_manager import ViiProjectManager
+
+    # QtWebEngineQuick must be initialized before the QApplication
+    QtWebEngineQuick.initialize()
 
     # Instantiate services first then inject into facade to avoid circular imports
     ctx_manager = ContextManager()
@@ -104,6 +109,14 @@ def main(command, measure_command_send_time):
     # Start desktop server as independent service
     desktop_server = DesktopServer(DEFAULT_DESKTOP_SERVER_PORT)
     desktop_server.start()
+
+    from assistant.phone.background_page import PhoneBackgroundPage
+
+    PhoneBackgroundPage(
+        qt_app.view_state.phone_VS,
+        f"http://127.0.0.1:{desktop_server.port}/?side=desktop",
+        parent=qt_app,
+    )
 
     if command:
         from assistant.actions.terminal import toggle_terminal

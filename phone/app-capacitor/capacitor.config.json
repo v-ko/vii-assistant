@@ -1,0 +1,8 @@
+{
+  "appId": "org.misli.vii_phone_capacitor",
+  "appName": "Vii Phone",
+  "webDir": "../page/dist",
+  "server": {
+    "appStartPath": "/?side=phone"
+  }
+}

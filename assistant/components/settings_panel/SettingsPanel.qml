@@ -101,6 +101,25 @@ Rectangle {
                 color: connected ? "#4CAF50" : "#f44336"
             }
 
+            Button {
+                text: phoneVS.listening ? "Stop listening for calls" : "Listen for phone calls"
+                highlighted: phoneVS.listening
+                Layout.fillWidth: true
+                Layout.preferredHeight: uniformButtonHeight
+                onClicked: appVM.togglePhoneListening()
+                ToolTip.text: "Accept calls from the phone app"
+                ToolTip.visible: hovered
+            }
+
+            Label {
+                Layout.fillWidth: true
+                Layout.preferredHeight: uniformButtonHeight
+                verticalAlignment: Text.AlignVCenter
+                text: "Phone: " + phoneVS.status
+                elide: Text.ElideRight
+                color: palette.text
+            }
+
             Item { Layout.fillHeight: true }
         }
 

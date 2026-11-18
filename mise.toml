@@ -1,0 +1,4 @@
+[tools]
+java = "temurin-21"
+gradle = "8.14.3"
+node = "24"
