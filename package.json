@@ -1,11 +1,11 @@
 {
-  "name": "vii-phone-page",
+  "name": "vii-web-app",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -p tsconfig.json && vite build",
-    "build:desktop": "tsc -p tsconfig.json && vite build --outDir ../../assistant/phone/_web_app_dist --emptyOutDir"
+    "build:vii": "tsc -p tsconfig.json && BUILD_MODE=vii vite build",
+    "build:phone": "tsc -p tsconfig.json && BUILD_MODE=phone vite build"
   },
   "dependencies": {
     "react": "^19.3.1",

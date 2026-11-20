@@ -2,7 +2,7 @@ import { StrictMode, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { canScanQrCodes, scanQrCode } from "./scan";
 import { forgetPairing, loadPairing, startSide } from "./session";
-import type { Side } from "./call";
+import type { Side } from "../shared/call";
 
 function sideFromUrl(): Side | null {
   const side = new URLSearchParams(location.search).get("side");

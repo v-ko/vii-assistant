@@ -12,8 +12,8 @@
     "skipLibCheck": true,
     "paths": {
       // The sivkit sources from the sibling repository.
-      "sivkit/*": ["../../../sivkit/typescript/src/*"]
+      "sivkit/*": ["../sivkit/typescript/src/*"]
     }
   },
-  "include": ["src"]
+  "include": ["web-app/src"]
 }

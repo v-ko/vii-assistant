@@ -28,7 +28,7 @@ vii-inference = "assistant.inference.server:main"
 include = ["assistant*"]
 
 [tool.setuptools.package-data]
-assistant = ["components/**/*.qml"]
+assistant = ["components/**/*.qml", "web/_web_app_dist/**/*"]
 
 
 [project.optional-dependencies]

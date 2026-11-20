@@ -10,7 +10,7 @@ import {
 import type { Signal } from "sivkit/peers/peerLink";
 import type { TrustedDevice, TrustStore } from "sivkit/peers/trust";
 import { type Account, type Envelope, XmppSignaling } from "sivkit/peers/xmppSignaling";
-import { createCall, type Side } from "./call";
+import { createCall, type Side } from "../shared/call";
 
 // What the phone keeps after pairing: the account from the QR code and the paired desktop.
 export type Pairing = { account: Account; desktop: TrustedDevice };

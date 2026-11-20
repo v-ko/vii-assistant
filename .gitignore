@@ -4,7 +4,9 @@ node_modules
 .env
 *.review.snapshot.json
 *.review.snapshot.json.tmp-*
-assistant/phone/_web_app_dist/
+assistant/web/_web_app_dist/
+web-app/dist-phone/
+/archive/
 
 .VSCodeCounter
 

@@ -110,7 +110,7 @@ def main(command, measure_command_send_time):
     desktop_server = DesktopServer(DEFAULT_DESKTOP_SERVER_PORT)
     desktop_server.start()
 
-    from assistant.phone.background_page import PhoneBackgroundPage
+    from assistant.web.background_page import PhoneBackgroundPage
 
     PhoneBackgroundPage(
         qt_app.view_state.phone_VS,

@@ -17,7 +17,7 @@ from PySide6.QtWebEngineCore import (
 from assistant.actions.phone import set_phone_status
 from assistant.app.phone_view_state import PhoneViewState
 from assistant.facade import vii
-from assistant.phone.page_token import PAGE_TOKEN
+from assistant.web.page_token import PAGE_TOKEN
 
 log = logging.getLogger(__name__)
 

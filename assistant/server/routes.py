@@ -11,7 +11,7 @@ import assistant.actions.terminal as terminal_actions
 import assistant.procedures.recording as recording
 import assistant.procedures.snippet as snippet
 from assistant.facade import vii
-from assistant.phone.page_token import PAGE_TOKEN
+from assistant.web.page_token import PAGE_TOKEN
 
 # Create the FastAPI app
 router = APIRouter()

@@ -2,7 +2,7 @@
   "name": "vii-phone-app-capacitor",
   "private": true,
   "scripts": {
-    "build:page": "npm --prefix ../page run build",
+    "build:page": "npm --prefix .. run build:phone",
     "sync": "npm run build:page && cap sync android",
     "android": "npm run sync && cap run android"
   },
