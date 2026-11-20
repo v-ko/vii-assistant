@@ -1,7 +1,5 @@
 import { PeerLink, type Signal } from "sivkit/peers/peerLink";
 
-export type Side = "phone" | "desktop";
-
 export type Call = { start: () => void; receive: (signal: Signal) => void; close: () => void };
 
 // The phone calls and sends its microphone; the desktop answers and plays it.

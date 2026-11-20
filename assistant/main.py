@@ -114,7 +114,7 @@ def main(command, measure_command_send_time):
 
     PhoneBackgroundPage(
         qt_app.view_state.phone_VS,
-        f"http://127.0.0.1:{desktop_server.port}/?side=desktop",
+        f"http://127.0.0.1:{desktop_server.port}/phone-link/",
         parent=qt_app,
     )
 

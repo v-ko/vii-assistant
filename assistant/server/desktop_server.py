@@ -3,7 +3,6 @@ import threading
 
 import uvicorn
 from fastapi import FastAPI
-from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from assistant.constants import WEB_APP_DIST
@@ -48,26 +47,16 @@ class DesktopServer:
         print(f"Server started at http://localhost:{self.port}")
 
     def _mount_web_app(self, app: FastAPI):
-        # Serve the phone page after the router so the API routes win.
-        if not (WEB_APP_DIST / "index.html").exists():
+        # Serve vii's pages after the router so the API routes win.
+        if not WEB_APP_DIST.is_dir():
             log.warning(
                 "No web page build at %s. Run `npm run build:vii` at the repo root.",
                 WEB_APP_DIST,
             )
             return
 
-        app.mount(
-            "/assets",
-            StaticFiles(directory=WEB_APP_DIST / "assets"),
-            name="web_app_assets",
-        )
-
-        @app.get("/{spa_path:path}", include_in_schema=False)
-        async def spa_fallback(spa_path: str):
-            candidate = (WEB_APP_DIST / spa_path).resolve()
-            if spa_path and WEB_APP_DIST in candidate.parents and candidate.is_file():
-                return FileResponse(candidate)
-            return FileResponse(WEB_APP_DIST / "index.html")
+        # Each page is a folder with an index.html, for example /phone-link/.
+        app.mount("/", StaticFiles(directory=WEB_APP_DIST, html=True), name="web_app")
 
     def stop(self):
         if self.thread and self.thread.is_alive():

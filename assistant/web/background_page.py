@@ -1,4 +1,4 @@
-"""Desktop side of phone calls: the phone page, loaded without a window."""
+"""Desktop side of phone calls: the phone link page, loaded without a window."""
 
 from __future__ import annotations
 
