@@ -1,12 +1,10 @@
+import { observer } from "mobx-react-lite";
 import { StrictMode, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import type { LinkStatus } from "sivkit/peers/peerLink";
-import type { SignalingStatus } from "sivkit/peers/xmppSignaling";
-import { AgentControlLink, type AgentControlView } from "./agentLink";
-import type { AgentSessionData, PermissionRequestData } from "./entities";
+import { phoneActions } from "./actions";
+import { AgentControlLink } from "./agentLink";
 import {
   type AudioDevice,
-  type AudioDevices,
   audioDevices,
   cancelListening,
   hasNativeVoice,
@@ -26,6 +24,13 @@ import {
 import { canScanQrCodes, scanQrCode } from "./scan";
 import { forgetPairing, loadPairing, startPhone } from "./session";
 import { formatInterruptPrompt, SpeechBatcher, VoiceReplyTracker } from "./speech";
+import {
+  type AgentSessionVS,
+  type PermissionRequestVS,
+  PhoneAppViewState,
+} from "./viewState";
+
+const appState = new PhoneAppViewState(hasNativeVoice());
 
 function QrScanner({
   onCode,
@@ -39,14 +44,14 @@ function QrScanner({
   return <video ref={video} muted playsInline />;
 }
 
-function PermissionCard({
+const PermissionCard = observer(function PermissionCard({
   permission,
   sessionTitle,
   decided,
   synced,
   onDecide,
 }: {
-  permission: PermissionRequestData;
+  permission: PermissionRequestVS;
   sessionTitle: string;
   decided: boolean;
   synced: boolean;
@@ -55,7 +60,7 @@ function PermissionCard({
   const [note, setNote] = useState("");
   const disabled = decided || !synced;
   return (
-    <section className="card perm-card">
+    <section className="card perm-card" style={{ marginBottom: 0 }}>
       <h3>Permission needed · {sessionTitle}</h3>
       <p style={{ margin: "0 0 10px" }}>{permission.action_summary}</p>
       <input
@@ -84,18 +89,16 @@ function PermissionCard({
       </div>
     </section>
   );
-}
+});
 
-function SettingsDrawer({
-  lines,
+const SettingsDrawer = observer(function SettingsDrawer({
+  state,
   onPair,
   onForget,
-  onClose,
 }: {
-  lines: string[];
+  state: PhoneAppViewState;
   onPair: (text: string) => void;
   onForget: () => void;
-  onClose: () => void;
 }) {
   const [pairingText, setPairingText] = useState("");
   const [scanning, setScanning] = useState(false);
@@ -106,7 +109,7 @@ function SettingsDrawer({
     <section className="card">
       <div className="row between" style={{ marginBottom: 8 }}>
         <strong>Settings &amp; pairing</strong>
-        <button className="ghost" onClick={onClose}>
+        <button className="ghost" onClick={() => phoneActions.setShowSettings(state, false)}>
           Close
         </button>
       </div>
@@ -174,85 +177,134 @@ function SettingsDrawer({
         </button>
       </div>
 
-      <pre className="log">{lines.slice(-40).join("\n") || "No log entries yet."}</pre>
+      <pre className="log">{state.lines.slice(-40).join("\n") || "No log entries yet."}</pre>
     </section>
   );
-}
+});
 
 const deviceLabel = (device: AudioDevice) =>
   device.kind === "phone"
     ? "Phone"
     : device.kind === "speaker"
       ? "Speaker"
-      : device.name || "Headphones";
+      : device.name || "Bluetooth";
 
-function AudioDeviceBar() {
-  const [found, setFound] = useState<AudioDevices | null>(null);
+function DeviceIcon({ kind }: { kind: AudioDevice["kind"] }) {
+  if (kind === "phone") {
+    return (
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z" />
+      </svg>
+    );
+  }
+  if (kind === "speaker") {
+    return (
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+        <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+        <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
+      <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z" />
+      <path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+    </svg>
+  );
+}
+
+function VoiceIcon({ on }: { on: boolean }) {
+  return on ? (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+      <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+      <line x1="12" y1="19" x2="12" y2="23" />
+      <line x1="8" y1="23" x2="16" y2="23" />
+    </svg>
+  ) : (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      <line x1="23" y1="9" x2="17" y2="15" />
+      <line x1="17" y1="9" x2="23" y2="15" />
+    </svg>
+  );
+}
+
+const CallAudioBar = observer(function CallAudioBar({
+  state,
+  onToggleAutoSpeak,
+}: {
+  state: PhoneAppViewState;
+  onToggleAutoSpeak: () => void;
+}) {
   useEffect(() => {
-    const load = () => audioDevices()?.then(setFound, () => {});
+    const load = () =>
+      audioDevices()?.then((found) => phoneActions.setAudioDevices(state, found), () => {});
     audioDevices()?.then((start) => {
       const saved = localStorage.getItem("audioDevice");
       const chosen = start.devices.find((d) => d.kind === saved);
       const headphones = start.devices.some((d) => d.kind === "headphones");
       if (chosen && !headphones && chosen.id !== start.current) {
-        setAudioDevice(chosen.id)?.then(load, () => setFound(start));
+        setAudioDevice(chosen.id)?.then(load, () => phoneActions.setAudioDevices(state, start));
       } else {
-        setFound(start);
+        phoneActions.setAudioDevices(state, start);
       }
     }, () => {});
     const handle = onAudioDevicesChanged(load);
     return () => void handle?.remove();
-  }, []);
+  }, [state]);
 
-  if (!found || found.devices.length < 2) return null;
+  const found = state.audioDevices;
+  const devices = found && found.devices.length >= 2 ? found.devices : [];
   return (
-    <div className="row" style={{ marginBottom: 10 }}>
-      {found.devices.map((device) => (
-        <button
-          key={device.id}
-          className={`chip ${device.id === found.current ? "chosen" : ""}`}
-          onClick={() => {
-            localStorage.setItem("audioDevice", device.kind);
-            setAudioDevice(device.id)?.catch(() => {});
-          }}
-        >
-          {deviceLabel(device)}
-        </button>
-      ))}
+    <div className="call-icon-bar">
+      {devices.map((device) => {
+        const chosen = device.id === found?.current;
+        return (
+          <button
+            key={device.id}
+            className={`icon-action ${chosen ? "chosen" : ""}`}
+            onClick={() => {
+              localStorage.setItem("audioDevice", device.kind);
+              setAudioDevice(device.id)?.catch(() => {});
+            }}
+          >
+            <span className="circle">
+              <DeviceIcon kind={device.kind} />
+            </span>
+            <span>{deviceLabel(device)}</span>
+          </button>
+        );
+      })}
+      <button
+        className={`icon-action ${state.autoSpeak ? "chosen" : ""}`}
+        onClick={onToggleAutoSpeak}
+      >
+        <span className="circle">
+          <VoiceIcon on={state.autoSpeak} />
+        </span>
+        <span>{state.autoSpeak ? "TTS on" : "TTS off"}</span>
+      </button>
     </div>
   );
-}
+});
 
-function SessionDetail({
+const SessionDetail = observer(function SessionDetail({
+  state,
   session,
-  permissions,
-  decidedIds,
-  synced,
-  onBack,
   onSend,
   onCancel,
   onDecide,
 }: {
-  session: AgentSessionData;
-  permissions: PermissionRequestData[];
-  decidedIds: Set<string>;
-  synced: boolean;
-  onBack: () => void;
+  state: PhoneAppViewState;
+  session: AgentSessionVS;
   onSend: (text: string) => void;
   onCancel: () => void;
   onDecide: (permissionId: string, decision: "approve" | "deny", note: string) => void;
 }) {
   const native = hasNativeVoice();
-  const [prompt, setPrompt] = useState("");
-  const [partial, setPartial] = useState("");
-  const [listening, setListening] = useState(false);
-  const [speaking, setSpeaking] = useState(false);
-  const [voiceError, setVoiceError] = useState("");
-  const [interruptWords, setInterruptWords] = useState<string[]>([]);
-  const [autoSpeak, setAutoSpeak] = useState(
-    () => native && localStorage.getItem("autoSpeak") !== "false",
-  );
-
   const batcherRef = useRef(new SpeechBatcher());
   const trackerRef = useRef(new VoiceReplyTracker());
   const spokenMsgRef = useRef(session.last_message);
@@ -269,30 +321,25 @@ function SessionDetail({
     };
   }, [native, session.id]);
 
-  // Native STT & TTS event listeners.
+  // Native STT & TTS event listeners routed into sivkit actions.
   useEffect(() => {
     if (!native) return;
-    const hPartial = onSttPartial((text) => setPartial(text));
-    const hResult = onSttResult((text) => {
-      setPartial("");
-      if (!text) return;
-      setPrompt((old) => (old.trim() ? `${old.trim()} ${text}` : text));
-    });
-    const hState = onSttState(({ listening: isListening, error }) => {
-      setListening(isListening);
-      if (error) setVoiceError(error);
-    });
+    const hPartial = onSttPartial((text) => phoneActions.setPartial(state, text));
+    const hResult = onSttResult((text) => phoneActions.appendSttResult(state, text));
+    const hState = onSttState(({ listening, error }) =>
+      phoneActions.setSttState(state, listening, error),
+    );
     const hStart = onTtsStart((id) => {
       trackerRef.current.markStarted(id);
-      setSpeaking(trackerRef.current.isSpeaking);
+      phoneActions.setSpeaking(state, trackerRef.current.isSpeaking);
     });
     const hDone = onTtsDone((id) => {
       trackerRef.current.markDone(id);
-      setSpeaking(trackerRef.current.isSpeaking);
+      phoneActions.setSpeaking(state, trackerRef.current.isSpeaking);
     });
     const hErr = onTtsError((id) => {
       trackerRef.current.markFailed(id);
-      setSpeaking(trackerRef.current.isSpeaking);
+      phoneActions.setSpeaking(state, trackerRef.current.isSpeaking);
     });
     return () => {
       void hPartial?.remove();
@@ -302,19 +349,21 @@ function SessionDetail({
       void hDone?.remove();
       void hErr?.remove();
     };
-  }, [native]);
+  }, [native, state]);
 
   // Stream newly arrived reply text into on-device TTS sentence by sentence.
+  const msg = session.last_message;
+  const status = session.status;
+  const autoSpeak = state.autoSpeak;
+  const listening = state.listening;
+
   useEffect(() => {
-    const msg = session.last_message;
-    // Never speak over active dictation; still advance spokenMsgRef so skipped text isn't read later.
     if (!native || !autoSpeak || listening) {
       spokenMsgRef.current = msg;
-      prevStatusRef.current = session.status;
+      prevStatusRef.current = status;
       return;
     }
 
-    // Detect a new turn whenever last_message no longer extends the previously spoken prefix.
     if (!msg.startsWith(spokenMsgRef.current)) {
       batcherRef.current.reset();
       trackerRef.current.reset();
@@ -324,10 +373,10 @@ function SessionDetail({
     const speakSentences = (sentences: string[]) => {
       for (const sentence of sentences) {
         const id = trackerRef.current.enqueue(sentence);
-        setSpeaking(true);
+        phoneActions.setSpeaking(state, true);
         speak(id, sentence)?.catch(() => {
           trackerRef.current.markFailed(id);
-          setSpeaking(trackerRef.current.isSpeaking);
+          phoneActions.setSpeaking(state, trackerRef.current.isSpeaking);
         });
       }
     };
@@ -338,286 +387,277 @@ function SessionDetail({
       speakSentences(batcherRef.current.feed(delta));
     }
 
-    if (prevStatusRef.current === "running" && session.status !== "running") {
+    if (prevStatusRef.current === "running" && status !== "running") {
       speakSentences(batcherRef.current.flush());
     }
-    prevStatusRef.current = session.status;
-  }, [native, autoSpeak, listening, session.last_message, session.status]);
+    prevStatusRef.current = status;
+  }, [native, autoSpeak, listening, msg, status, state]);
 
-  const draftText = [prompt.trim(), partial.trim()].filter(Boolean).join(" ");
-  const isRunning = session.status === "running" || session.status === "inputNeeded";
+  const draftText = state.draftText;
+  const isRunning = status === "running" || status === "inputNeeded";
+  const permissions = state.selectedPermissions;
 
   const handleSpeak = () => {
-    setVoiceError("");
+    phoneActions.setVoiceError(state, "");
     batcherRef.current.reset();
-    if (speaking) {
+    if (state.speaking) {
       stopSpeaking()?.catch(() => {});
       const heard = trackerRef.current.interrupt();
-      if (heard.length > 0) setInterruptWords(heard);
-      setSpeaking(false);
+      if (heard.length > 0) phoneActions.setInterruptWords(state, heard);
+      phoneActions.setSpeaking(state, false);
     }
-    startListening()?.catch((err) => setVoiceError(String(err)));
+    startListening()?.catch((err) => phoneActions.setVoiceError(state, String(err)));
+  };
+
+  const handlePauseListening = () => {
+    cancelListening()?.catch(() => {});
+    phoneActions.pauseListening(state);
   };
 
   const handleCancelDraft = () => {
     cancelListening()?.catch(() => {});
-    setListening(false);
-    setPrompt("");
-    setPartial("");
-    setVoiceError("");
+    phoneActions.clearDraft(state);
   };
 
   const handleSend = () => {
     if (!draftText) return;
-    if (listening) {
+    if (state.listening) {
       cancelListening()?.catch(() => {});
-      setListening(false);
     }
-    const payload = formatInterruptPrompt(draftText, interruptWords);
+    const payload = formatInterruptPrompt(draftText, state.interruptWords);
     onSend(payload);
-    setPrompt("");
-    setPartial("");
-    setInterruptWords([]);
-    setVoiceError("");
+    phoneActions.afterSend(state);
   };
 
   const handleStop = () => {
-    if (speaking) {
+    if (state.speaking) {
       stopSpeaking()?.catch(() => {});
       const heard = trackerRef.current.interrupt();
-      if (heard.length > 0) setInterruptWords(heard);
-      setSpeaking(false);
+      if (heard.length > 0) phoneActions.setInterruptWords(state, heard);
+      phoneActions.setSpeaking(state, false);
     }
     batcherRef.current.reset();
-    if (isRunning) onCancel();
+    if (isRunning && state.synced) onCancel();
   };
 
   return (
-    <div>
-      <div className="row between" style={{ marginBottom: 10 }}>
-        <button className="ghost" onClick={onBack}>
-          ← Sessions
+    <div className="session-screen">
+      {/* Compact session header */}
+      <div className="session-header">
+        <button className="ghost" onClick={() => phoneActions.selectSession(state, null)}>
+          ← Back
         </button>
-        <div className="row">
-          {native && (
-            <button
-              className={`chip ${autoSpeak ? "chosen" : ""}`}
-              onClick={() => {
-                const next = !autoSpeak;
-                setAutoSpeak(next);
-                localStorage.setItem("autoSpeak", String(next));
-                if (!next) {
-                  stopSpeaking()?.catch(() => {});
-                  trackerRef.current.reset();
-                  setSpeaking(false);
-                }
-              }}
-            >
-              {autoSpeak ? "Voice on" : "Voice off"}
-            </button>
-          )}
-          <span className={`pill ${session.status}`}>{session.status}</span>
+        <div className="session-title" style={{ flex: 1, textAlign: "center" }}>
+          {session.title || "New session"}
         </div>
+        <span className={`pill ${status}`}>{status}</span>
       </div>
 
-      <h2 style={{ margin: "0 0 4px", fontSize: 19 }}>{session.title || "New session"}</h2>
-      {session.working_directory && (
-        <p className="muted" style={{ margin: "0 0 10px" }}>
-          {session.working_directory}
-        </p>
-      )}
+      {/* Upper half: scrollable permissions + agent reply */}
+      <div className="session-feed">
+        {permissions.map((perm) => (
+          <PermissionCard
+            key={perm.id}
+            permission={perm}
+            sessionTitle={session.title || "Session"}
+            decided={state.decidedPermissionIds.has(perm.id)}
+            synced={state.synced}
+            onDecide={onDecide}
+          />
+        ))}
 
-      {native && <AudioDeviceBar />}
+        <section className="card reply-card">
+          <div className="row between" style={{ marginBottom: 6 }}>
+            <span className="muted">Agent reply</span>
+            {state.speaking && <span className="pill running">Speaking…</span>}
+          </div>
+          <div className="reply">
+            {msg || <span className="muted">No reply yet.</span>}
+          </div>
+        </section>
+      </div>
 
-      {permissions.map((perm) => (
-        <PermissionCard
-          key={perm.id}
-          permission={perm}
-          sessionTitle={session.title || "Session"}
-          decided={decidedIds.has(perm.id)}
-          synced={synced}
-          onDecide={onDecide}
-        />
-      ))}
-
-      <section className="card">
-        <div className="row between" style={{ marginBottom: 6 }}>
-          <span className="muted">Last message</span>
-          {speaking && <span className="pill running">Speaking…</span>}
-        </div>
-        <div className="reply">
-          {session.last_message || <span className="muted">No reply yet.</span>}
-        </div>
-      </section>
-
-      <section className="card">
-        {listening && (
-          <div className="muted" style={{ marginBottom: 6 }}>
-            <span className="recording-dot" />
-            Listening… tap Send when done.
+      {/* Bottom dock: prompt line edit + big Cancel/Send + call controls */}
+      <div className="session-dock">
+        {(state.listening || state.interruptWords.length > 0 || state.voiceError) && (
+          <div className="row between">
+            {state.listening && (
+              <span className="muted">
+                <span className="recording-dot" />
+                Listening…
+              </span>
+            )}
+            {state.interruptWords.length > 0 && (
+              <span className="muted">
+                Interrupt context ({state.interruptWords.length} words)
+              </span>
+            )}
+            {state.voiceError && (
+              <span className="muted" style={{ color: "var(--red)" }}>
+                {state.voiceError}
+              </span>
+            )}
           </div>
         )}
-        {interruptWords.length > 0 && (
-          <div className="muted" style={{ marginBottom: 6 }}>
-            Interrupt context attached ({interruptWords.length} words)
-          </div>
-        )}
-        {voiceError && (
-          <div className="muted" style={{ marginBottom: 6, color: "var(--red)" }}>
-            {voiceError}
-          </div>
-        )}
+
         <textarea
-          placeholder={listening ? "Listening…" : "Message the agent…"}
-          value={partial ? `${prompt}${prompt.trim() ? " " : ""}${partial}` : prompt}
-          onChange={(e) => {
-            setPartial("");
-            setPrompt(e.target.value);
-          }}
+          rows={2}
+          placeholder={state.listening ? "Listening…" : "Prompt…"}
+          value={
+            state.partial
+              ? `${state.prompt}${state.prompt.trim() ? " " : ""}${state.partial}`
+              : state.prompt
+          }
+          onChange={(e) => phoneActions.setPrompt(state, e.target.value)}
         />
-        <div className="row" style={{ marginTop: 8 }}>
-          {native && !listening && (
-            <button className="approve" disabled={!synced} onClick={handleSpeak}>
-              Speak
-            </button>
-          )}
+
+        {/* Way-big Cancel / Send */}
+        <div className="big-actions">
           <button
-            className="primary"
-            disabled={!synced || !draftText}
+            className="big-btn"
+            disabled={!state.listening && !draftText}
+            onClick={handleCancelDraft}
+          >
+            Cancel
+          </button>
+          <button
+            className="big-btn primary"
+            disabled={!state.synced || !draftText}
             onClick={handleSend}
           >
             Send
           </button>
-          {(listening || draftText) && (
-            <button className="ghost" onClick={handleCancelDraft}>
-              Cancel
-            </button>
-          )}
-          {(isRunning || speaking) && (
-            <button className="warn" disabled={!synced && isRunning} onClick={handleStop}>
-              Stop
-            </button>
-          )}
         </div>
-      </section>
+
+        {/* Call controls: Speak / Pause + Stop */}
+        {native ? (
+          <div className={`call-controls ${isRunning || state.speaking ? "" : "single"}`}>
+            {state.listening ? (
+              <button className="call-btn warn" onClick={handlePauseListening}>
+                Pause
+              </button>
+            ) : (
+              <button
+                className="call-btn approve"
+                disabled={!state.synced}
+                onClick={handleSpeak}
+              >
+                Speak
+              </button>
+            )}
+            {(isRunning || state.speaking) && (
+              <button
+                className="call-btn warn"
+                disabled={!state.synced && !state.speaking}
+                onClick={handleStop}
+              >
+                Stop
+              </button>
+            )}
+          </div>
+        ) : (
+          isRunning && (
+            <button
+              className="call-btn warn"
+              disabled={!state.synced}
+              onClick={handleStop}
+            >
+              Stop turn
+            </button>
+          )
+        )}
+
+        {native && (
+          <CallAudioBar
+            state={state}
+            onToggleAutoSpeak={() => {
+              const next = !state.autoSpeak;
+              phoneActions.setAutoSpeak(state, next);
+              if (!next) {
+                stopSpeaking()?.catch(() => {});
+                trackerRef.current.reset();
+                phoneActions.setSpeaking(state, false);
+              }
+            }}
+          />
+        )}
+      </div>
     </div>
   );
-}
+});
 
-function App() {
-  const [lines, setLines] = useState<string[]>([]);
+const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   const [pairingOffer, setPairingOffer] = useState("");
   const [connectSeq, setConnectSeq] = useState(() => (loadPairing() ? 1 : 0));
-  const [showSettings, setShowSettings] = useState(() => !loadPairing());
-  const [signalingStatus, setSignalingStatus] = useState<SignalingStatus>("offline");
-  const [linkStatus, setLinkStatus] = useState<LinkStatus>("offline");
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [view, setView] = useState<AgentControlView>({
-    synced: false,
-    sessions: [],
-    permissions: [],
-    decidedPermissionIds: new Set(),
-  });
   const controlRef = useRef<AgentControlLink | null>(null);
 
   useEffect(() => {
     if (connectSeq === 0) return;
-    const log = (line: string) => setLines((old) => [...old.slice(-80), line]);
+    const log = (line: string) => phoneActions.appendLog(state, line);
     const stop = startPhone(pairingOffer, {
       log,
-      onSignalingStatus: setSignalingStatus,
-      onLinkStatus: setLinkStatus,
+      onSignalingStatus: (s) => phoneActions.setSignalingStatus(state, s),
+      onLinkStatus: (s) => phoneActions.setLinkStatus(state, s),
       onDataChannel: (channel) => {
         controlRef.current?.close();
-        const link = new AgentControlLink(channel, log, (next) => {
-          if (controlRef.current === link) setView(next);
-        });
-        controlRef.current = link;
+        controlRef.current = new AgentControlLink(channel, state, log);
       },
     });
     return () => {
       stop();
       controlRef.current?.close();
       controlRef.current = null;
-      setView({
-        synced: false,
-        sessions: [],
-        permissions: [],
-        decidedPermissionIds: new Set(),
-      });
     };
-  }, [connectSeq]);
+  }, [connectSeq, state]);
 
-  const statusLabel = view.synced
-    ? "Synced"
-    : linkStatus !== "offline"
-      ? `Link ${linkStatus}`
-      : signalingStatus !== "offline"
-        ? `XMPP ${signalingStatus}`
-        : loadPairing()
-          ? "Offline"
-          : "Not paired";
-  const dotClass = view.synced
-    ? "online"
-    : signalingStatus === "connecting" || linkStatus === "connecting" || linkStatus === "reconnecting"
-      ? "connecting"
-      : "";
-
-  const sessionMap = new Map(view.sessions.map((s) => [s.id, s]));
-  const selectedSession = selectedSessionId ? sessionMap.get(selectedSessionId) ?? null : null;
-
-  const folders = new Map<string, AgentSessionData[]>();
-  for (const session of [...view.sessions].sort((a, b) =>
-    b.modified_at.localeCompare(a.modified_at),
-  )) {
-    const key = session.working_directory || "Other";
-    folders.set(key, [...(folders.get(key) ?? []), session]);
-  }
+  const selectedSession = state.selectedSession;
+  const inSession = Boolean(selectedSession && !state.showSettings);
 
   return (
-    <main>
-      <header className="topbar">
-        <div className="brand">
-          <span className={`dot ${dotClass}`} />
-          <span>Vii</span>
-          <span className="muted">{statusLabel}</span>
-          {view.permissions.length > 0 && (
-            <span className="pill inputNeeded">{view.permissions.length} pending</span>
-          )}
-        </div>
-        <button className="ghost" onClick={() => setShowSettings((v) => !v)}>
-          {showSettings ? "Done" : "Settings"}
-        </button>
-      </header>
+    <main className={`app-shell ${inSession ? "in-session" : ""}`}>
+      {!inSession && (
+        <header className="topbar">
+          <div className="brand">
+            <span className={`dot ${state.dotClass}`} />
+            <span>Vii</span>
+            <span className="muted">{state.statusLabel}</span>
+            {state.pendingPermissions.length > 0 && (
+              <span className="pill inputNeeded">
+                {state.pendingPermissions.length} pending
+              </span>
+            )}
+          </div>
+          <button
+            className="ghost"
+            onClick={() => phoneActions.setShowSettings(state, !state.showSettings)}
+          >
+            {state.showSettings ? "Done" : "Settings"}
+          </button>
+        </header>
+      )}
 
-      {showSettings && (
+      {state.showSettings && (
         <SettingsDrawer
-          lines={lines}
+          state={state}
           onPair={(text) => {
             setPairingOffer(text);
-            setShowSettings(false);
+            phoneActions.setPaired(state, true);
+            phoneActions.setShowSettings(state, false);
             setConnectSeq((n) => n + 1);
           }}
           onForget={() => {
             forgetPairing();
             setPairingOffer("");
             setConnectSeq(0);
-            setSignalingStatus("offline");
-            setLinkStatus("offline");
-            setSelectedSessionId(null);
-            setLines([]);
+            phoneActions.resetForForget(state);
           }}
-          onClose={() => setShowSettings(false)}
         />
       )}
 
-      {selectedSession ? (
+      {selectedSession && !state.showSettings ? (
         <SessionDetail
+          state={state}
           session={selectedSession}
-          permissions={view.permissions.filter((p) => p.session_id === selectedSession.id)}
-          decidedIds={view.decidedPermissionIds}
-          synced={view.synced}
-          onBack={() => setSelectedSessionId(null)}
           onSend={(text) => controlRef.current?.sendPrompt(selectedSession.id, text)}
           onCancel={() => controlRef.current?.cancelTurn(selectedSession.id)}
           onDecide={(id, decision, note) =>
@@ -626,67 +666,66 @@ function App() {
         />
       ) : (
         <div>
-          {view.permissions.map((perm) => (
-            <PermissionCard
-              key={perm.id}
-              permission={perm}
-              sessionTitle={sessionMap.get(perm.session_id)?.title || "Agent session"}
-              decided={view.decidedPermissionIds.has(perm.id)}
-              synced={view.synced}
-              onDecide={(id, decision, note) =>
-                controlRef.current?.decidePermission(id, decision, note)
-              }
-            />
+          {state.pendingPermissions.map((perm) => (
+            <div key={perm.id} style={{ marginBottom: 10 }}>
+              <PermissionCard
+                permission={perm}
+                sessionTitle={state.sessionsById.get(perm.session_id)?.title || "Agent session"}
+                decided={state.decidedPermissionIds.has(perm.id)}
+                synced={state.synced}
+                onDecide={(id, decision, note) =>
+                  controlRef.current?.decidePermission(id, decision, note)
+                }
+              />
+            </div>
           ))}
 
-          {!view.synced && loadPairing() && (
+          {!state.synced && loadPairing() && (
             <section className="card">
               <div className="muted">Connecting to desktop…</div>
-              <pre className="log">{lines.slice(-8).join("\n") || "Starting…"}</pre>
+              <pre className="log">{state.lines.slice(-8).join("\n") || "Starting…"}</pre>
             </section>
           )}
-          {view.synced && view.sessions.length === 0 && (
+          {state.synced && state.sessionsById.size === 0 && (
             <p className="muted">No active agent sessions on the desktop.</p>
           )}
 
-          {[...folders]
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(([folder, items]) => (
-              <div key={folder}>
-                <div className="workspace-title">{folder}</div>
-                {items.map((session) => {
-                  const hasPerm = view.permissions.some((p) => p.session_id === session.id);
-                  return (
-                    <button
-                      key={session.id}
-                      className="session-item"
-                      onClick={() => setSelectedSessionId(session.id)}
-                    >
-                      <div>
-                        <div className="session-title">{session.title || "New session"}</div>
-                        {session.last_message && (
-                          <div className="muted">
-                            {session.last_message.slice(0, 80)}
-                            {session.last_message.length > 80 ? "…" : ""}
-                          </div>
-                        )}
-                      </div>
-                      <span className={`pill ${hasPerm ? "inputNeeded" : session.status}`}>
-                        {hasPerm ? "permission" : session.status}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            ))}
+          {state.sessionsByWorkspace.map(([folder, items]) => (
+            <div key={folder}>
+              <div className="workspace-title">{folder}</div>
+              {items.map((session) => {
+                const hasPerm = state.pendingPermissions.some((p) => p.session_id === session.id);
+                return (
+                  <button
+                    key={session.id}
+                    className="session-item"
+                    onClick={() => phoneActions.selectSession(state, session.id)}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div className="session-title">{session.title || "New session"}</div>
+                      {session.last_message && (
+                        <div className="muted">
+                          {session.last_message.slice(0, 80)}
+                          {session.last_message.length > 80 ? "…" : ""}
+                        </div>
+                      )}
+                    </div>
+                    <span className={`pill ${hasPerm ? "inputNeeded" : session.status}`}>
+                      {hasPerm ? "permission" : session.status}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </div>
       )}
     </main>
   );
-}
+});
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <App state={appState} />
   </StrictMode>,
 );

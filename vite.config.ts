@@ -22,7 +22,14 @@ export default defineConfig({
     emptyOutDir: true,
     rolldownOptions: { input: host.pages.map((page) => fromRoot(`${host.root}/${page}/index.html`)) },
   },
-  resolve: { alias: { sivkit: `${sivkitPackage}/src` } },
+  resolve: {
+    alias: {
+      sivkit: `${sivkitPackage}/src`,
+      // Ensure sivkit and vii share one MobX instance when bundled from sibling repos.
+      mobx: fromRoot("node_modules/mobx"),
+    },
+    dedupe: ["mobx"],
+  },
   // Lets the dev server serve the shared and the sivkit files.
   server: { fs: { allow: [fromRoot("."), sivkitPackage] } },
 });
