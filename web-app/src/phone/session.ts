@@ -1,8 +1,8 @@
 import { acceptPairingConfirmation, type PairingOffer, pairingRequest } from "sivkit/peers/pairing";
-import type { Signal } from "sivkit/peers/peerLink";
+import type { LinkStatus, Signal } from "sivkit/peers/peerLink";
 import type { TrustedDevice, TrustStore } from "sivkit/peers/trust";
-import { type Account, type Envelope, XmppSignaling } from "sivkit/peers/xmppSignaling";
-import { createCall } from "../shared/call";
+import { type Account, type Envelope, type SignalingStatus, XmppSignaling } from "sivkit/peers/xmppSignaling";
+import { AGENT_SYNC_CHANNEL, createDataLink } from "../shared/call";
 import { loadIdentity } from "../shared/identity";
 
 // What the phone keeps after pairing: the account from the QR code and the paired desktop.
@@ -17,13 +17,20 @@ const deviceName = () =>
 
 type Log = (line: string) => void;
 
+export type PhoneSessionCallbacks = {
+  log: Log;
+  onDataChannel: (channel: RTCDataChannel) => void;
+  onSignalingStatus?: (status: SignalingStatus) => void;
+  onLinkStatus?: (status: LinkStatus) => void;
+};
+
 // Starts the phone side and returns a stop function, which also works before the start completes.
-export function startPhone(pairingText: string, log: Log): () => void {
+export function startPhone(pairingText: string, callbacks: PhoneSessionCallbacks): () => void {
   let stop = () => {};
   let stopped = false;
-  connect(pairingText, log).then(
+  connect(pairingText, callbacks).then(
     (stopPhone) => (stopped ? stopPhone() : (stop = stopPhone)),
-    (error) => log(`error: ${error}`),
+    (error) => callbacks.log(`error: ${error}`),
   );
   return () => {
     stopped = true;
@@ -31,7 +38,8 @@ export function startPhone(pairingText: string, log: Log): () => void {
   };
 }
 
-async function connect(pairingText: string, log: Log): Promise<() => void> {
+async function connect(pairingText: string, callbacks: PhoneSessionCallbacks): Promise<() => void> {
+  const { log } = callbacks;
   const identity = await loadIdentity();
   const offer = pairingText.trim() ? (JSON.parse(pairingText) as PairingOffer) : null;
   // A new pairing replaces the paired desktop.
@@ -60,11 +68,11 @@ async function connect(pairingText: string, log: Log): Promise<() => void> {
     const desktop = offer && (await acceptPairingConfirmation(identity, trust, offer, envelope));
     if (!desktop) return log("ignored a message from an unknown key");
     log(`paired with ${desktop.name}`);
-    call.start();
+    link.start();
   }
 
   function onDesktopOnline() {
-    if (loadPairing()) return call.start();
+    if (loadPairing()) return link.start();
     if (!offer) return;
     pairingRequest(identity, offer, deviceName()).then((request) => {
       xmpp.sendEnvelope(request);
@@ -72,22 +80,31 @@ async function connect(pairingText: string, log: Log): Promise<() => void> {
     }, fail);
   }
 
-  const call = createCall((signal) => {
-    const desktop = loadPairing()?.desktop;
-    if (desktop) xmpp.send(desktop.publicKey, signal).catch(fail);
-  }, log);
+  const link = createDataLink({
+    send: (signal) => {
+      const desktop = loadPairing()?.desktop;
+      if (desktop) xmpp.send(desktop.publicKey, signal).catch(fail);
+    },
+    log,
+    getIceServers: () => xmpp.discoverIceServers(),
+    onStatus: callbacks.onLinkStatus,
+    onDataChannel: (channel) => {
+      if (channel.label === AGENT_SYNC_CHANNEL) callbacks.onDataChannel(channel);
+    },
+  });
   const xmpp = new XmppSignaling(account, "phone", "desktop", identity, trust, {
     log,
+    onStatus: callbacks.onSignalingStatus,
     onPeerOnline: onDesktopOnline,
     onMessage: (_desktop, message) => {
       const signal = message as Signal;
-      if (signal.type === "answer") call.receive(signal);
+      if (signal.type === "answer") link.receive(signal);
     },
     onUnknownSender,
   });
 
   return () => {
-    call.close();
+    link.close();
     xmpp.disconnect();
   };
 }

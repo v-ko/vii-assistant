@@ -2,7 +2,7 @@ import hmac
 from typing import Any
 
 import sivkit
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, WebSocket
 from pydantic import BaseModel
 
 import assistant.actions.app as app_actions
@@ -134,3 +134,20 @@ def phone_device(body: PhoneDevice) -> CommandResponse:
 def phone_password_changed() -> CommandResponse:
     sivkit.call_delayed(phone_actions.password_changed, 0)
     return CommandResponse(success=True, message="Password saved")
+
+
+WS_AUTH_SUBPROTOCOL = "vii-token"
+
+
+@router.websocket("/ws/agent-sync")
+async def agent_sync_ws(websocket: WebSocket) -> None:
+    subprotocols = websocket.scope.get("subprotocols") or []
+    token = (
+        subprotocols[1]
+        if len(subprotocols) >= 2 and subprotocols[0] == WS_AUTH_SUBPROTOCOL
+        else ""
+    )
+    if not hmac.compare_digest(token.encode(), PAGE_TOKEN.encode()):
+        await websocket.close(code=4401, reason="Unauthorized")
+        return
+    await vii.agent_sync_endpoint.serve(websocket, subprotocol=WS_AUTH_SUBPROTOCOL)

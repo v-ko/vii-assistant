@@ -106,9 +106,10 @@ def main(command, measure_command_send_time):
 
     set_model(vii.get_config().selected_model)
 
-    # Start desktop server as independent service
+    # Start desktop server on the Qt/qasync event loop
     desktop_server = DesktopServer(DEFAULT_DESKTOP_SERVER_PORT)
     desktop_server.start()
+    qt_app.aboutToQuit.connect(desktop_server.stop)
 
     from assistant.web.background_page import PhoneBackgroundPage
 

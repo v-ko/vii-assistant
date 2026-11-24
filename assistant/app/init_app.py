@@ -1,6 +1,10 @@
 """One-shot app initialization — services, view models, and Qt app for the assistant."""
 
+from sivkit.storage.starlette_sync import StarletteSyncEndpoint
+
 from assistant.actions.recording import set_transcribing_active
+from assistant.agents.ahp_backend import AhpBackend
+from assistant.agents.service import AgentSessionService
 from assistant.app.headless_app import ViiHeadlessApp
 from assistant.app.qml_app import ViiQmlApp
 from assistant.app.view_state import AppViewState
@@ -81,6 +85,14 @@ def init_app(facade) -> ViiQmlApp:
     facade._transcription_orchestrator.set_on_transcribing_changed(
         set_transcribing_active
     )
+
+    agent_sessions = AgentSessionService()
+    agent_sessions.set_backend(AhpBackend(events=agent_sessions))
+    facade._agent_sessions = agent_sessions
+    facade._agent_sync_endpoint = StarletteSyncEndpoint(
+        agent_sessions.store, role="authority"
+    )
+    agent_sessions.start()
 
     # Cross-vertical wiring
     qt_app.snippet_view_model.region_captured.connect(handle_snippet_result)

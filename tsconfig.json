@@ -3,12 +3,14 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable", "WebWorker"],
     "jsx": "react-jsx",
     "types": [],
     "strict": true,
     "noEmit": true,
-    "verbatimModuleSyntax": true,
+    // The sivkit sources need these two, and they do not mark their type-only imports.
+    "experimentalDecorators": true,
+    "isolatedModules": true,
     "skipLibCheck": true,
     "paths": {
       // The sivkit sources from the sibling repository.

@@ -1,5 +1,5 @@
+import asyncio
 import logging
-import threading
 
 import uvicorn
 from fastapi import FastAPI
@@ -12,37 +12,44 @@ from assistant.server.routes import router
 log = logging.getLogger(__name__)
 
 
+class _LoopServer(uvicorn.Server):
+    """Uvicorn server scheduled as a task on the Qt/qasync event loop."""
+
+    def install_signal_handlers(self) -> None:
+        # main.py already configures SIGINT for Qt.
+        pass
+
+
 class DesktopServer:
+    """Runs FastAPI/uvicorn on the Qt/qasync asyncio loop so stores stay single-threaded."""
+
     def __init__(self, port: int):
-        self.thread = None
         self._port = port
+        self.server: _LoopServer | None = None
+        self._serve_task: asyncio.Task | None = None
 
     @property
     def port(self) -> int:
         return self._port
 
-    def start(self):
-        # Check if the port is already in use
+    def start(self) -> None:
         if port_is_taken(self.port):
             raise RuntimeError(f"Port {self.port} is already in use")
 
-        # Create the FastAPI app
         app = FastAPI(title="Screenshot Assistant API")
-
-        # Include the router
         app.include_router(router)
         self._mount_web_app(app)
 
-        # Configure the server
         config = uvicorn.Config(
-            app=app, host="127.0.0.1", port=self.port, log_level="info"
+            app=app,
+            host="127.0.0.1",
+            port=self.port,
+            log_level="info",
+            timeout_graceful_shutdown=2,
         )
-        self.server = uvicorn.Server(config=config)
-
-        # Start the server in a thread
-        self.thread = threading.Thread(target=self.server.run)
-        self.thread.daemon = True
-        self.thread.start()
+        self.server = _LoopServer(config=config)
+        loop = asyncio.get_event_loop()
+        self._serve_task = loop.create_task(self.server.serve())
 
         print(f"Server started at http://localhost:{self.port}")
 
@@ -58,7 +65,6 @@ class DesktopServer:
         # Each page is a folder with an index.html, for example /phone-link/.
         app.mount("/", StaticFiles(directory=WEB_APP_DIST, html=True), name="web_app")
 
-    def stop(self):
-        if self.thread and self.thread.is_alive():
+    def stop(self) -> None:
+        if self.server is not None:
             self.server.should_exit = True
-            self.thread.join()

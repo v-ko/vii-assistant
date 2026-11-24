@@ -7,8 +7,9 @@ import {
 import type { Signal } from "sivkit/peers/peerLink";
 import type { TrustedDevice, TrustStore } from "sivkit/peers/trust";
 import { type Account, type Envelope, XmppSignaling } from "sivkit/peers/xmppSignaling";
-import { createCall } from "../../shared/call";
+import { AGENT_SYNC_CHANNEL, createDataLink } from "../../shared/call";
 import { loadIdentity } from "../../shared/identity";
+import { relayDataChannel } from "./syncRelay";
 
 declare global {
   // vii sets this before the page's code runs.
@@ -98,9 +99,19 @@ export async function startLink(log: Log): Promise<void> {
     if (pairing && !code) await showOffer();
   }
 
-  const call = createCall((signal) => {
-    if (phone) xmpp.send(phone.publicKey, signal).catch(fail);
-  }, log);
+  let stopRelay: (() => void) | null = null;
+  const link = createDataLink({
+    send: (signal) => {
+      if (phone) xmpp.send(phone.publicKey, signal).catch(fail);
+    },
+    log,
+    getIceServers: () => xmpp.discoverIceServers(),
+    onDataChannel: (channel) => {
+      if (channel.label !== AGENT_SYNC_CHANNEL) return;
+      stopRelay?.();
+      stopRelay = relayDataChannel(channel, apiToken, log);
+    },
+  });
   const xmpp = new XmppSignaling(config, "desktop", "phone", identity, trust, {
     log,
     onStatus: (status) => {
@@ -113,7 +124,7 @@ export async function startLink(log: Log): Promise<void> {
     },
     onMessage: async (device, message) => {
       const signal = message as Signal | { type: "pair" };
-      if (signal.type === "offer") call.receive(signal);
+      if (signal.type === "offer") link.receive(signal);
       // The phone asks again when the confirmation got lost.
       if (signal.type === "pair") await xmpp.send(device.publicKey, { type: "paired" } satisfies PairingConfirmation);
     },

@@ -3,7 +3,99 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Vii phone</title>
+    <title>Vii</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #111318;
+        --surface: #1a1e26;
+        --surface-2: #232936;
+        --border: #2e3545;
+        --text: #eef1f7;
+        --muted: #9aa3b2;
+        --accent: #4c8dff;
+        --green: #32c48d;
+        --amber: #f5a524;
+        --red: #f05252;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 16px;
+        line-height: 1.4;
+      }
+      main {
+        max-width: 640px;
+        margin: 0 auto;
+        padding: calc(12px + var(--safe-area-inset-top, env(safe-area-inset-top, 0px)))
+          14px
+          calc(32px + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+      }
+      header.topbar {
+        display: flex; align-items: center; justify-content: space-between;
+        gap: 8px; padding-bottom: 12px; border-bottom: 1px solid var(--border);
+        margin-bottom: 14px;
+      }
+      .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 18px; }
+      .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+      .dot.online { background: var(--green); }
+      .dot.connecting { background: var(--amber); }
+      .muted { color: var(--muted); font-size: 13px; }
+      .card {
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: 12px; padding: 12px; margin-bottom: 12px;
+      }
+      .perm-card { border-color: var(--amber); background: #221d14; }
+      .perm-card h3 { margin: 0 0 6px; font-size: 15px; color: var(--amber); }
+      .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      .between { justify-content: space-between; }
+      button {
+        border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+        border-radius: 10px; padding: 10px 14px; font-size: 15px; font-weight: 600;
+        cursor: pointer;
+      }
+      button:disabled { opacity: 0.45; cursor: default; }
+      button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      button.approve { background: #1c6b4e; border-color: var(--green); color: #fff; }
+      button.deny { background: #6b2020; border-color: var(--red); color: #fff; }
+      button.ghost { background: transparent; padding: 6px 10px; font-size: 13px; }
+      input[type="text"], textarea {
+        width: 100%; background: var(--bg); color: var(--text);
+        border: 1px solid var(--border); border-radius: 10px;
+        padding: 10px 12px; font: inherit;
+      }
+      textarea { min-height: 76px; resize: vertical; }
+      .workspace-title {
+        font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em;
+        color: var(--muted); margin: 14px 2px 6px; word-break: break-all;
+      }
+      .session-item {
+        width: 100%; text-align: left; display: flex; align-items: center;
+        justify-content: space-between; gap: 10px; padding: 12px;
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: 12px; margin-bottom: 8px;
+      }
+      .session-title { font-weight: 600; }
+      .pill {
+        font-size: 12px; padding: 3px 8px; border-radius: 999px;
+        background: var(--surface-2); color: var(--muted); white-space: nowrap;
+      }
+      .pill.running { color: var(--accent); }
+      .pill.inputNeeded { color: var(--amber); }
+      .pill.error { color: var(--red); }
+      .reply {
+        white-space: pre-wrap; word-break: break-word;
+        max-height: 45vh; overflow-y: auto; font-size: 15px;
+      }
+      pre.log {
+        font-size: 12px; color: var(--muted); max-height: 180px; overflow: auto;
+        background: var(--bg); padding: 8px; border-radius: 8px; margin: 8px 0 0;
+      }
+      video { width: 100%; border-radius: 10px; margin-top: 8px; }
+    </style>
   </head>
   <body>
     <div id="root"></div>

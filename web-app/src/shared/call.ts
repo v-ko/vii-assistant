@@ -1,39 +1,51 @@
-import { PeerLink, type Signal } from "sivkit/peers/peerLink";
+import { type LinkStatus, PeerLink, type Signal } from "sivkit/peers/peerLink";
 
-export type Call = { start: () => void; receive: (signal: Signal) => void; close: () => void };
+export const AGENT_SYNC_CHANNEL = "agent-sync";
 
-// The phone calls and sends its microphone; the desktop answers and plays it.
-export function createCall(send: (signal: Signal) => void, log: (line: string) => void): Call {
-  // Opened once and reused when the desktop comes online again.
-  let microphone: Promise<MediaStream> | null = null;
-  const player = new Audio();
-  const fail = (error: unknown) => log(`error: ${error}`);
+export type DataLink = {
+  start: () => void;
+  receive: (signal: Signal) => void;
+  close: () => void;
+};
+
+export type DataLinkOptions = {
+  send: (signal: Signal) => void;
+  log: (line: string) => void;
+  getIceServers?: () => Promise<RTCIceServer[]>;
+  onDataChannel: (channel: RTCDataChannel) => void;
+  onStatus?: (status: LinkStatus) => void;
+};
+
+const FALLBACK_ICE_SERVERS: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
+
+// Data-only WebRTC link carrying the named sivkit store-sync channel (no audio tracks).
+export function createDataLink(options: DataLinkOptions): DataLink {
+  const fail = (error: unknown) => options.log(`error: ${error}`);
   const link = new PeerLink({
-    send,
-    log,
-    onStatus: (status) => log(`call ${status}`),
-    onTrack: (track) => {
-      player.srcObject = new MediaStream([track]);
-      player.play().catch(fail);
-      log("receiving audio");
+    send: options.send,
+    log: options.log,
+    getIceServers: async () => {
+      const discovered = options.getIceServers ? await options.getIceServers() : [];
+      if (discovered.length > 0) return discovered;
+      options.log("using fallback STUN server");
+      return FALLBACK_ICE_SERVERS;
     },
+    onStatus: (status) => {
+      options.log(`link ${status}`);
+      options.onStatus?.(status);
+    },
+    onDataChannel: options.onDataChannel,
   });
 
   async function start() {
-    // XMPP can come back while the call still runs.
+    // XMPP can reconnect while the peer connection is still up.
     if (link.connected) return;
-    microphone ??= navigator.mediaDevices.getUserMedia({ audio: true });
-    await link.call((await microphone).getAudioTracks());
+    await link.call([], [AGENT_SYNC_CHANNEL]);
   }
 
   return {
     start: () => void start().catch(fail),
     receive: (signal) => void link.receive(signal).catch(fail),
-    close: () => {
-      link.close();
-      // A denied request was already logged by start.
-      microphone?.then((stream) => stream.getTracks().forEach((track) => track.stop()), () => {});
-      player.srcObject = null;
-    },
+    close: () => link.close(),
   };
 }

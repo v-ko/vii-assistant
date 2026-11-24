@@ -16,9 +16,12 @@ from assistant.services.config_file_adapter import CONFIG_FILE, ConfigFileAdapte
 from assistant.utils.misc import get_screen_by_name
 
 if TYPE_CHECKING:
-    from assistant.services.experiments_manager import ExperimentsManager
+    from sivkit.storage.starlette_sync import StarletteSyncEndpoint
+
+    from assistant.agents.service import AgentSessionService
     from assistant.app.qml_app import ViiQmlApp
     from assistant.services.audio_recording import AudioRecordingService
+    from assistant.services.experiments_manager import ExperimentsManager
     from assistant.services.project_manager import SessionManager, ViiProjectManager
     from assistant.services.transcription_orchestrator import TranscriptionOrchestrator
 
@@ -34,6 +37,8 @@ class Facade:
     _experiments_manager: ExperimentsManager | None = None
     _audio_recording_service: AudioRecordingService | None = None
     _transcription_orchestrator: TranscriptionOrchestrator | None = None
+    _agent_sessions: AgentSessionService | None = None
+    _agent_sync_endpoint: StarletteSyncEndpoint | None = None
 
     def __init__(self):
         self._config_store = InMemoryStore()
@@ -171,6 +176,22 @@ class Facade:
                 "Transcription orchestrator not initialized; call init_app() first"
             )
         return self._transcription_orchestrator
+
+    @property
+    def agent_sessions(self) -> AgentSessionService:
+        if self._agent_sessions is None:
+            raise RuntimeError(
+                "Agent session service not initialized; call init_app() first"
+            )
+        return self._agent_sessions
+
+    @property
+    def agent_sync_endpoint(self) -> StarletteSyncEndpoint:
+        if self._agent_sync_endpoint is None:
+            raise RuntimeError(
+                "Agent sync endpoint not initialized; call init_app() first"
+            )
+        return self._agent_sync_endpoint
 
     # Model/client selection removed; single client in use.
 
