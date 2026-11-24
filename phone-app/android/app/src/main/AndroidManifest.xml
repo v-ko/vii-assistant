@@ -22,7 +22,19 @@
             </intent-filter>
 
         </activity>
+
+        <service
+            android:name=".ViiSessionService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
     </application>
+
+    <!-- Required on Android 11+ so SpeechRecognizer can resolve the system recognition service. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <!-- Permissions -->
 
@@ -32,4 +44,8 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Capacitor asks for this when the page requests the camera to scan the pairing code. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 </manifest>

@@ -4,8 +4,28 @@ import type { LinkStatus } from "sivkit/peers/peerLink";
 import type { SignalingStatus } from "sivkit/peers/xmppSignaling";
 import { AgentControlLink, type AgentControlView } from "./agentLink";
 import type { AgentSessionData, PermissionRequestData } from "./entities";
+import {
+  type AudioDevice,
+  type AudioDevices,
+  audioDevices,
+  cancelListening,
+  hasNativeVoice,
+  onAudioDevicesChanged,
+  onSttPartial,
+  onSttResult,
+  onSttState,
+  onTtsDone,
+  onTtsError,
+  onTtsStart,
+  setAudioDevice,
+  setInSession,
+  speak,
+  startListening,
+  stopSpeaking,
+} from "./native";
 import { canScanQrCodes, scanQrCode } from "./scan";
 import { forgetPairing, loadPairing, startPhone } from "./session";
+import { formatInterruptPrompt, SpeechBatcher, VoiceReplyTracker } from "./speech";
 
 function QrScanner({
   onCode,
@@ -159,6 +179,50 @@ function SettingsDrawer({
   );
 }
 
+const deviceLabel = (device: AudioDevice) =>
+  device.kind === "phone"
+    ? "Phone"
+    : device.kind === "speaker"
+      ? "Speaker"
+      : device.name || "Headphones";
+
+function AudioDeviceBar() {
+  const [found, setFound] = useState<AudioDevices | null>(null);
+  useEffect(() => {
+    const load = () => audioDevices()?.then(setFound, () => {});
+    audioDevices()?.then((start) => {
+      const saved = localStorage.getItem("audioDevice");
+      const chosen = start.devices.find((d) => d.kind === saved);
+      const headphones = start.devices.some((d) => d.kind === "headphones");
+      if (chosen && !headphones && chosen.id !== start.current) {
+        setAudioDevice(chosen.id)?.then(load, () => setFound(start));
+      } else {
+        setFound(start);
+      }
+    }, () => {});
+    const handle = onAudioDevicesChanged(load);
+    return () => void handle?.remove();
+  }, []);
+
+  if (!found || found.devices.length < 2) return null;
+  return (
+    <div className="row" style={{ marginBottom: 10 }}>
+      {found.devices.map((device) => (
+        <button
+          key={device.id}
+          className={`chip ${device.id === found.current ? "chosen" : ""}`}
+          onClick={() => {
+            localStorage.setItem("audioDevice", device.kind);
+            setAudioDevice(device.id)?.catch(() => {});
+          }}
+        >
+          {deviceLabel(device)}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function SessionDetail({
   session,
   permissions,
@@ -178,8 +242,155 @@ function SessionDetail({
   onCancel: () => void;
   onDecide: (permissionId: string, decision: "approve" | "deny", note: string) => void;
 }) {
+  const native = hasNativeVoice();
   const [prompt, setPrompt] = useState("");
-  const canCancel = session.status === "running" || session.status === "inputNeeded";
+  const [partial, setPartial] = useState("");
+  const [listening, setListening] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [voiceError, setVoiceError] = useState("");
+  const [interruptWords, setInterruptWords] = useState<string[]>([]);
+  const [autoSpeak, setAutoSpeak] = useState(
+    () => native && localStorage.getItem("autoSpeak") !== "false",
+  );
+
+  const batcherRef = useRef(new SpeechBatcher());
+  const trackerRef = useRef(new VoiceReplyTracker());
+  const spokenMsgRef = useRef(session.last_message);
+  const prevStatusRef = useRef(session.status);
+
+  // Foreground service + proximity screen-off while inside a session on Android.
+  useEffect(() => {
+    if (!native) return;
+    setInSession(true, session.title || "Agent session")?.catch(() => {});
+    return () => {
+      cancelListening()?.catch(() => {});
+      stopSpeaking()?.catch(() => {});
+      setInSession(false)?.catch(() => {});
+    };
+  }, [native, session.id]);
+
+  // Native STT & TTS event listeners.
+  useEffect(() => {
+    if (!native) return;
+    const hPartial = onSttPartial((text) => setPartial(text));
+    const hResult = onSttResult((text) => {
+      setPartial("");
+      if (!text) return;
+      setPrompt((old) => (old.trim() ? `${old.trim()} ${text}` : text));
+    });
+    const hState = onSttState(({ listening: isListening, error }) => {
+      setListening(isListening);
+      if (error) setVoiceError(error);
+    });
+    const hStart = onTtsStart((id) => {
+      trackerRef.current.markStarted(id);
+      setSpeaking(trackerRef.current.isSpeaking);
+    });
+    const hDone = onTtsDone((id) => {
+      trackerRef.current.markDone(id);
+      setSpeaking(trackerRef.current.isSpeaking);
+    });
+    const hErr = onTtsError((id) => {
+      trackerRef.current.markFailed(id);
+      setSpeaking(trackerRef.current.isSpeaking);
+    });
+    return () => {
+      void hPartial?.remove();
+      void hResult?.remove();
+      void hState?.remove();
+      void hStart?.remove();
+      void hDone?.remove();
+      void hErr?.remove();
+    };
+  }, [native]);
+
+  // Stream newly arrived reply text into on-device TTS sentence by sentence.
+  useEffect(() => {
+    const msg = session.last_message;
+    // Never speak over active dictation; still advance spokenMsgRef so skipped text isn't read later.
+    if (!native || !autoSpeak || listening) {
+      spokenMsgRef.current = msg;
+      prevStatusRef.current = session.status;
+      return;
+    }
+
+    // Detect a new turn whenever last_message no longer extends the previously spoken prefix.
+    if (!msg.startsWith(spokenMsgRef.current)) {
+      batcherRef.current.reset();
+      trackerRef.current.reset();
+      spokenMsgRef.current = "";
+    }
+
+    const speakSentences = (sentences: string[]) => {
+      for (const sentence of sentences) {
+        const id = trackerRef.current.enqueue(sentence);
+        setSpeaking(true);
+        speak(id, sentence)?.catch(() => {
+          trackerRef.current.markFailed(id);
+          setSpeaking(trackerRef.current.isSpeaking);
+        });
+      }
+    };
+
+    if (msg.length > spokenMsgRef.current.length) {
+      const delta = msg.slice(spokenMsgRef.current.length);
+      spokenMsgRef.current = msg;
+      speakSentences(batcherRef.current.feed(delta));
+    }
+
+    if (prevStatusRef.current === "running" && session.status !== "running") {
+      speakSentences(batcherRef.current.flush());
+    }
+    prevStatusRef.current = session.status;
+  }, [native, autoSpeak, listening, session.last_message, session.status]);
+
+  const draftText = [prompt.trim(), partial.trim()].filter(Boolean).join(" ");
+  const isRunning = session.status === "running" || session.status === "inputNeeded";
+
+  const handleSpeak = () => {
+    setVoiceError("");
+    batcherRef.current.reset();
+    if (speaking) {
+      stopSpeaking()?.catch(() => {});
+      const heard = trackerRef.current.interrupt();
+      if (heard.length > 0) setInterruptWords(heard);
+      setSpeaking(false);
+    }
+    startListening()?.catch((err) => setVoiceError(String(err)));
+  };
+
+  const handleCancelDraft = () => {
+    cancelListening()?.catch(() => {});
+    setListening(false);
+    setPrompt("");
+    setPartial("");
+    setVoiceError("");
+  };
+
+  const handleSend = () => {
+    if (!draftText) return;
+    if (listening) {
+      cancelListening()?.catch(() => {});
+      setListening(false);
+    }
+    const payload = formatInterruptPrompt(draftText, interruptWords);
+    onSend(payload);
+    setPrompt("");
+    setPartial("");
+    setInterruptWords([]);
+    setVoiceError("");
+  };
+
+  const handleStop = () => {
+    if (speaking) {
+      stopSpeaking()?.catch(() => {});
+      const heard = trackerRef.current.interrupt();
+      if (heard.length > 0) setInterruptWords(heard);
+      setSpeaking(false);
+    }
+    batcherRef.current.reset();
+    if (isRunning) onCancel();
+  };
 
   return (
     <div>
@@ -187,15 +398,36 @@ function SessionDetail({
         <button className="ghost" onClick={onBack}>
           ← Sessions
         </button>
-        <span className={`pill ${session.status}`}>{session.status}</span>
+        <div className="row">
+          {native && (
+            <button
+              className={`chip ${autoSpeak ? "chosen" : ""}`}
+              onClick={() => {
+                const next = !autoSpeak;
+                setAutoSpeak(next);
+                localStorage.setItem("autoSpeak", String(next));
+                if (!next) {
+                  stopSpeaking()?.catch(() => {});
+                  trackerRef.current.reset();
+                  setSpeaking(false);
+                }
+              }}
+            >
+              {autoSpeak ? "Voice on" : "Voice off"}
+            </button>
+          )}
+          <span className={`pill ${session.status}`}>{session.status}</span>
+        </div>
       </div>
 
       <h2 style={{ margin: "0 0 4px", fontSize: 19 }}>{session.title || "New session"}</h2>
       {session.working_directory && (
-        <p className="muted" style={{ margin: "0 0 12px" }}>
+        <p className="muted" style={{ margin: "0 0 10px" }}>
           {session.working_directory}
         </p>
       )}
+
+      {native && <AudioDeviceBar />}
 
       {permissions.map((perm) => (
         <PermissionCard
@@ -209,8 +441,9 @@ function SessionDetail({
       ))}
 
       <section className="card">
-        <div className="muted" style={{ marginBottom: 6 }}>
-          Last message
+        <div className="row between" style={{ marginBottom: 6 }}>
+          <span className="muted">Last message</span>
+          {speaking && <span className="pill running">Speaking…</span>}
         </div>
         <div className="reply">
           {session.last_message || <span className="muted">No reply yet.</span>}
@@ -218,25 +451,51 @@ function SessionDetail({
       </section>
 
       <section className="card">
+        {listening && (
+          <div className="muted" style={{ marginBottom: 6 }}>
+            <span className="recording-dot" />
+            Listening… tap Send when done.
+          </div>
+        )}
+        {interruptWords.length > 0 && (
+          <div className="muted" style={{ marginBottom: 6 }}>
+            Interrupt context attached ({interruptWords.length} words)
+          </div>
+        )}
+        {voiceError && (
+          <div className="muted" style={{ marginBottom: 6, color: "var(--red)" }}>
+            {voiceError}
+          </div>
+        )}
         <textarea
-          placeholder="Message the agent…"
-          value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
+          placeholder={listening ? "Listening…" : "Message the agent…"}
+          value={partial ? `${prompt}${prompt.trim() ? " " : ""}${partial}` : prompt}
+          onChange={(e) => {
+            setPartial("");
+            setPrompt(e.target.value);
+          }}
         />
         <div className="row" style={{ marginTop: 8 }}>
+          {native && !listening && (
+            <button className="approve" disabled={!synced} onClick={handleSpeak}>
+              Speak
+            </button>
+          )}
           <button
             className="primary"
-            disabled={!synced || !prompt.trim()}
-            onClick={() => {
-              onSend(prompt);
-              setPrompt("");
-            }}
+            disabled={!synced || !draftText}
+            onClick={handleSend}
           >
             Send
           </button>
-          {canCancel && (
-            <button className="deny" disabled={!synced} onClick={onCancel}>
-              Cancel turn
+          {(listening || draftText) && (
+            <button className="ghost" onClick={handleCancelDraft}>
+              Cancel
+            </button>
+          )}
+          {(isRunning || speaking) && (
+            <button className="warn" disabled={!synced && isRunning} onClick={handleStop}>
+              Stop
             </button>
           )}
         </div>

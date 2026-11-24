@@ -1,6 +1,6 @@
 // Phone-side sivkit store synchronized with vii over the WebRTC data channel.
 import { InMemoryStore } from "sivkit/storage/domain-store/InMemoryStore";
-import { dataChannelTransport, WebSocketSyncService } from "sivkit/storage/sync/WebSocketSyncService";
+import { dataChannelTransport, WebSocketSyncedStore } from "sivkit/storage/sync/WebSocketSyncedStore";
 import {
   AgentSession,
   type AgentSessionData,
@@ -22,7 +22,7 @@ type Log = (line: string) => void;
 
 export class AgentControlLink {
   private readonly store = new InMemoryStore();
-  private readonly sync: WebSocketSyncService;
+  private readonly sync: WebSocketSyncedStore;
   private readonly onChange: (view: AgentControlView) => void;
   private readonly log: Log;
   private synced = false;
@@ -32,7 +32,7 @@ export class AgentControlLink {
   constructor(channel: RTCDataChannel, log: Log, onChange: (view: AgentControlView) => void) {
     this.log = log;
     this.onChange = onChange;
-    this.sync = new WebSocketSyncService({
+    this.sync = new WebSocketSyncedStore({
       role: "receiver",
       transport: dataChannelTransport(channel),
       onDisconnected: () => {
