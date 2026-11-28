@@ -13,7 +13,7 @@ dependencies = [
   "Pillow",
   "numpy",
   "click",
-  "sivkit",
+  "sivkit>=0.16.0",
   "pytesseract",
   "httpx",
   "segno",
