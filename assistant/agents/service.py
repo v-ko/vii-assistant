@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 from sivkit.storage.delta import Delta
 from sivkit.storage.in_memory_store import InMemoryStore
+from sivkit.storage.origin import Origin
 
 from assistant.actions.agents import (
     append_last_message,
@@ -44,7 +46,14 @@ class AgentSessionService:
         self._handled_command_seq = 0
         self._handled_decisions: set[str] = set()
         self._reply_turns: dict[str, str] = {}
+        self._is_remote_origin: Callable[[Origin | None], bool] = lambda _o: False
         self.store.add_on_changes_callback(self._on_store_changes)
+
+    def set_remote_origin_filter(
+        self, predicate: Callable[[Origin | None], bool]
+    ) -> None:
+        """Identify which store-change origins come from connected phone clients."""
+        self._is_remote_origin = predicate
 
     @property
     def connected(self) -> bool:
@@ -135,8 +144,8 @@ class AgentSessionService:
 
     # --- Remote store change dispatch ------------------------------------
 
-    def _on_store_changes(self, delta: Delta, origin: str | None) -> None:
-        if origin != "remote":
+    def _on_store_changes(self, delta: Delta, origin: Origin | None) -> None:
+        if not self._is_remote_origin(origin):
             return
         touched = delta.asdict()
         if PHONE_COMMAND_ID in touched:

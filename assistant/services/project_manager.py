@@ -166,19 +166,22 @@ class ViiProjectManager:
 
         self.hybrid_segment_service = HybridSegmentService()
 
+        # Write-authority guard FIRST: raises ValueError if this process (the
+        # client) writes a server-owned field before any downstream side effect.
+        from assistant.inference.authority import authority_guard
+
+        def _authority_guard(delta, origin=None):
+            if self._sync_client is not None and origin is self._sync_client.origin:
+                return
+            authority_guard("vii-assistant", delta)
+
+        context_manager._store.add_on_changes_callback(_authority_guard)
+
         # Wire hybrid context processing to store changes
         def _on_hybrid(delta, origin=None):
             _ = handle_hybrid_context_delta(self.hybrid_segment_service, delta, origin)
 
         context_manager._store.add_on_changes_callback(_on_hybrid)
-
-        # Write-authority guard: raises ValueError if this process (the client)
-        # writes a server-owned field.
-        from assistant.inference.authority import authority_guard
-
-        context_manager._store.add_on_changes_callback(
-            lambda d, o: authority_guard("vii-assistant", d, o)
-        )
 
     # Task/system prompt -------------------------------------------------
     def set_task(self, task: str) -> None:

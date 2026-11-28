@@ -10,13 +10,16 @@ assertion*: it fires on every local write and raises ``ValueError`` when a side
 touches a field it does not own, so the offending code path fails loud instead
 of silently producing a split-brain state.
 
-It is wired as the FIRST on-changes callback on each store, with the role
-hard-coded via a lambda::
+It is wired as the FIRST on-changes callback on each store, skipping only the
+known peer sync token::
 
-    store.add_on_changes_callback(lambda d, o: authority_guard("inference-server", d, o))
-    store.add_on_changes_callback(lambda d, o: authority_guard("vii-assistant", d, o))
+    def _guard(delta: Delta, origin: Origin | None) -> None:
+        if origin is sync.origin:
+            return
+        authority_guard("inference-server", delta)
 
-Remote deltas were already validated at their source store, so they are skipped.
+Note: skipping the peer token preserves the current development-time local guard;
+inbound validation at the receive boundary is a separate review track.
 """
 
 from __future__ import annotations
@@ -24,14 +27,8 @@ from __future__ import annotations
 from sivkit.storage.delta import Delta
 
 
-def authority_guard(role: str, delta: Delta, origin: str | None) -> None:
-    """Raise ValueError if ``role`` writes a field it does not own.
-
-    Only local writes are checked; remote deltas (``origin == "remote"``) were
-    already validated at the peer that produced them.
-    """
-    if origin == "remote":
-        return
+def authority_guard(role: str, delta: Delta) -> None:
+    """Raise ValueError if ``role`` writes a field it does not own."""
     for change in delta.changes():
         if change.is_create():
             # Items are created with their full state by whichever side births

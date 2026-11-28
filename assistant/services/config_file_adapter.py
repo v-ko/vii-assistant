@@ -11,6 +11,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QTimer
 from sivkit.storage.delta import Delta
+from sivkit.storage.origin import Origin
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +30,7 @@ class ConfigFileAdapter:
         self._debounce_timer.setInterval(DEBOUNCE_MS)
         self._debounce_timer.timeout.connect(self._flush)
 
-    def on_store_changed(self, delta: Delta, origin: str | None = None) -> None:
+    def on_store_changed(self, delta: Delta, origin: Origin | None = None) -> None:
         """Callback for InMemoryStore.add_on_changes_callback."""
         self._debounce_timer.start()
 

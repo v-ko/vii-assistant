@@ -42,7 +42,7 @@ export class AgentControlLink {
     this.sync.setStore(this.store);
 
     this.store.addOnChangesCallback((delta, origin) => {
-      if (origin !== "remote" && this.synced) {
+      if (origin !== this.sync.origin && this.synced) {
         this.sync.pushDelta(delta).catch((err) => this.log(`sync push failed: ${err}`));
       }
     });

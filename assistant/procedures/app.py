@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtWidgets import QMessageBox
 from sivkit.libs.procedure import procedure
 from sivkit.storage.delta import Delta
+from sivkit.storage.origin import Origin
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -26,7 +27,7 @@ log = logging.getLogger(__name__)
 async def handle_hybrid_context_delta(
     hybrid_segment_service: HybridSegmentService,
     delta: Delta,
-    origin: str | None = None,
+    origin: Origin | None = None,
 ) -> None:
     try:
         changed_items = hybrid_segment_service.changed_context_items(delta)

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtGui import QGuiApplication, QScreen
 from sivkit.storage.delta import Delta
 from sivkit.storage.in_memory_store import InMemoryStore
+from sivkit.storage.origin import Origin
 
 from assistant.constants import AGENTS_DIR, EXPERIMENTS_DIR
 from assistant.inference_client import InferenceServerClient
@@ -206,7 +207,7 @@ class Facade:
         ctx_mgr = self.project_manager.context_manager
         context_vs = app_state.context_VS
 
-        def _on_context_changed(delta: Delta, origin: str | None = None) -> None:
+        def _on_context_changed(delta: Delta, origin: Origin | None = None) -> None:
             project_context_delta_to_view(delta, origin, ctx_mgr, context_vs)
 
         ctx_mgr._store.add_on_changes_callback(_on_context_changed)
@@ -216,7 +217,7 @@ class Facade:
         ts_vs = settings_modal_vs.transcription_section_vs
         phone_vs = settings_modal_vs.phone_section_vs
 
-        def _on_config_changed(delta: Delta, origin: str | None = None) -> None:
+        def _on_config_changed(delta: Delta, origin: Origin | None = None) -> None:
             project_config(self.get_config(), settings_state, ts_vs, phone_vs)
 
         self._config_store.add_on_changes_callback(_on_config_changed)

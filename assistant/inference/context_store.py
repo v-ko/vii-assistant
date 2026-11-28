@@ -18,6 +18,7 @@ from typing import Any, Generator
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta, DeltaData
 from sivkit.storage.in_memory_store import InMemoryStore
+from sivkit.storage.origin import Origin
 
 log = logging.getLogger(__name__)
 
@@ -94,7 +95,7 @@ class ContextStore(InMemoryStore):
     # Custom-op dispatch in apply_delta
     # ------------------------------------------------------------------
 
-    def apply_delta(self, delta: Delta, origin: str | None = None) -> Delta:
+    def apply_delta(self, delta: Delta, origin: Origin | None = None) -> Delta:
         """Override to intercept custom-op keys before standard processing."""
         self._assert_owner_thread()
         # Separate custom ops from regular changes.

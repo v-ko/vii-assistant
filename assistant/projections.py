@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from sivkit.libs.action import action
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
+from sivkit.storage.origin import Origin
 
 from assistant.actions.snippet import hide_snippet_overlays
 from assistant.app.screen_info import ScreenInfoData, ScreenInfoVS
@@ -110,7 +111,7 @@ def project_inference_status(
 
 
 def project_context_delta_to_view(
-    delta: Delta, origin: str | None, ctx_mgr: ContextManager, context_vs
+    delta: Delta, origin: Origin | None, ctx_mgr: ContextManager, context_vs
 ) -> None:
     """Project context store changes onto the context view state."""
     for key, change_data in delta.asdict().items():

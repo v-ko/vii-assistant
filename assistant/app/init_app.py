@@ -92,6 +92,7 @@ def init_app(facade) -> ViiQmlApp:
     facade._agent_sync_endpoint = StarletteSyncEndpoint(
         agent_sessions.store, role="authority"
     )
+    agent_sessions.set_remote_origin_filter(facade._agent_sync_endpoint.owns_origin)
     agent_sessions.start()
 
     # Cross-vertical wiring

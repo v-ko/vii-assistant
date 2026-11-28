@@ -25,6 +25,7 @@ from sivkit.libs.model import load_from_dict
 from sivkit.loop import AsyncioMainLoop, set_main_loop
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
+from sivkit.storage.origin import Origin
 from sivkit.storage.websocket_sync_service import WebSocketSyncService
 
 from assistant.inference.authority import authority_guard
@@ -332,8 +333,18 @@ async def context_ws(websocket: WebSocket) -> None:
     # --- Wire inference trigger on remote changes ---
     sync = WebSocketSyncService(store, role="authority")
 
-    def _on_remote_changes(delta: Delta, origin: str | None = None) -> None:
-        if origin != "remote":
+    # Register the write-authority guard FIRST so it fires before any
+    # propagation. It raises ValueError if this process (the inference server)
+    # writes a field it does not own.
+    def _authority_guard(delta: Delta, origin: Origin | None = None) -> None:
+        if origin is sync.origin:
+            return
+        authority_guard("inference-server", delta)
+
+    store.add_on_changes_callback(_authority_guard)
+
+    def _on_remote_changes(delta: Delta, origin: Origin | None = None) -> None:
+        if origin is not sync.origin:
             return
         for change in delta.changes():
             # Check for cancellation signals on any change (even updates to dispatched items)
@@ -392,13 +403,6 @@ async def context_ws(websocket: WebSocket) -> None:
             )
 
     store.add_on_changes_callback(_on_remote_changes)
-
-    # Register the write-authority guard FIRST so it fires before any
-    # propagation. It raises ValueError if this process (the inference server)
-    # writes a field it does not own.
-    store.add_on_changes_callback(
-        lambda d, o: authority_guard("inference-server", d, o)
-    )
 
     # --- Run the sync protocol ---
     async def send(msg: dict) -> None:

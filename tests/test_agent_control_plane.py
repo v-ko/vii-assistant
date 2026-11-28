@@ -14,6 +14,7 @@ import websockets
 from fastapi import FastAPI, WebSocket
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
+from sivkit.storage.origin import Origin
 from sivkit.storage.starlette_sync import StarletteSyncEndpoint
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -158,12 +159,25 @@ async def _run_ahp_workflow(tmp_path: Path):
             is None
         )
 
-        # 2. Remote PhoneCommand(prompt) dispatches chat/turnStarted and streams reply into last_message.
-        cmd = PhoneCommand(
-            id=PHONE_COMMAND_ID, seq=1, session_id=sid, kind="prompt", text="Run tests"
+        # 2. Unrelated origins are ignored; configured remote PhoneCommand(prompt)
+        #    dispatches chat/turnStarted and streams reply into last_message.
+        remote = Origin("websocket")
+        foreign = Origin("websocket")
+        service.set_remote_origin_filter(lambda o: o is remote)
+        ignored_cmd = PhoneCommand(
+            id=PHONE_COMMAND_ID, seq=1, session_id=sid, kind="prompt", text="Ignored"
         )
         service.store.apply_delta(
-            Delta.from_changes([Change.create(cmd)]), origin="remote"
+            Delta.from_changes([Change.create(ignored_cmd)]), origin=foreign
+        )
+        await asyncio.sleep(0.02)
+        assert host.dispatched == []
+
+        cmd = PhoneCommand(
+            id=PHONE_COMMAND_ID, seq=2, session_id=sid, kind="prompt", text="Run tests"
+        )
+        service.store.apply_delta(
+            Delta.from_changes([Change.update(ignored_cmd, cmd)]), origin=remote
         )
         await _wait_for(lambda: len(host.dispatched) == 1)
         channel, action = host.dispatched[0]
@@ -222,7 +236,7 @@ async def _run_ahp_workflow(tmp_path: Path):
             id=f"decision:{pid}", permission_id=pid, decision="approve", note="go ahead"
         )
         service.store.apply_delta(
-            Delta.from_changes([Change.create(decision)]), origin="remote"
+            Delta.from_changes([Change.create(decision)]), origin=remote
         )
         await _wait_for(
             lambda: len(host.dispatched) == 2 and service.store.find_one(id=pid) is None
@@ -235,9 +249,9 @@ async def _run_ahp_workflow(tmp_path: Path):
         }
 
         # 4. Remote PhoneCommand(cancel) dispatches chat/turnCancelled.
-        cancel_cmd = attrs.evolve(cmd, seq=2, kind="cancel", text="")
+        cancel_cmd = attrs.evolve(cmd, seq=3, kind="cancel", text="")
         service.store.apply_delta(
-            Delta.from_changes([Change.update(cmd, cancel_cmd)]), origin="remote"
+            Delta.from_changes([Change.update(cmd, cancel_cmd)]), origin=remote
         )
         await _wait_for(lambda: len(host.dispatched) == 3)
         assert host.dispatched[2][1]["type"] == "chat/turnCancelled"
@@ -295,3 +309,55 @@ def test_agent_sync_ws_enforces_token_and_hydrates():
             assert msg["type"] == "full_state"
             assert any(e["id"] == "ahp:s1" for e in msg["entities"])
             ws.close()
+
+
+def test_context_authority_guard_rollback_and_reconnect(tmp_path: Path, monkeypatch):
+    """Invalid local writes roll back before downstream callbacks; reconnect switches the bypass token."""
+    from types import SimpleNamespace
+
+    from assistant.inference.context import ContextManager, TextMessage
+    from assistant.services import project_manager as pm_mod
+
+    downstream: list[Delta] = []
+    monkeypatch.setattr(
+        pm_mod,
+        "handle_hybrid_context_delta",
+        lambda _svc, delta, _origin=None: downstream.append(delta),
+    )
+
+    ctx_mgr = ContextManager()
+    pm = pm_mod.ViiProjectManager(tmp_path, context_manager=ctx_mgr)
+    msg = TextMessage(
+        id="m1", text="hi", origin="assistant", request={"completed": False}
+    )
+    ctx_mgr._store.insert_one(msg)
+    downstream.clear()
+
+    # 1. Local write to server-owned request.completed raises, rolls back, and never fires downstream.
+    completed = attrs.evolve(msg, request={"completed": True, "result": "ok"})
+    bad_delta = Delta.from_changes([Change.update(msg, completed)])
+    with pytest.raises(ValueError, match="vii-assistant"):
+        ctx_mgr._store.apply_delta(bad_delta)
+    assert ctx_mgr._store.find_one(id="m1").request == {"completed": False}
+    assert downstream == []
+
+    # 2. Foreign same-name Origin still triggers guard; active _sync_client.origin bypasses it.
+    first_origin = Origin("websocket")
+    second_origin = Origin("websocket")
+    pm._sync_client = SimpleNamespace(origin=first_origin)  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="vii-assistant"):
+        ctx_mgr._store.apply_delta(bad_delta, origin=second_origin)
+    assert downstream == []
+
+    ctx_mgr._store.apply_delta(bad_delta, origin=first_origin)
+    assert ctx_mgr._store.find_one(id="m1").request["completed"] is True
+    assert len(downstream) == 1
+
+    # 3. After reconnect replaces _sync_client, old token is rejected and new token bypasses.
+    pm._sync_client = SimpleNamespace(origin=second_origin)  # type: ignore[assignment]
+    updated = attrs.evolve(completed, request={"completed": True, "result": "v2"})
+    next_delta = Delta.from_changes([Change.update(completed, updated)])
+    with pytest.raises(ValueError, match="vii-assistant"):
+        ctx_mgr._store.apply_delta(next_delta, origin=first_origin)
+    ctx_mgr._store.apply_delta(next_delta, origin=second_origin)
+    assert ctx_mgr._store.find_one(id="m1").request["result"] == "v2"
