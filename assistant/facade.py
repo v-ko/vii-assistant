@@ -19,10 +19,12 @@ from assistant.utils.misc import get_screen_by_name
 if TYPE_CHECKING:
     from sivkit.storage.starlette_sync import StarletteSyncEndpoint
 
+    from assistant.agents.dictation import PhoneDictationService
     from assistant.agents.service import AgentSessionService
     from assistant.app.qml_app import ViiQmlApp
     from assistant.services.audio_recording import AudioRecordingService
     from assistant.services.experiments_manager import ExperimentsManager
+    from assistant.services.fcm_push import FcmPushService
     from assistant.services.project_manager import SessionManager, ViiProjectManager
     from assistant.services.transcription_orchestrator import TranscriptionOrchestrator
 
@@ -40,6 +42,8 @@ class Facade:
     _transcription_orchestrator: TranscriptionOrchestrator | None = None
     _agent_sessions: AgentSessionService | None = None
     _agent_sync_endpoint: StarletteSyncEndpoint | None = None
+    _phone_dictation: PhoneDictationService | None = None
+    _fcm_push: FcmPushService | None = None
 
     def __init__(self):
         self._config_store = InMemoryStore()
@@ -49,11 +53,15 @@ class Facade:
             self._config_file_adapter.on_store_changed
         )
         self._session_manager = None
-        self.inference_client = InferenceServerClient()
+        self.inference_client = InferenceServerClient(
+            base_url=self.get_config().inference_server_url
+        )
         self._active_agent: str | None = None
 
     def _load_config(self) -> None:
         """Load config from disk into the store."""
+        from assistant.constants import INFERENCE_HTTP_BASE
+
         config_data: dict = {}
         if CONFIG_FILE.exists():
             try:
@@ -61,6 +69,10 @@ class Facade:
             except (json.JSONDecodeError, IOError) as e:
                 log.error("Failed to read config: %s", e)
 
+        inference_url = (
+            str(config_data.get("inference_server_url", "")).strip().rstrip("/")
+            or INFERENCE_HTTP_BASE
+        )
         entity = ViiConfig(
             capture_screen=config_data.get("capture_screen", ""),
             selected_model=config_data.get("selected_model", ""),
@@ -69,6 +81,8 @@ class Facade:
             phone=config_data.get(
                 "phone", {"service": "", "account": "", "password": "", "device": None}
             ),
+            agent_defaults=config_data.get("agent_defaults", {}),
+            inference_server_url=inference_url,
         )
         self._config_store.insert_one(entity)
 
@@ -194,6 +208,26 @@ class Facade:
             )
         return self._agent_sync_endpoint
 
+    @property
+    def phone_dictation(self) -> PhoneDictationService:
+        if self._phone_dictation is None:
+            raise RuntimeError(
+                "Phone dictation service not initialized; call init_app() first"
+            )
+        return self._phone_dictation
+
+    @property
+    def fcm_push(self) -> FcmPushService:
+        if self._fcm_push is None:
+            from assistant.actions.phone import save_phone_push_token
+            from assistant.services.fcm_push import FcmPushService
+
+            self._fcm_push = FcmPushService(
+                get_phone_config=lambda: self.get_config().phone,
+                on_token_unregistered=lambda: save_phone_push_token(None),
+            )
+        return self._fcm_push
+
     # Model/client selection removed; single client in use.
 
     def init_qt_app(self) -> None:
@@ -216,9 +250,13 @@ class Facade:
         settings_modal_vs = app_state.settings_modal_VS
         ts_vs = settings_modal_vs.transcription_section_vs
         phone_vs = settings_modal_vs.phone_section_vs
+        server_vs = settings_modal_vs.server_section_vs
 
         def _on_config_changed(delta: Delta, origin: Origin | None = None) -> None:
-            project_config(self.get_config(), settings_state, ts_vs, phone_vs)
+            cfg = self.get_config()
+            if cfg.inference_server_url:
+                self.inference_client.base_url = cfg.inference_server_url
+            project_config(cfg, settings_state, ts_vs, phone_vs, server_vs)
 
         self._config_store.add_on_changes_callback(_on_config_changed)
 
@@ -238,7 +276,7 @@ class Facade:
                 settings_state.selected_experiment_config = configs[0].path
 
         # Run projector once for initial seeding
-        project_config(self.get_config(), settings_state, ts_vs, phone_vs)
+        project_config(self.get_config(), settings_state, ts_vs, phone_vs, server_vs)
 
         settings_state._project_manager = self.project_manager
         settings_state.reload_project_documents()

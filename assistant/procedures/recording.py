@@ -17,6 +17,7 @@ from PySide6.QtGui import QGuiApplication
 
 from assistant.facade import vii
 from assistant.services.input_control import send_paste_shortcut
+from assistant.services.transcription_lock import transcription_lock
 
 log = logging.getLogger(__name__)
 
@@ -35,17 +36,21 @@ def toggle_recording() -> None:
     rec = vii.audio_recording_service
 
     if rec.is_recording:
-        # Stop recording — signal end to orchestrator
+        # Stop recording — rec.stop() emits the final chunk and then `recording_stopped`,
+        # which enqueues the end-of-stream sentinel for both manual stop and cap-reached paths.
         rec.stop()
-        # Note: rec.stop() emits the final chunk via chunk_ready before returning,
-        # so it's already in the queue. Now send the sentinel.
-        if _chunk_queue is not None:
-            _chunk_queue.put_nowait(None)  # signal end
         return
 
-    # Disallow starting if a transcription is still running
+    # Disallow starting if a transcription is still running or the phone holds the lock
     if _active_task is not None and not _active_task.done():
         log.warning("Transcription still in progress, cannot start new recording")
+        return
+    if not transcription_lock.acquire("desktop"):
+        log.warning(
+            "Transcription lock held by %s, cannot start desktop recording",
+            transcription_lock.owner,
+        )
+        _notify_error("Phone dictation is currently active")
         return
 
     # Start recording and kick off the transcription procedure
@@ -62,6 +67,7 @@ def toggle_recording() -> None:
         log.error("Recording failed to start")
         _on_recording_stopped()
         _chunk_queue = None
+        transcription_lock.release("desktop")
         return
 
     _recording_start_unix = time.time()
@@ -95,7 +101,12 @@ def _on_chunk_ready(audio_int16: np.ndarray, chunk_start_time: float) -> None:
 
 
 def _on_recording_stopped() -> None:
-    """Disconnect signals after recording stops."""
+    """Enqueue the end-of-stream sentinel and disconnect signals after recording stops."""
+    global _chunk_queue
+    if _chunk_queue is not None:
+        _chunk_queue.put_nowait(None)
+        _chunk_queue = None
+
     rec = vii.audio_recording_service
 
     def _disconnect():
@@ -149,6 +160,7 @@ async def _transcribe_to_ydotool(
     finally:
         _chunk_queue = None
         _pending_snippets = []
+        transcription_lock.release("desktop")
 
 
 async def _build_final_output(orch) -> str:

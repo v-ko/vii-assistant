@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import "../context_viewer"
+import QtWebEngine
 import "../settings_panel"
 import "../settings_modal"
 
@@ -38,16 +38,36 @@ Window {
                 anchors.margins: 10
                 spacing: 10
 
-                // Left panel: context viewer
-                ContextViewer {
+                // Left panel: shared @assistant-ui/react desktop sessions view
+                WebEngineView {
+                    id: sessionsView
                     Layout.fillWidth: true
                     Layout.fillHeight: true
+                    Layout.preferredWidth: 1
+                    Layout.minimumWidth: 0
+                    backgroundColor: "#111318"
+                    onNavigationRequested: function(request) {
+                        if (!request.url.toString().startsWith(terminalState.sessionsUrl)) {
+                            request.reject()
+                        }
+                    }
+                    Component.onCompleted: {
+                        var cfg = WebEngine.script()
+                        cfg.name = "viiSessionsConfig"
+                        cfg.sourceCode = terminalState.sessionsConfigScript
+                        cfg.injectionPoint = WebEngineScript.DocumentCreation
+                        cfg.worldId = WebEngineScript.MainWorld
+                        sessionsView.userScripts.insert(cfg)
+                        sessionsView.url = terminalState.sessionsUrl
+                    }
                 }
 
                 // Right panel: settings
                 SettingsPanel {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
+                    Layout.preferredWidth: 1
+                    Layout.minimumWidth: 0
                 }
             }
 

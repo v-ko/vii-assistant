@@ -6,11 +6,24 @@ import attrs
 from sivkit.libs.action import action
 from sivkit.storage.base_store import Store
 
-from assistant.agents.backend import PermissionInfo, SessionInfo
-from assistant.model.agent_control import AgentSession, PermissionRequest
+from assistant.agents.backend import BackendCapabilities, PermissionInfo, SessionInfo
+from assistant.model.agent_control import (
+    AGENT_SETTINGS_ID,
+    AgentSession,
+    AgentSettings,
+    PermissionRequest,
+)
+
+
+def _validate_backend_name(backend: str) -> None:
+    if not backend or ":" in backend:
+        raise ValueError(
+            f"Invalid backend name {backend!r}: must be non-empty without ':'"
+        )
 
 
 def session_entity_id(backend: str, external_id: str) -> str:
+    _validate_backend_name(backend)
     return f"{backend}:{external_id}"
 
 
@@ -18,11 +31,21 @@ def permission_entity_id(session_id: str, request_id: str) -> str:
     return f"perm:{session_id}:{request_id}"
 
 
+def _belongs_to_backend(session_id: str, backend: str) -> bool:
+    _validate_backend_name(backend)
+    return session_id.startswith(f"{backend}:")
+
+
 def _upsert_session_entity(
-    store: Store, session_id: str, backend: str, info: SessionInfo
+    store: Store,
+    session_id: str,
+    backend: str,
+    info: SessionInfo,
+    capabilities: BackendCapabilities | None = None,
 ) -> None:
     existing = store.find_one(id=session_id)
     last_message = existing.last_message if isinstance(existing, AgentSession) else ""
+    caps = info.capabilities or capabilities or BackendCapabilities()
     updated = AgentSession(
         id=session_id,
         backend=backend,
@@ -33,6 +56,10 @@ def _upsert_session_entity(
         working_directory=info.working_directory,
         modified_at=info.modified_at,
         last_message=last_message,
+        can_prompt=caps.can_prompt,
+        can_cancel=caps.can_cancel,
+        can_approve=caps.can_approve,
+        has_history=caps.has_history,
     )
     if existing is None:
         store.insert_one(updated)
@@ -41,25 +68,41 @@ def _upsert_session_entity(
 
 
 @action("agents.sync_sessions", issuer="service")
-def sync_sessions(store: Store, backend: str, sessions: list[SessionInfo]) -> None:
+def sync_sessions(
+    store: Store,
+    backend: str,
+    sessions: list[SessionInfo],
+    capabilities: BackendCapabilities | None = None,
+) -> None:
     seen: set[str] = set()
     for info in sessions:
         sid = session_entity_id(backend, info.external_id)
         seen.add(sid)
-        _upsert_session_entity(store, sid, backend, info)
+        _upsert_session_entity(store, sid, backend, info, capabilities)
     for existing in list(store.find()):
-        if isinstance(existing, AgentSession) and existing.id not in seen:
+        if (
+            isinstance(existing, AgentSession)
+            and existing.backend == backend
+            and existing.id not in seen
+        ):
             store.remove_one(existing)
         elif (
-            isinstance(existing, PermissionRequest) and existing.session_id not in seen
+            isinstance(existing, PermissionRequest)
+            and _belongs_to_backend(existing.session_id, backend)
+            and existing.session_id not in seen
         ):
             store.remove_one(existing)
 
 
 @action("agents.upsert_session", issuer="service")
-def upsert_session(store: Store, backend: str, session: SessionInfo) -> None:
+def upsert_session(
+    store: Store,
+    backend: str,
+    session: SessionInfo,
+    capabilities: BackendCapabilities | None = None,
+) -> None:
     sid = session_entity_id(backend, session.external_id)
-    _upsert_session_entity(store, sid, backend, session)
+    _upsert_session_entity(store, sid, backend, session, capabilities)
 
 
 @action("agents.remove_session", issuer="service")
@@ -117,7 +160,20 @@ def clear_permission(
 
 
 @action("agents.clear_backend_entities", issuer="service")
-def clear_backend_entities(store: Store) -> None:
+def clear_backend_entities(store: Store, backend: str) -> None:
+    _validate_backend_name(backend)
     for entity in list(store.find()):
-        if isinstance(entity, (AgentSession, PermissionRequest)):
+        if isinstance(entity, AgentSession) and entity.backend == backend:
             store.remove_one(entity)
+        elif isinstance(entity, PermissionRequest) and _belongs_to_backend(
+            entity.session_id, backend
+        ):
+            store.remove_one(entity)
+
+
+@action("agents.upsert_agent_settings", issuer="service")
+def upsert_agent_settings(store: Store, settings: AgentSettings) -> None:
+    if store.find_one(id=AGENT_SETTINGS_ID) is None:
+        store.insert_one(settings)
+    else:
+        store.update_one(settings)

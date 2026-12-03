@@ -57,7 +57,7 @@ Popup {
                 anchors.margins: 8
                 anchors.topMargin: 16
                 boundsBehavior: Flickable.StopAtBounds
-                model: ["Transcription", "Phone"]
+                model: ["Transcription", "Phone", "Server"]
                 currentIndex: 0
 
                 delegate: ItemDelegate {
@@ -290,7 +290,100 @@ Popup {
                             pairingText.copy()
                         }
                     }
+
+                    Label {
+                        text: "Push notifications (FCM)"
+                        font.pixelSize: 15
+                        font.bold: true
+                        color: palette.text
+                    }
+
+                    GridLayout {
+                        columns: 2
+                        columnSpacing: 12
+                        Layout.fillWidth: true
+
+                        Label { text: "Service account JSON"; color: palette.text }
+                        TextField {
+                            id: fcmServiceAccount
+                            Layout.fillWidth: true
+                            placeholderText: "~/.config/vii-assistant/fcm-service-account.json"
+                            text: settingsModalVM.phoneAccount.fcm_service_account ?? ""
+                            onEditingFinished: settingsModalVM.setFcmServiceAccount(text)
+                        }
+                    }
+
+                    Label {
+                        text: settingsModalVM.phoneAccount.fcm_token
+                              ? "Phone push token registered."
+                              : "Phone push token not registered yet (connect the phone app after enabling Push)."
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                        color: palette.text
+                    }
+
+                    RowLayout {
+                        spacing: 8
+
+                        Button {
+                            text: "Test alert"
+                            enabled: !!settingsModalVM.phoneAccount.fcm_token
+                            onClicked: settingsModalVM.sendTestPush("alert")
+                        }
+
+                        Button {
+                            text: "Test call"
+                            enabled: !!settingsModalVM.phoneAccount.fcm_token
+                            onClicked: settingsModalVM.sendTestPush("call")
+                        }
+                    }
+
+                    Label {
+                        visible: settingsModalVM.pushTestStatus !== ""
+                        text: settingsModalVM.pushTestStatus
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                        color: palette.text
+                    }
                 }
+            }
+
+            // ── Server section ──
+            ColumnLayout {
+                spacing: 16
+
+                Label {
+                    text: "Server"
+                    font.pixelSize: 18
+                    font.bold: true
+                    color: palette.text
+                }
+
+                Label {
+                    text: "Base URL for the VII inference server (used by VII and companion tools)."
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                    color: palette.text
+                }
+
+                GridLayout {
+                    columns: 2
+                    columnSpacing: 12
+                    Layout.fillWidth: true
+
+                    Label { text: "Inference Server URL"; color: palette.text }
+                    TextField {
+                        id: inferenceServerUrlField
+                        Layout.fillWidth: true
+                        placeholderText: "http://localhost:8008"
+                        text: settingsModalVM ? settingsModalVM.inferenceServerUrl : ""
+                        onEditingFinished: {
+                            if (settingsModalVM) settingsModalVM.setInferenceServerUrl(text)
+                        }
+                    }
+                }
+
+                Item { Layout.fillHeight: true }
             }
         }
     }

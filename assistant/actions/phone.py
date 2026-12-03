@@ -83,12 +83,37 @@ def save_phone_device(device: dict) -> None:
 def remove_phone() -> None:
     cfg = vii.get_config()
     # Saved before the change, so vii does not lose a password that the server already uses.
-    cfg.phone = {**cfg.phone, "device": None, "new_password": secrets.token_urlsafe(18)}
+    cfg.phone = {
+        **cfg.phone,
+        "device": None,
+        "fcm_token": None,
+        "new_password": secrets.token_urlsafe(18),
+    }
     vii.update_config(cfg)
     # The running page still knows the removed phone. The new page logs in once more to change
     # the XMPP password, because the removed phone knows it too.
     set_phone_listening(False)
     set_phone_listening(True)
+
+
+@action("phone.save_push_token", issuer="service")
+def save_phone_push_token(token: str | None) -> None:
+    cleaned = token.strip() if isinstance(token, str) and token.strip() else None
+    cfg = vii.get_config()
+    if cfg.phone.get("fcm_token") == cleaned:
+        return
+    cfg.phone = {**cfg.phone, "fcm_token": cleaned}
+    vii.update_config(cfg)
+
+
+@action("phone.set_fcm_service_account")
+def set_fcm_service_account(path: str) -> None:
+    cleaned = path.strip()
+    cfg = vii.get_config()
+    if cfg.phone.get("fcm_service_account", "") == cleaned:
+        return
+    cfg.phone = {**cfg.phone, "fcm_service_account": cleaned}
+    vii.update_config(cfg)
 
 
 @action("phone.password_changed", issuer="service")

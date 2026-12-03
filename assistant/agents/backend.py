@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
+
+from sivkit.storage.base_store import Store
 
 # Session states exposed to frontends.
 IDLE = "idle"
@@ -18,6 +21,14 @@ CANCELLED = "cancelled"
 
 
 @dataclass(frozen=True)
+class BackendCapabilities:
+    can_prompt: bool = True
+    can_cancel: bool = True
+    can_approve: bool = True
+    has_history: bool = False
+
+
+@dataclass(frozen=True)
 class SessionInfo:
     external_id: str
     title: str
@@ -25,6 +36,7 @@ class SessionInfo:
     provider: str
     working_directory: str
     modified_at: str
+    capabilities: BackendCapabilities | None = None
 
 
 @dataclass(frozen=True)
@@ -56,13 +68,24 @@ class AgentEvents(Protocol):
 
     def permission_cleared(self, external_session_id: str, request_id: str) -> None: ...
 
+    def catalog_updated(self, catalog: dict[str, Any]) -> None: ...
+
+
+Unsubscribe = Callable[[], Awaitable[None]]
+
 
 class AgentBackend(Protocol):
     name: str
+    capabilities: BackendCapabilities
 
     async def run(self) -> None: ...
 
-    async def create_session(self, working_directory: Path) -> str: ...
+    async def create_session(
+        self,
+        working_directory: Path,
+        *,
+        model_selection: dict[str, Any] | None = None,
+    ) -> str: ...
 
     async def send_prompt(self, external_id: str, text: str) -> str: ...
 
@@ -77,5 +100,27 @@ class AgentBackend(Protocol):
         approved: bool,
         note: str = "",
     ) -> None: ...
+
+    async def open_session_store(
+        self,
+        external_id: str,
+        store: Store,
+        *,
+        max_tool_result_chars: int | None = None,
+    ) -> Unsubscribe:
+        """Atomically subscribe and hydrate a per-session trajectory store.
+
+        Contract for backends with ``capabilities.has_history is True``:
+        - Subscribe to live updates before (or atomically with) snapshotting
+          initial history, buffering and replaying any deltas that arrive
+          during hydration so no events are lost or overwritten.
+        - Re-subscribe and rehydrate ``store`` after upstream reconnects while
+          the handle remains open.
+        - ``await unsubscribe()`` is idempotent and guarantees no further
+          writes to ``store`` occur after it returns.
+        - When ``max_tool_result_chars`` is set, truncate oversized
+          ``ToolResult.text`` values written to ``store`` (for phone sync).
+        """
+        ...
 
     def open_url(self, external_id: str) -> str: ...

@@ -1,4 +1,4 @@
-"""Workflow tests for the agent control plane (Phase 2 & Phase 3)."""
+"""Workflow tests for the agent control plane (Phase A2: per-session stores & thin RPC)."""
 
 from __future__ import annotations
 
@@ -11,27 +11,22 @@ from pathlib import Path
 import attrs
 import pytest
 import websockets
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
 from sivkit.storage.origin import Origin
 from sivkit.storage.starlette_sync import StarletteSyncEndpoint
 from starlette.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
 
 from assistant.agents.ahp_backend import AhpBackend
+from assistant.agents.backend import BackendCapabilities, SessionInfo
 from assistant.agents.service import (
     AgentSessionService,
     permission_entity_id,
     session_entity_id,
 )
-from assistant.model.agent_control import (
-    PHONE_COMMAND_ID,
-    AgentSession,
-    PermissionDecision,
-    PermissionRequest,
-    PhoneCommand,
-)
+from assistant.model.agent_control import AgentSession, PermissionRequest
+from assistant.model.trajectory import Message, Run, ToolCall, ToolResult
 
 
 class _FakeAhpHost:
@@ -159,32 +154,22 @@ async def _run_ahp_workflow(tmp_path: Path):
             is None
         )
 
-        # 2. Unrelated origins are ignored; configured remote PhoneCommand(prompt)
-        #    dispatches chat/turnStarted and streams reply into last_message.
-        remote = Origin("websocket")
-        foreign = Origin("websocket")
-        service.set_remote_origin_filter(lambda o: o is remote)
-        ignored_cmd = PhoneCommand(
-            id=PHONE_COMMAND_ID, seq=1, session_id=sid, kind="prompt", text="Ignored"
+        # 2. RPC send_prompt dispatches chat/turnStarted and streams reply into last_message.
+        resp = await service.handle_rpc(
+            {
+                "id": "r1",
+                "method": "send_prompt",
+                "params": {"session_id": sid, "text": "Run tests"},
+            }
         )
-        service.store.apply_delta(
-            Delta.from_changes([Change.create(ignored_cmd)]), origin=foreign
-        )
-        await asyncio.sleep(0.02)
-        assert host.dispatched == []
-
-        cmd = PhoneCommand(
-            id=PHONE_COMMAND_ID, seq=2, session_id=sid, kind="prompt", text="Run tests"
-        )
-        service.store.apply_delta(
-            Delta.from_changes([Change.update(ignored_cmd, cmd)]), origin=remote
-        )
+        assert "result" in resp and resp["id"] == "r1"
         await _wait_for(lambda: len(host.dispatched) == 1)
         channel, action = host.dispatched[0]
         assert channel == "ahp-chat:/c1"
         assert action["type"] == "chat/turnStarted"
         assert action["message"]["text"] == "Run tests"
         turn_id = action["turnId"]
+        assert resp["result"]["turn_id"] == turn_id
 
         await host.notify(
             "action",
@@ -214,7 +199,7 @@ async def _run_ahp_workflow(tmp_path: Path):
             and s.last_message == "Running pytest now."
         )
 
-        # 3. Tool-call confirmation creates PermissionRequest; remote PermissionDecision resolves & clears it.
+        # 3. Tool-call confirmation creates PermissionRequest; RPC resolve_permission resolves & clears it.
         await host.notify(
             "action",
             {
@@ -232,12 +217,18 @@ async def _run_ahp_workflow(tmp_path: Path):
         assert isinstance(perm, PermissionRequest)
         assert perm.action_summary == "Run git status"
 
-        decision = PermissionDecision(
-            id=f"decision:{pid}", permission_id=pid, decision="approve", note="go ahead"
+        perm_resp = await service.handle_rpc(
+            {
+                "id": "r2",
+                "method": "resolve_permission",
+                "params": {
+                    "permission_id": pid,
+                    "decision": "approve",
+                    "note": "go ahead",
+                },
+            }
         )
-        service.store.apply_delta(
-            Delta.from_changes([Change.create(decision)]), origin=remote
-        )
+        assert perm_resp == {"id": "r2", "result": {"ok": True}}
         await _wait_for(
             lambda: len(host.dispatched) == 2 and service.store.find_one(id=pid) is None
         )
@@ -248,21 +239,215 @@ async def _run_ahp_workflow(tmp_path: Path):
             "reason": "go ahead",
         }
 
-        # 4. Remote PhoneCommand(cancel) dispatches chat/turnCancelled.
-        cancel_cmd = attrs.evolve(cmd, seq=3, kind="cancel", text="")
-        service.store.apply_delta(
-            Delta.from_changes([Change.update(cmd, cancel_cmd)]), origin=remote
+        # 4. RPC cancel_turn dispatches chat/turnCancelled; bad session/method return typed errors.
+        cancel_resp = await service.handle_rpc(
+            {"id": "r3", "method": "cancel_turn", "params": {"session_id": sid}}
         )
+        assert cancel_resp == {"id": "r3", "result": {"ok": True}}
         await _wait_for(lambda: len(host.dispatched) == 3)
         assert host.dispatched[2][1]["type"] == "chat/turnCancelled"
         assert host.dispatched[2][1]["turnId"] == turn_id
+
+        err_resp = await service.handle_rpc(
+            {"id": "r4", "method": "cancel_turn", "params": {"session_id": "missing:1"}}
+        )
+        assert err_resp["error"]["code"] == "not_found"
     finally:
         await service.stop()
         await host.stop()
 
 
-def test_agent_sync_ws_enforces_token_and_hydrates():
-    endpoint_holder: list[StarletteSyncEndpoint] = []
+class _HistoryBackend:
+    """Minimal history-capable backend exercising open_session_store refcounting & phone caps."""
+
+    name = "t3"
+    capabilities = BackendCapabilities(
+        can_prompt=True, can_cancel=True, can_approve=True, has_history=True
+    )
+
+    def __init__(self) -> None:
+        self.opens: list[tuple[str, int | None]] = []
+        self.unsubscribes: list[tuple[str, int | None]] = []
+
+    async def run(self) -> None:
+        await asyncio.Future()
+
+    async def create_session(
+        self, working_directory: Path, *, model_selection: dict | None = None
+    ) -> str:
+        _ = model_selection
+        return f"created:{working_directory}"
+
+    async def send_prompt(self, external_id: str, text: str) -> str:
+        return f"turn:{external_id}:{text}"
+
+    async def cancel_turn(self, external_id: str, turn_id: str | None = None) -> None:
+        return None
+
+    async def resolve_permission(
+        self, external_id: str, request_id: str, approved: bool, note: str = ""
+    ) -> None:
+        return None
+
+    async def open_session_store(
+        self, external_id: str, store, *, max_tool_result_chars: int | None = None
+    ):
+        self.opens.append((external_id, max_tool_result_chars))
+        store.insert_one(Run(id="run-1", agent="codex", status="done"))
+        store.insert_one(
+            Message(id="m-1", run_id="run-1", seq=1, role="user", text="Check diff")
+        )
+        store.insert_one(
+            ToolCall(
+                id="tc-1",
+                run_id="run-1",
+                seq=2,
+                call_id="c1",
+                name="git_diff",
+                arguments='{"path":"."}',
+                status="complete",
+            )
+        )
+        raw_out = "x" * 200
+        out = (
+            raw_out[:max_tool_result_chars]
+            if max_tool_result_chars is not None
+            else raw_out
+        )
+        store.insert_one(
+            ToolResult(id="tr-1", run_id="run-1", seq=3, call_id="c1", text=out)
+        )
+        closed = False
+
+        async def _unsub() -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            self.unsubscribes.append((external_id, max_tool_result_chars))
+
+        return _unsub
+
+    def open_url(self, external_id: str) -> str:
+        return f"t3://thread/{external_id}"
+
+
+def test_per_session_store_refcount_truncation_and_rpc_ws(monkeypatch):
+    from assistant.server import routes as routes_mod
+
+    state: dict[str, object] = {}
+    sid = session_entity_id("t3", "th-1")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        service = AgentSessionService(phone_max_tool_result_chars=32)
+        backend = _HistoryBackend()
+        service.set_backend(backend)
+        service.sessions_listed(
+            [
+                SessionInfo(
+                    external_id="th-1",
+                    title="Refactor",
+                    status="idle",
+                    provider="codex",
+                    working_directory="/repo",
+                    modified_at="2026-11-28T10:00:00Z",
+                )
+            ]
+        )
+        state["service"] = service
+        state["backend"] = backend
+        monkeypatch.setattr(routes_mod, "PAGE_TOKEN", "secret")
+        monkeypatch.setattr(routes_mod.vii, "_agent_sessions", service)
+        monkeypatch.setattr(
+            routes_mod.vii,
+            "_agent_sync_endpoint",
+            StarletteSyncEndpoint(service.store, role="authority"),
+        )
+        yield
+        await service.stop()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(routes_mod.router)
+
+    with TestClient(app) as client:
+        service = state["service"]
+        backend = state["backend"]
+        assert isinstance(service, AgentSessionService)
+        assert isinstance(backend, _HistoryBackend)
+        # 1. Phone client receives truncated ToolResult.text; desktop client gets full raw text.
+        with client.websocket_connect(
+            f"/ws/chat-sync/{sid}?client=phone", subprotocols=["vii-token", "secret"]
+        ) as phone_ws:
+            phone_snap = phone_ws.receive_json()
+            assert phone_snap["type"] == "full_state"
+            phone_tr = next(
+                e for e in phone_snap["entities"] if e["type_name"] == "ToolResult"
+            )
+            assert len(phone_tr["text"]) == 32
+
+            # Concurrent desktop client opens a separate un-truncated store (two stores total).
+            with client.websocket_connect(
+                f"/ws/chat-sync/{sid}?client=desktop",
+                subprotocols=["vii-token", "secret"],
+            ) as desktop_ws_1:
+                desk_snap = desktop_ws_1.receive_json()
+                desk_tr = next(
+                    e for e in desk_snap["entities"] if e["type_name"] == "ToolResult"
+                )
+                assert len(desk_tr["text"]) == 200
+                assert service.open_session_store_count == 2
+
+                # Second desktop client shares the existing desktop store without re-subscribing.
+                with client.websocket_connect(
+                    f"/ws/chat-sync/{sid}", subprotocols=["vii-token", "secret"]
+                ) as desktop_ws_2:
+                    assert desktop_ws_2.receive_json()["type"] == "full_state"
+                    assert len(backend.opens) == 2
+
+        # After all clients disconnect, both per-session stores unsubscribe cleanly.
+        assert service.open_session_store_count == 0
+        assert set(backend.unsubscribes) == {("th-1", 32), ("th-1", None)}
+
+        # 2. Client writes on /ws/chat-sync are rejected (4403); unknown session closes with 4404.
+        with client.websocket_connect(
+            f"/ws/chat-sync/{sid}", subprotocols=["vii-token", "secret"]
+        ) as ro_ws:
+            assert ro_ws.receive_json()["type"] == "full_state"
+            ro_ws.send_json({"type": "delta", "seq": 1, "base_seq": 0, "delta": {}})
+            with pytest.raises(WebSocketDisconnect) as ro_exc:
+                ro_ws.receive_json()
+            assert ro_exc.value.code == 4403
+
+        with pytest.raises(WebSocketDisconnect) as exc:
+            with client.websocket_connect(
+                "/ws/chat-sync/t3:nope", subprotocols=["vii-token", "secret"]
+            ) as ws:
+                ws.receive_json()
+        assert exc.value.code == 4404
+
+        with client.websocket_connect(
+            "/ws/agent-rpc", subprotocols=["vii-token", "secret"]
+        ) as rpc_ws:
+            rpc_ws.send_json(
+                {
+                    "id": 1,
+                    "method": "create_session",
+                    "params": {"working_directory": "/tmp/demo"},
+                }
+            )
+            assert rpc_ws.receive_json() == {
+                "id": 1,
+                "result": {"session_id": "t3:created:/tmp/demo"},
+            }
+            rpc_ws.send_text("not-json")
+            assert rpc_ws.receive_json()["error"]["code"] == "invalid_request"
+
+
+def test_agent_sync_ws_enforces_token_and_hydrates(monkeypatch):
+    from assistant.server import routes as routes_mod
+
+    state: dict[str, AgentSessionService] = {}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -274,25 +459,22 @@ def test_agent_sync_ws_enforces_token_and_hydrates():
                 external_id="s1",
                 title="Demo",
                 status="idle",
+                can_approve=False,
             )
         )
-        endpoint_holder.append(StarletteSyncEndpoint(service.store, role="authority"))
+        state["service"] = service
+        monkeypatch.setattr(routes_mod, "PAGE_TOKEN", "secret")
+        monkeypatch.setattr(routes_mod.vii, "_agent_sessions", service)
+        monkeypatch.setattr(
+            routes_mod.vii,
+            "_agent_sync_endpoint",
+            StarletteSyncEndpoint(service.store, role="authority"),
+        )
         yield
+        await service.stop()
 
     app = FastAPI(lifespan=lifespan)
-
-    @app.websocket("/ws/agent-sync")
-    async def ws_route(websocket: WebSocket):
-        subprotocols = websocket.scope.get("subprotocols") or []
-        token = (
-            subprotocols[1]
-            if len(subprotocols) >= 2 and subprotocols[0] == "vii-token"
-            else ""
-        )
-        if token != "secret":
-            await websocket.close(code=4401, reason="Unauthorized")
-            return
-        await endpoint_holder[0].serve(websocket, subprotocol="vii-token")
+    app.include_router(routes_mod.router)
 
     with TestClient(app) as client:
         with pytest.raises(WebSocketDisconnect) as exc:
@@ -308,7 +490,33 @@ def test_agent_sync_ws_enforces_token_and_hydrates():
             msg = ws.receive_json()
             assert msg["type"] == "full_state"
             assert any(e["id"] == "ahp:s1" for e in msg["entities"])
-            ws.close()
+
+            # Client attempting to mutate roster capabilities is rejected with 4403.
+            ws.send_json(
+                {
+                    "type": "delta",
+                    "seq": 1,
+                    "base_seq": 0,
+                    "delta": {
+                        "ahp:s1": [
+                            "ahp:s1",
+                            {"can_approve": False},
+                            {"can_approve": True},
+                        ]
+                    },
+                }
+            )
+            with pytest.raises(WebSocketDisconnect) as ro_exc:
+                ws.receive_json()
+            assert ro_exc.value.code == 4403
+
+        # Confirm the tampered capability was never applied to the roster store.
+        with client.websocket_connect(
+            "/ws/agent-sync", subprotocols=["vii-token", "secret"]
+        ) as verify_ws:
+            snap = verify_ws.receive_json()
+            sess = next(e for e in snap["entities"] if e["id"] == "ahp:s1")
+            assert sess["can_approve"] is False
 
 
 def test_context_authority_guard_rollback_and_reconnect(tmp_path: Path, monkeypatch):

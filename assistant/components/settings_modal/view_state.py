@@ -69,6 +69,27 @@ class PhoneSectionViewState(QObject):
         self.account_changed.emit()
 
 
+class ServerSectionViewState(QObject):
+    """State for the server section in the settings modal."""
+
+    inference_server_url_changed = Signal()
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._inference_server_url: str = ""
+
+    @property
+    def inference_server_url(self) -> str:
+        return self._inference_server_url
+
+    @inference_server_url.setter
+    def inference_server_url(self, value: str) -> None:
+        if self._inference_server_url == value:
+            return
+        self._inference_server_url = value
+        self.inference_server_url_changed.emit()
+
+
 class SettingsModalViewState(QObject):
     """Top-level view state for the settings modal."""
 
@@ -78,6 +99,7 @@ class SettingsModalViewState(QObject):
         super().__init__(parent)
         self.transcription_section_vs = TranscriptionSectionViewState(parent=self)
         self.phone_section_vs = PhoneSectionViewState(parent=self)
+        self.server_section_vs = ServerSectionViewState(parent=self)
         self._visible: bool = False
 
     @property

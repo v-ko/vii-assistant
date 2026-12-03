@@ -1,0 +1,264 @@
+// Pure projector turning a per-session sivkit trajectory store into @misli/chat-ui messages.
+import type { ChatMessage, ChatPart } from "@misli/chat-ui";
+import type { InMemoryStore } from "sivkit/storage/domain-store/InMemoryStore";
+import {
+  type MediaRef,
+  Message,
+  Request as TrajectoryRequest,
+  Review,
+  Run,
+  ToolCall,
+  ToolResult,
+} from "./trajectory";
+
+// Re-export so callers importing this module register all 6 trajectory @entityType classes.
+export { Message, Review, Run, ToolCall, ToolResult, TrajectoryRequest };
+
+export function formatMediaChip(ref: MediaRef): string {
+  const dims = ref.width && ref.height ? ` ${ref.width}×${ref.height}` : "";
+  const label = ref.path || ref.hash || "attachment";
+  return `[${ref.mime || "media"}${dims}: ${label}]`;
+}
+
+function formatToolResult(result: ToolResult | undefined): string | undefined {
+  if (!result) return undefined;
+  const chips = result.attachments.map(formatMediaChip);
+  if (chips.length === 0) return result.text;
+  return [result.text, ...chips].filter(Boolean).join("\n");
+}
+
+function parseDate(iso: string): Date | undefined {
+  if (!iso) return undefined;
+  const ts = Date.parse(iso);
+  return Number.isNaN(ts) ? undefined : new Date(ts);
+}
+
+type TimelineItem =
+  | { kind: "message"; entity: Message }
+  | { kind: "tool_call"; entity: ToolCall };
+
+function sortRuns(runs: Run[]): Run[] {
+  return [...runs].sort(
+    (a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id),
+  );
+}
+
+function sortItems(items: TimelineItem[]): TimelineItem[] {
+  return [...items].sort((a, b) => {
+    const seqDiff = a.entity.seq - b.entity.seq;
+    if (seqDiff !== 0) return seqDiff;
+    const timeDiff = a.entity.created_at.localeCompare(b.entity.created_at);
+    if (timeDiff !== 0) return timeDiff;
+    return a.entity.id.localeCompare(b.entity.id);
+  });
+}
+
+function pushMessageAttachments(parts: ChatPart[], attachments: MediaRef[]): void {
+  for (const ref of attachments) {
+    parts.push({ type: "text", text: formatMediaChip(ref) });
+  }
+}
+
+/**
+ * Translate incoming `entity_id@text_append` custom-op delta entries on `Message`
+ * entities into standard `Message.text` field updates so sivkit's InMemoryStore
+ * applies streaming appends cleanly alongside regular full-text updates.
+ */
+export function normalizeTextAppendFrame(raw: string, store: InMemoryStore): string {
+  if (!raw.includes("@text_append")) return raw;
+  let msg: { type?: string; delta?: Record<string, [string, Record<string, unknown>, Record<string, unknown>]> };
+  try {
+    msg = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  if (msg.type !== "delta" || !msg.delta || typeof msg.delta !== "object") return raw;
+
+  let changed = false;
+  const nextDelta: Record<string, [string, Record<string, unknown>, Record<string, unknown>]> = {};
+  for (const [key, entry] of Object.entries(msg.delta)) {
+    if (!key.endsWith("@text_append") || !Array.isArray(entry) || entry.length !== 3) {
+      nextDelta[key] = entry;
+      continue;
+    }
+    const [entityId, _rev, fwd] = entry;
+    const chunk = typeof fwd?.chunk === "string" ? fwd.chunk : "";
+    const existing = store.findOne({ id: entityId });
+    if (!(existing instanceof Message)) continue;
+    changed = true;
+    const prevText = existing.text;
+    const prior = nextDelta[entityId];
+    if (prior) {
+      const priorFwdText = typeof prior[2].text === "string" ? prior[2].text : prevText;
+      prior[2] = { ...prior[2], text: priorFwdText + chunk };
+    } else {
+      nextDelta[entityId] = [entityId, { text: prevText }, { text: prevText + chunk }];
+    }
+  }
+  return changed ? JSON.stringify({ ...msg, delta: nextDelta }) : raw;
+}
+
+function resultKey(runId: string, callId: string): string {
+  return `${runId}\0${callId}`;
+}
+
+/** Project flat trajectory entities in *store* to ordered @misli/chat-ui ChatMessage items. */
+export function projectTrajectoryMessages(store: InMemoryStore): ChatMessage[] {
+  const runs: Run[] = [];
+  const itemsByRun = new Map<string, TimelineItem[]>();
+  const resultsByRunCall = new Map<string, ToolResult>();
+
+  for (const entity of store.find({})) {
+    if (entity instanceof Run) {
+      runs.push(entity);
+    } else if (entity instanceof Message) {
+      const list = itemsByRun.get(entity.run_id) ?? [];
+      list.push({ kind: "message", entity });
+      itemsByRun.set(entity.run_id, list);
+    } else if (entity instanceof ToolCall) {
+      const list = itemsByRun.get(entity.run_id) ?? [];
+      list.push({ kind: "tool_call", entity });
+      itemsByRun.set(entity.run_id, list);
+    } else if (entity instanceof ToolResult) {
+      resultsByRunCall.set(resultKey(entity.run_id, entity.call_id), entity);
+    }
+  }
+
+  const orderedRunIds = sortRuns(runs).map((r) => r.id);
+  const seenRunIds = new Set(orderedRunIds);
+  for (const runId of [...itemsByRun.keys()].sort()) {
+    if (!seenRunIds.has(runId)) orderedRunIds.push(runId);
+  }
+
+  const out: ChatMessage[] = [];
+
+  for (const runId of orderedRunIds) {
+    const items = sortItems(itemsByRun.get(runId) ?? []);
+    let assistantId: string | null = null;
+    let assistantCreatedAt: Date | undefined;
+    let assistantParts: ChatPart[] = [];
+    let assistantRunning = false;
+    let assistantError = false;
+
+    const flushAssistant = () => {
+      if (!assistantId || assistantParts.length === 0) {
+        assistantId = null;
+        assistantCreatedAt = undefined;
+        assistantParts = [];
+        assistantRunning = false;
+        assistantError = false;
+        return;
+      }
+      out.push({
+        id: assistantId,
+        role: "assistant",
+        parts: assistantParts,
+        createdAt: assistantCreatedAt,
+        status: assistantRunning ? "running" : assistantError ? "error" : "complete",
+      });
+      assistantId = null;
+      assistantCreatedAt = undefined;
+      assistantParts = [];
+      assistantRunning = false;
+      assistantError = false;
+    };
+
+    for (const item of items) {
+      if (item.kind === "message") {
+        const msg = item.entity;
+        if (msg.role === "user" || msg.role === "system") {
+          flushAssistant();
+          const parts: ChatPart[] = [];
+          if (msg.text) parts.push({ type: "text", text: msg.text });
+          pushMessageAttachments(parts, msg.attachments);
+          if (parts.length === 0) parts.push({ type: "text", text: "" });
+          out.push({
+            id: msg.id,
+            role: msg.role,
+            parts,
+            createdAt: parseDate(msg.created_at),
+          });
+          continue;
+        }
+
+        if (!assistantId) {
+          assistantId = msg.id;
+          assistantCreatedAt = parseDate(msg.created_at);
+        }
+        if (msg.status === "streaming") assistantRunning = true;
+        else if (msg.status === "error") assistantError = true;
+        if (msg.kind === "reasoning") {
+          if (msg.text) assistantParts.push({ type: "reasoning", text: msg.text });
+        } else {
+          if (msg.text) assistantParts.push({ type: "text", text: msg.text });
+          pushMessageAttachments(assistantParts, msg.attachments);
+        }
+      } else {
+        const call = item.entity;
+        if (!assistantId) {
+          assistantId = call.id;
+          assistantCreatedAt = parseDate(call.created_at);
+        }
+        const result = resultsByRunCall.get(resultKey(call.run_id, call.call_id));
+        const isPending =
+          !result &&
+          (call.status === "pending" ||
+            call.status === "running" ||
+            call.status === "awaiting_approval");
+        const isError =
+          Boolean(result?.is_error) ||
+          call.status === "error" ||
+          call.status === "failed";
+        if (isPending) assistantRunning = true;
+        assistantParts.push({
+          type: "tool-call",
+          toolCallId: call.call_id || call.id,
+          toolName: call.name || "tool",
+          argsText: call.arguments,
+          result: formatToolResult(result),
+          isError,
+          status: isError ? "error" : isPending ? "running" : "complete",
+        });
+      }
+    }
+    flushAssistant();
+  }
+
+  return out;
+}
+
+/** Return the text of the most recent assistant text Message in *store*, or "". */
+export function extractLatestAssistantText(store: InMemoryStore): string {
+  const runs: Run[] = [];
+  const messagesByRun = new Map<string, Message[]>();
+  for (const entity of store.find({})) {
+    if (entity instanceof Run) {
+      runs.push(entity);
+    } else if (
+      entity instanceof Message &&
+      entity.role === "assistant" &&
+      entity.kind === "text"
+    ) {
+      const list = messagesByRun.get(entity.run_id) ?? [];
+      list.push(entity);
+      messagesByRun.set(entity.run_id, list);
+    }
+  }
+  const orderedRunIds = sortRuns(runs).map((r) => r.id);
+  const seen = new Set(orderedRunIds);
+  for (const runId of [...messagesByRun.keys()].sort()) {
+    if (!seen.has(runId)) orderedRunIds.push(runId);
+  }
+  for (let i = orderedRunIds.length - 1; i >= 0; i--) {
+    const msgs = messagesByRun.get(orderedRunIds[i]);
+    if (!msgs || msgs.length === 0) continue;
+    const sorted = [...msgs].sort(
+      (a, b) =>
+        a.seq - b.seq ||
+        a.created_at.localeCompare(b.created_at) ||
+        a.id.localeCompare(b.id),
+    );
+    return sorted[sorted.length - 1].text;
+  }
+  return "";
+}

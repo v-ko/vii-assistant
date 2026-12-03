@@ -5,6 +5,7 @@ Exposes SettingsModalViewState properties and actions to QML.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING
 
@@ -14,11 +15,16 @@ from PySide6.QtGui import QDesktopServices
 
 from assistant.actions.phone import (
     remove_phone,
+    set_fcm_service_account,
     set_phone_account,
     set_phone_listening,
     start_pairing,
 )
-from assistant.actions.terminal import set_input_device, set_settings_modal_visible
+from assistant.actions.terminal import (
+    set_inference_server_url,
+    set_input_device,
+    set_settings_modal_visible,
+)
 from assistant.constants import RECORDINGS_DIR
 from assistant.facade import vii
 from assistant.procedures.transcription import transcribe_file
@@ -39,12 +45,18 @@ class SettingsModalViewModel(QObject):
     selected_input_device_index_changed = Signal()
     phone_account_changed = Signal()
     pairing_qr_changed = Signal()
+    inference_server_url_changed = Signal()
+    push_test_status_changed = Signal()
 
     def __init__(self, app_state: AppViewState, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        self._push_test_status = ""
         vs = app_state.settings_modal_VS
         vs.visible_changed.connect(self.visible_changed)
         vs.phone_section_vs.account_changed.connect(self.phone_account_changed)
+        vs.server_section_vs.inference_server_url_changed.connect(
+            self.inference_server_url_changed
+        )
         app_state.phone_VS.pairing_text_changed.connect(self.pairing_qr_changed)
         vs.transcription_section_vs.sample_file_progress_changed.connect(
             self.sample_file_progress_changed
@@ -122,6 +134,21 @@ class SettingsModalViewModel(QObject):
         text = vii.app.view_state.phone_VS.pairing_text
         return segno.make_qr(text).png_data_uri(scale=4) if text else ""
 
+    @Property(str, notify=inference_server_url_changed)
+    def inferenceServerUrl(self) -> str:
+        return (
+            vii.app.view_state.settings_modal_VS.server_section_vs.inference_server_url
+        )
+
+    @Property(str, notify=push_test_status_changed)
+    def pushTestStatus(self) -> str:
+        return self._push_test_status
+
+    def _set_push_test_status(self, message: str) -> None:
+        if self._push_test_status != message:
+            self._push_test_status = message
+            self.push_test_status_changed.emit()
+
     # ── Slots ──
 
     @Slot()
@@ -148,6 +175,10 @@ class SettingsModalViewModel(QObject):
 
         set_input_device(device_id)
 
+    @Slot(str)
+    def setInferenceServerUrl(self, url: str) -> None:
+        set_inference_server_url(url)
+
     @Slot(str, str, str)
     def setPhoneAccount(self, service: str, account: str, password: str) -> None:
         set_phone_account(service, account, password)
@@ -163,6 +194,36 @@ class SettingsModalViewModel(QObject):
     @Slot()
     def removePhone(self) -> None:
         remove_phone()
+
+    @Slot(str)
+    def setFcmServiceAccount(self, path: str) -> None:
+        set_fcm_service_account(path)
+
+    @Slot(str)
+    def sendTestPush(self, push_type: str) -> None:
+        kind = "call" if push_type == "call" else "alert"
+        self._set_push_test_status(f"Sending test {kind}…")
+
+        async def _send() -> None:
+            try:
+                await vii.fcm_push.send_push(
+                    push_type=kind,
+                    title="Vii",
+                    body=(
+                        "Test call from desktop"
+                        if kind == "call"
+                        else "Test alert from desktop"
+                    ),
+                )
+                self._set_push_test_status(f"Sent test {kind}.")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Test push failed: %s", exc)
+                self._set_push_test_status(f"Push failed: {exc}")
+
+        try:
+            asyncio.get_running_loop().create_task(_send())
+        except RuntimeError:
+            self._set_push_test_status("Push failed: event loop is not running")
 
     @Slot(str)
     def transcribeFile(self, file_path: str) -> None:

@@ -1,5 +1,5 @@
 {
-  "appId": "org.misli.vii_phone_capacitor",
+  "appId": "com.sivkit.vii_phone",
   "appName": "Vii Phone",
   "webDir": "../web-app/dist-phone"
 }

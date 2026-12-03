@@ -6,6 +6,7 @@ node_modules
 *.review.snapshot.json.tmp-*
 assistant/web/_web_app_dist/
 web-app/dist-phone/
+phone-app/android/app/google-services.json
 /archive/
 
 .VSCodeCounter
@@ -34,3 +35,4 @@ datasets/**
 thesis/**
 scripts/fetch_citation_graph.py
 scripts/peek_dataset.py
+experiments/**

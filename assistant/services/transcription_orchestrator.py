@@ -66,7 +66,7 @@ class TranscriptionOrchestrator:
         self._in_flight = 0
         self.last_result = None
 
-        chunk_results: list[tuple[float, TranscriptionResult]] = []
+        chunk_results: list[tuple[float, float, TranscriptionResult]] = []
         last_yielded_text = ""
         first_chunk = True
 
@@ -115,12 +115,20 @@ class TranscriptionOrchestrator:
                         raise
 
                     self._in_flight -= 1
+                    chunk_end_time = chunk_start_time + len(audio_int16) / 16000.0
                     log.info(
-                        "Chunk transcribed: start=%.1fs, text=%r",
+                        "Chunk transcribed: start=%.1fs, end=%.1fs, chars=%d, words=%d",
+                        chunk_start_time,
+                        chunk_end_time,
+                        len(result.text),
+                        len(result.words),
+                    )
+                    log.debug(
+                        "Chunk transcript preview (start=%.1fs): %r",
                         chunk_start_time,
                         result.text[:80] if result.text else "(empty)",
                     )
-                    chunk_results.append((chunk_start_time, result))
+                    chunk_results.append((chunk_start_time, chunk_end_time, result))
 
                     # Stitch all results so far
                     stitched = stitch_chunk_results(

@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Vii Sessions</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #111318;
+        --surface: #1a1e26;
+        --surface-2: #232936;
+        --border: #2e3545;
+        --text: #eef1f7;
+        --muted: #9aa3b2;
+        --accent: #4c8dff;
+        --green: #32c48d;
+        --amber: #f5a524;
+        --red: #f05252;
+      }
+      * { box-sizing: border-box; }
+      html, body, #root { height: 100%; margin: 0; }
+      body {
+        background: var(--bg);
+        color: var(--text);
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 14px;
+        line-height: 1.45;
+      }
+      .desktop-shell {
+        height: 100%;
+        display: grid;
+        grid-template-columns: minmax(190px, 240px) minmax(0, 1fr);
+        min-height: 0;
+      }
+      .sidebar {
+        border-right: 1px solid var(--border);
+        background: #14171f;
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        min-width: 0;
+        padding: 10px;
+        gap: 10px;
+      }
+      .sidebar-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 700;
+        font-size: 16px;
+      }
+      .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+      .dot.online { background: var(--green); }
+      .dot.connecting { background: var(--amber); }
+      .sidebar-scroll {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+      }
+      .main-pane {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        min-width: 0;
+        padding: 12px 16px;
+        gap: 10px;
+      }
+      .main-header {
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding-bottom: 8px;
+        border-bottom: 1px solid var(--border);
+      }
+      .main-title {
+        font-weight: 700;
+        font-size: 15px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .muted { color: var(--muted); font-size: 12.5px; }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px;
+        margin-bottom: 8px;
+      }
+      .perm-card { border-color: var(--amber); background: #221d14; }
+      .perm-card h3 { margin: 0 0 6px; font-size: 14px; color: var(--amber); }
+      .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      button {
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--text);
+        border-radius: 8px;
+        padding: 6px 12px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:disabled { opacity: 0.45; cursor: default; }
+      button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      button.approve { background: #1c6b4e; border-color: var(--green); color: #fff; }
+      button.deny { background: #6b2020; border-color: var(--red); color: #fff; }
+      button.warn { background: #7a4b10; border-color: var(--amber); color: #fff; }
+      input[type="text"], textarea {
+        width: 100%;
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 7px 10px;
+        font: inherit;
+      }
+      .workspace-title {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+        margin: 12px 2px 6px;
+        word-break: break-all;
+      }
+      .session-item {
+        width: 100%;
+        text-align: left;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 9px 10px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        margin-bottom: 6px;
+      }
+      .session-title {
+        font-weight: 600;
+        font-size: 13.5px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .pill {
+        font-size: 11px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: var(--surface-2);
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      .pill.running { color: var(--accent); }
+      .pill.inputNeeded { color: var(--amber); }
+      .pill.error { color: var(--red); }
+      .new-session-row {
+        display: flex;
+        gap: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

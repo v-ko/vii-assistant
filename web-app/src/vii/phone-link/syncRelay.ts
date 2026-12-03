@@ -1,4 +1,4 @@
-// Relays messages between a WebRTC RTCDataChannel and vii's local /ws/agent-sync endpoint.
+// Relays messages between a named WebRTC RTCDataChannel and a local vii WebSocket endpoint.
 
 type Log = (line: string) => void;
 
@@ -9,11 +9,14 @@ const WS_AUTH_SUBPROTOCOL = "vii-token";
 
 export function relayDataChannel(
   channel: RTCDataChannel,
+  wsPath: string,
   apiToken: string,
   log: Log,
+  onStopped?: () => void,
 ): () => void {
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${protocol}//${location.host}/ws/agent-sync`;
+  const url = `${protocol}//${location.host}${wsPath}`;
+  const label = channel.label || wsPath;
   const queued: string[] = [];
   let ws: WebSocket | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -32,6 +35,7 @@ export function relayDataChannel(
     if (channel.readyState === "open" || channel.readyState === "connecting") {
       channel.close();
     }
+    onStopped?.();
   };
 
   const openWs = () => {
@@ -42,7 +46,7 @@ export function relayDataChannel(
     socket.onopen = () => {
       if (closed || ws !== socket) return;
       retries = 0;
-      log("agent-sync relay connected");
+      log(`${label} relay connected`);
       for (const msg of queued) socket.send(msg);
       queued.length = 0;
     };
@@ -56,7 +60,7 @@ export function relayDataChannel(
 
     socket.onerror = () => {
       if (closed || ws !== socket) return;
-      log("agent-sync relay error");
+      log(`${label} relay error`);
     };
 
     socket.onclose = (event) => {
@@ -68,7 +72,7 @@ export function relayDataChannel(
         retryTimer = setTimeout(openWs, BUSY_RETRY_MS);
         return;
       }
-      log(`agent-sync relay closed (${event.code})`);
+      log(`${label} relay closed (${event.code})`);
       stop();
     };
   };
@@ -83,7 +87,7 @@ export function relayDataChannel(
   };
 
   channel.onerror = () => {
-    log("agent-sync channel error");
+    log(`${label} channel error`);
     stop();
   };
 
@@ -91,7 +95,7 @@ export function relayDataChannel(
     stop();
   };
 
-  // Wait until the data channel is open before opening /ws/agent-sync so full_state is not dropped.
+  // Wait until the data channel is open before opening the local WS so full_state is not dropped.
   if (channel.readyState === "open") {
     openWs();
   } else {

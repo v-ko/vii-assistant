@@ -26,8 +26,8 @@ def set_overlay_visible(visible: bool) -> None:
 
 
 def _maybe_hide(vs: RecordingOverlayViewState) -> None:
-    """Hide overlay when both modes are inactive."""
-    if not vs.recording_active and not vs.transcribing_active:
+    """Hide overlay when all modes are inactive."""
+    if not vs.recording_active and not vs.transcribing_active and not vs.call_active:
         set_overlay_visible(False)
 
 
@@ -58,4 +58,19 @@ def set_transcribing_active(active: bool) -> None:
         else:
             return
     vs.transcribing_active = active
+    _maybe_hide(vs)
+
+
+@action("recording.set_call_active")
+def set_call_active(active: bool) -> None:
+    """Update call_active flag on the overlay view state (phone audio dictation)."""
+    vs = vii.app.view_state.recording_overlay_VS
+    if vs is None:
+        if active:
+            set_overlay_visible(True)
+            vs = vii.app.view_state.recording_overlay_VS
+            assert vs is not None
+        else:
+            return
+    vs.call_active = active
     _maybe_hide(vs)

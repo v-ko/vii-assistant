@@ -12,11 +12,13 @@ class RecordingOverlayViewState(QObject):
 
     recording_active_changed = Signal(bool)
     transcribing_active_changed = Signal(bool)
+    call_active_changed = Signal(bool)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._recording_active: bool = False
         self._transcribing_active: bool = False
+        self._call_active: bool = False
 
     @property
     def recording_active(self) -> bool:
@@ -41,8 +43,22 @@ class RecordingOverlayViewState(QObject):
         self.transcribing_active_changed.emit(value)
 
     @property
+    def call_active(self) -> bool:
+        """Desktop is receiving and transcribing phone microphone audio."""
+        return self._call_active
+
+    @call_active.setter
+    def call_active(self, value: bool) -> None:
+        if self._call_active == value:
+            return
+        self._call_active = value
+        self.call_active_changed.emit(value)
+
+    @property
     def ui_mode(self) -> str:
-        """Derived display mode: 'recording' | 'transcribing' | 'idle'."""
+        """Derived display mode: 'call' | 'recording' | 'transcribing' | 'idle'."""
+        if self._call_active:
+            return "call"
         if self._recording_active:
             return "recording"
         if self._transcribing_active:

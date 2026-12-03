@@ -34,6 +34,7 @@ from assistant.inference.context import ContextManager
 from assistant.inference.context_store import ContextStore
 from assistant.inference.llama_model_proxy import LlamaModelProxy
 from assistant.inference.model_manager import ModelManager
+from assistant.inference.openai_api import router as openai_router
 from assistant.inference.service import InferenceService, generate_oneshot
 from assistant.inference.transcription_service import (
     TRANSCRIPTION_MODELS,
@@ -67,6 +68,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(openai_router)
 
 
 class LoadModelRequest(BaseModel):

@@ -14,7 +14,14 @@
     "skipLibCheck": true,
     "paths": {
       // The sivkit sources from the sibling repository.
-      "sivkit/*": ["../sivkit/typescript/src/*"]
+      "sivkit/*": ["../sivkit/typescript/src/*"],
+      // The shared chat-ui sources from the sibling repository.
+      "@misli/chat-ui": ["../chat-ui/src/index.ts"],
+      "@misli/chat-ui/*": ["../chat-ui/src/*"],
+      // Resolve runtime/peer dependencies imported from sibling source repos.
+      "marked": ["./node_modules/marked"],
+      "react": ["./node_modules/@types/react"],
+      "react/*": ["./node_modules/@types/react/*"]
     }
   },
   "include": ["web-app/src"]

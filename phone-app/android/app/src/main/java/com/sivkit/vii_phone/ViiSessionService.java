@@ -1,4 +1,4 @@
-package org.misli.vii_phone_capacitor;
+package com.sivkit.vii_phone;
 
 import android.app.Notification;
 import android.app.NotificationChannel;

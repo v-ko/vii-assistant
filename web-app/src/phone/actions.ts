@@ -1,14 +1,8 @@
 import type { LinkStatus } from "sivkit/peers/peerLink";
 import type { SignalingStatus } from "sivkit/peers/xmppSignaling";
 import { action } from "sivkit/registries/Action";
-import type { InMemoryStore } from "sivkit/storage/domain-store/InMemoryStore";
-import {
-  PHONE_COMMAND_ID,
-  PermissionDecision,
-  PhoneCommand,
-} from "./entities";
-import type { AudioDevices } from "./native";
-import type { PhoneAppViewState } from "./viewState";
+import type { AudioDevices, MusicMode } from "./native";
+import type { PhoneAppViewState, SttMode } from "./viewState";
 
 class PhoneActions {
   // --- Connection & navigation ---------------------------------------------
@@ -39,16 +33,47 @@ class PhoneActions {
   }
 
   @action
+  setRpcReady(state: PhoneAppViewState, ready: boolean): void {
+    state.rpcReady = ready;
+  }
+
+  @action
+  setRpcError(state: PhoneAppViewState, error: string): void {
+    state.rpcError = error;
+  }
+
+  @action
+  markPermissionDecided(state: PhoneAppViewState, permissionId: string): void {
+    state.decidedPermissionIds.add(permissionId);
+  }
+
+  @action
+  unmarkPermissionDecided(state: PhoneAppViewState, permissionId: string): void {
+    state.decidedPermissionIds.delete(permissionId);
+  }
+
+  @action
   setShowSettings(state: PhoneAppViewState, show: boolean): void {
     state.showSettings = show;
+    if (show) state.showNewChat = false;
+  }
+
+  @action
+  setShowNewChat(state: PhoneAppViewState, show: boolean): void {
+    state.showNewChat = show;
+    if (show) state.showSettings = false;
   }
 
   @action
   selectSession(state: PhoneAppViewState, sessionId: string | null): void {
     state.selectedSessionId = sessionId;
+    if (sessionId) state.showNewChat = false;
     state.prompt = "";
     state.partial = "";
+    state.startingDictation = false;
     state.listening = false;
+    state.transcribing = false;
+    state.sending = false;
     state.speaking = false;
     state.voiceError = "";
     state.interruptWords = [];
@@ -64,7 +89,10 @@ class PhoneActions {
     state.lines = [];
     state.prompt = "";
     state.partial = "";
+    state.startingDictation = false;
     state.listening = false;
+    state.transcribing = false;
+    state.sending = false;
     state.speaking = false;
     state.voiceError = "";
     state.interruptWords = [];
@@ -75,7 +103,6 @@ class PhoneActions {
   @action
   setPrompt(state: PhoneAppViewState, text: string): void {
     state.prompt = text;
-    state.partial = "";
   }
 
   @action
@@ -93,7 +120,34 @@ class PhoneActions {
   @action
   setSttState(state: PhoneAppViewState, listening: boolean, error?: string): void {
     state.listening = listening;
-    if (error) state.voiceError = error;
+    if (error !== undefined) state.voiceError = error;
+  }
+
+  @action
+  setStartingDictation(state: PhoneAppViewState, starting: boolean): void {
+    state.startingDictation = starting;
+  }
+
+  @action
+  setTranscribing(state: PhoneAppViewState, transcribing: boolean): void {
+    state.transcribing = transcribing;
+  }
+
+  @action
+  setSending(state: PhoneAppViewState, sending: boolean): void {
+    state.sending = sending;
+  }
+
+  @action
+  setSttMode(state: PhoneAppViewState, mode: SttMode): void {
+    state.sttMode = mode;
+    localStorage.setItem("sttMode", mode);
+  }
+
+  @action
+  setMusicMode(state: PhoneAppViewState, mode: MusicMode): void {
+    state.musicMode = mode;
+    localStorage.setItem("musicMode", mode);
   }
 
   @action
@@ -123,7 +177,9 @@ class PhoneActions {
 
   @action
   clearDraft(state: PhoneAppViewState): void {
+    state.startingDictation = false;
     state.listening = false;
+    state.transcribing = false;
     state.prompt = "";
     state.partial = "";
     state.voiceError = "";
@@ -131,7 +187,10 @@ class PhoneActions {
 
   @action
   afterSend(state: PhoneAppViewState): void {
+    state.startingDictation = false;
     state.listening = false;
+    state.transcribing = false;
+    state.sending = false;
     state.prompt = "";
     state.partial = "";
     state.interruptWords = [];
@@ -147,51 +206,6 @@ class PhoneActions {
   @action
   setAudioDevices(state: PhoneAppViewState, devices: AudioDevices | null): void {
     state.audioDevices = devices;
-  }
-
-  // --- Store mutations (phone-owned entities) ------------------------------
-
-  @action
-  writePhoneCommand(
-    store: InMemoryStore,
-    seq: number,
-    sessionId: string,
-    kind: "prompt" | "cancel",
-    text: string,
-  ): void {
-    const cmd = new PhoneCommand({
-      id: PHONE_COMMAND_ID,
-      seq,
-      session_id: sessionId,
-      kind,
-      text,
-    });
-    if (store.findOne({ id: PHONE_COMMAND_ID })) {
-      store.updateOne(cmd);
-    } else {
-      store.insertOne(cmd);
-    }
-  }
-
-  @action
-  writePermissionDecision(
-    store: InMemoryStore,
-    permissionId: string,
-    decision: "approve" | "deny",
-    note: string,
-  ): void {
-    const id = `decision:${permissionId}`;
-    const entity = new PermissionDecision({
-      id,
-      permission_id: permissionId,
-      decision,
-      note: note.trim(),
-    });
-    if (store.findOne({ id })) {
-      store.updateOne(entity);
-    } else {
-      store.insertOne(entity);
-    }
   }
 }
 

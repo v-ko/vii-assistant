@@ -2,20 +2,24 @@
 
 from sivkit.storage.starlette_sync import StarletteSyncEndpoint
 
-from assistant.actions.recording import set_transcribing_active
-from assistant.agents.ahp_backend import AhpBackend
+from assistant.actions.recording import set_call_active, set_transcribing_active
+from assistant.agents.dictation import PhoneDictationService
 from assistant.agents.service import AgentSessionService
+from assistant.agents.t3_backend import T3Backend
 from assistant.app.headless_app import ViiHeadlessApp
 from assistant.app.qml_app import ViiQmlApp
 from assistant.app.view_state import AppViewState
+from assistant.constants import MAX_SAVED_RECORDINGS, RECORDINGS_DIR
 from assistant.procedures.snippet import handle_snippet_result
 from assistant.projections import project_inference_status
 from assistant.services.audio_recording import AudioRecordingService
 from assistant.services.experiments_manager import ExperimentsManager
+from assistant.services.spectrum_meter import SpectrumMeter
 from assistant.services.transcription_chunking import (
     CHUNK_DURATION_S,
     OVERLAP_DURATION_S,
 )
+from assistant.services.transcription_lock import transcription_lock
 from assistant.services.transcription_orchestrator import TranscriptionOrchestrator
 
 
@@ -47,6 +51,27 @@ def _wire_inference_status(
     if terminal_state is not None:
         client.set_terminal_state(terminal_state)
     client.start_status_polling()
+
+
+def _wire_phone_dictation_overlay(
+    dictation: PhoneDictationService, qt_app: ViiQmlApp
+) -> None:
+    """Show the red phone spectrum overlay on desktop while phone dictation is active."""
+    meter = SpectrumMeter()
+
+    def on_listening(active: bool) -> None:
+        if active:
+            meter.reset()
+        set_call_active(active)
+
+    def on_audio(pcm: bytes) -> None:
+        levels = meter.feed_pcm(pcm)
+        if levels is not None:
+            qt_app.recording_overlay_view_model.set_bar_levels(levels)
+
+    dictation.on_listening_changed = on_listening
+    dictation.on_transcribing_changed = set_transcribing_active
+    dictation.on_audio = on_audio
 
 
 def init_app(facade) -> ViiQmlApp:
@@ -86,13 +111,29 @@ def init_app(facade) -> ViiQmlApp:
         set_transcribing_active
     )
 
-    agent_sessions = AgentSessionService()
-    agent_sessions.set_backend(AhpBackend(events=agent_sessions))
+    def _persist_agent_defaults(defaults: dict[str, str]) -> None:
+        current = facade.get_config()
+        current.agent_defaults = dict(defaults)
+        facade.update_config(current)
+
+    agent_sessions = AgentSessionService(
+        initial_defaults=cfg.agent_defaults,
+        on_defaults_changed=_persist_agent_defaults,
+    )
+    agent_sessions.add_backend(
+        T3Backend(events=agent_sessions.events_for("t3")), default=True
+    )
     facade._agent_sessions = agent_sessions
     facade._agent_sync_endpoint = StarletteSyncEndpoint(
         agent_sessions.store, role="authority"
     )
-    agent_sessions.set_remote_origin_filter(facade._agent_sync_endpoint.owns_origin)
+    facade._phone_dictation = PhoneDictationService(
+        facade.inference_client,
+        lock=transcription_lock,
+        recordings_dir=RECORDINGS_DIR,
+        max_saved_recordings=MAX_SAVED_RECORDINGS,
+    )
+    _wire_phone_dictation_overlay(facade._phone_dictation, qt_app)
     agent_sessions.start()
 
     # Cross-vertical wiring

@@ -8,6 +8,7 @@
     "build:phone": "tsc -p tsconfig.json && BUILD_MODE=phone vite build"
   },
   "dependencies": {
+    "marked": "^18.3.0",
     "mobx": "^6.16.1",
     "mobx-react-lite": "^4.1.1",
     "react": "^19.3.1",

@@ -2,13 +2,18 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 
 const fromRoot = (path: string) => fileURLToPath(new URL(path, import.meta.url));
-// sivkit comes from the sibling repository, together with its dependencies.
+// sivkit and @misli/chat-ui come from sibling repositories, together with their dependencies.
 const sivkitPackage = fromRoot("../sivkit/typescript");
+const chatUiSrc = fromRoot("../chat-ui/src");
 
 // Each host has its own source folder with one folder per page. vii serves its build from the
 // Python package, and Capacitor bundles the phone build.
 const hosts = {
-  vii: { root: "web-app/src/vii", outDir: "assistant/web/_web_app_dist", pages: ["phone-link"] },
+  vii: {
+    root: "web-app/src/vii",
+    outDir: "assistant/web/_web_app_dist",
+    pages: ["phone-link", "sessions"],
+  },
   phone: { root: "web-app/src/phone", outDir: "web-app/dist-phone", pages: ["."] },
 };
 const buildMode = process.env.BUILD_MODE ?? "phone";
@@ -25,11 +30,16 @@ export default defineConfig({
   resolve: {
     alias: {
       sivkit: `${sivkitPackage}/src`,
-      // Ensure sivkit and vii share one MobX instance when bundled from sibling repos.
+      "@misli/chat-ui/styles.css": `${chatUiSrc}/styles.css`,
+      "@misli/chat-ui": `${chatUiSrc}/index.ts`,
+      // Ensure sibling packages and vii share single React/MobX/marked instances.
       mobx: fromRoot("node_modules/mobx"),
+      marked: fromRoot("node_modules/marked"),
+      react: fromRoot("node_modules/react"),
+      "react-dom": fromRoot("node_modules/react-dom"),
     },
-    dedupe: ["mobx"],
+    dedupe: ["mobx", "react", "react-dom"],
   },
-  // Lets the dev server serve the shared and the sivkit files.
-  server: { fs: { allow: [fromRoot("."), sivkitPackage] } },
+  // Lets the dev server serve the shared, sivkit, and chat-ui files.
+  server: { fs: { allow: [fromRoot("."), sivkitPackage, fromRoot("../chat-ui")] } },
 });

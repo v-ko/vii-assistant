@@ -13,8 +13,6 @@ from __future__ import annotations
 
 import logging
 import time
-import wave
-from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,6 +22,8 @@ from PySide6.QtMultimedia import QAudioFormat, QAudioSource, QMediaDevices
 
 from assistant.actions.recording import set_recording_active
 from assistant.constants import MAX_SAVED_RECORDINGS, RECORDINGS_DIR
+from assistant.services.spectrum_meter import SPECTRUM_WINDOW_SAMPLES, SpectrumMeter
+from assistant.services.wav_recorder import WavRecorder
 
 if TYPE_CHECKING:
     from assistant.components.recording_overlay.view_model import (
@@ -37,8 +37,6 @@ CHANNELS = 1
 SAMPLE_SIZE_BYTES = 2  # int16
 MAX_RECORDING_SECONDS = 7200  # 2 hours hard cap
 SPECTRUM_INTERVAL_MS = 100  # 10 Hz
-SPECTRUM_WINDOW_SAMPLES = 800  # 50ms at 16kHz
-NUM_BANDS = 10
 
 
 class AudioRecordingService(QObject):
@@ -71,7 +69,14 @@ class AudioRecordingService(QObject):
         self._buffer = QByteArray()
         self._recording = False
         self._start_time: float = 0.0
-        self._wav: wave.Wave_write | None = None
+        self._recorder = WavRecorder(
+            RECORDINGS_DIR,
+            prefix="recording_",
+            max_saved=MAX_SAVED_RECORDINGS,
+            sample_rate=SAMPLE_RATE,
+            channels=CHANNELS,
+            sample_width=SAMPLE_SIZE_BYTES,
+        )
         self._recording_path: Path | None = None
 
         # Spectrum timer (10 Hz while recording)
@@ -89,9 +94,7 @@ class AudioRecordingService(QObject):
         self._chunk_samples: int = chunk_duration_s * SAMPLE_RATE
         self._overlap_samples: int = overlap_duration_s * SAMPLE_RATE
 
-        # Peak tracking for spectrum normalization
-        self._spectrum_peak: float = 1.0
-        self._spectrum_warmup: int = 0
+        self._spectrum = SpectrumMeter()
 
     @property
     def is_recording(self) -> bool:
@@ -171,8 +174,7 @@ class AudioRecordingService(QObject):
 
         self._buffer.clear()
         self._next_chunk_sample = self._chunk_samples
-        self._spectrum_peak = 1.0
-        self._spectrum_warmup = 0
+        self._spectrum.reset()
         self._start_time = time.monotonic()
 
         self._source = QAudioSource(device, fmt, self)
@@ -236,50 +238,14 @@ class AudioRecordingService(QObject):
         if data.isEmpty():
             return
         self._buffer.append(data)
-        if self._wav is not None:
-            try:
-                self._wav.writeframes(data.data())
-            except Exception as exc:
-                log.error("Failed to write recording file: %s", exc)
-                self._close_wav()
+        self._recorder.write(data.data())
         self._check_chunk_boundary()
 
     def _open_wav(self) -> None:
-        self._recording_path = None
-        try:
-            RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
-            path = RECORDINGS_DIR / f"recording_{datetime.now():%Y%m%d_%H%M%S}.wav"
-            wf = wave.open(str(path), "wb")
-            wf.setnchannels(CHANNELS)
-            wf.setsampwidth(SAMPLE_SIZE_BYTES)
-            wf.setframerate(SAMPLE_RATE)
-        except Exception as exc:
-            log.error("Failed to open recording file: %s", exc)
-            return
-        self._wav = wf
-        self._recording_path = path
-        log.info("Writing recording to %s", path)
-        self._prune_old_recordings()
+        self._recording_path = self._recorder.open()
 
     def _close_wav(self) -> None:
-        if self._wav is None:
-            return
-        try:
-            self._wav.close()
-            log.info("Saved recording to %s", self._recording_path)
-        except Exception as exc:
-            log.error("Failed to finalize recording %s: %s", self._recording_path, exc)
-        self._wav = None
-
-    @staticmethod
-    def _prune_old_recordings() -> None:
-        existing = sorted(RECORDINGS_DIR.glob("recording_*.wav"))
-        for old in existing[:-MAX_SAVED_RECORDINGS]:
-            try:
-                old.unlink()
-                log.debug("Removed old recording: %s", old.name)
-            except OSError as exc:
-                log.warning("Failed to remove old recording %s: %s", old.name, exc)
+        self._recorder.close()
 
     def _check_chunk_boundary(self) -> None:
         total_samples = self._buffer.size() // SAMPLE_SIZE_BYTES
@@ -313,60 +279,10 @@ class AudioRecordingService(QObject):
 
     def _update_spectrum(self) -> None:
         total_samples = self._buffer.size() // SAMPLE_SIZE_BYTES
-        if total_samples < SPECTRUM_WINDOW_SAMPLES:
-            self._overlay_vm.set_bar_levels([0.0] * NUM_BANDS)
-            return
-
-        # Take last 50ms of audio
-        start = total_samples - SPECTRUM_WINDOW_SAMPLES
-        samples = self._get_samples(start, total_samples).astype(np.float32)
-
-        # Noise gate: if RMS is below threshold, show flat bars
-        rms = np.sqrt(np.mean(samples * samples))
-        if rms < 300.0:
-            self._overlay_vm.set_bar_levels([0.0] * NUM_BANDS)
-            return
-
-        # Apply Hann window and FFT
-        window = np.hanning(len(samples))
-        spectrum = np.abs(np.fft.rfft(samples * window))
-
-        # Focus on voice frequencies: 100Hz–4000Hz
-        # At 16kHz with 800-sample FFT: bin resolution = 20Hz/bin
-        # bin 5 = 100Hz, bin 200 = 4000Hz
-        freq_lo = 5
-        freq_hi = 200
-        voice_spectrum = spectrum[freq_lo:freq_hi]
-
-        # Split into bands using mel-like spacing (logarithmic)
-        n_bins = len(voice_spectrum)
-        levels = []
-        for i in range(NUM_BANDS):
-            # Log-spaced band boundaries
-            frac_lo = (np.exp(i / NUM_BANDS * np.log(n_bins + 1)) - 1) / n_bins
-            frac_hi = (np.exp((i + 1) / NUM_BANDS * np.log(n_bins + 1)) - 1) / n_bins
-            b_lo = int(frac_lo * n_bins)
-            b_hi = max(b_lo + 1, int(frac_hi * n_bins))
-            band_energy = np.mean(voice_spectrum[b_lo:b_hi])
-            levels.append(float(band_energy))
-
-        # Normalize with fast-adapting peak (attack instant, decay ~1.5s at 10Hz)
-        current_peak = max(levels) if levels else 1.0
-        if current_peak > self._spectrum_peak:
-            self._spectrum_peak = current_peak
-        else:
-            self._spectrum_peak *= 0.96  # ~1.5s half-life at 10Hz
-
-        # Floor to avoid division by tiny values
-        effective_peak = max(self._spectrum_peak, 1.0)
-        levels = [min(1.0, v / effective_peak) for v in levels]
-
-        # Warmup: suppress display for first 300ms to let peak stabilize
-        if self._spectrum_warmup < 3:
-            self._spectrum_warmup += 1
-            return
-
-        self._overlay_vm.set_bar_levels(levels)
+        start = max(0, total_samples - SPECTRUM_WINDOW_SAMPLES)
+        levels = self._spectrum.levels(self._get_samples(start, total_samples))
+        if levels is not None:
+            self._overlay_vm.set_bar_levels(levels)
 
     def _on_cap_reached(self) -> None:
         log.warning("Recording cap reached (%ds), stopping", MAX_RECORDING_SECONDS)

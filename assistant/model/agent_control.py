@@ -1,15 +1,13 @@
-"""Synced entities for the phone control plane and agent sessions.
+"""Synced entities for the agent session roster and pending permissions.
 
-Single-owner write rules:
-- Desktop (`vii`) owns `AgentSession` and `PermissionRequest`.
-- Phone owns `PhoneCommand` and `PermissionDecision`.
+Desktop (`vii`) is the single writer for `AgentSession` and `PermissionRequest`.
+Imperative client actions (`send_prompt`, `cancel_turn`, `resolve_permission`,
+`create_session`) use the thin JSON-RPC channel instead of store entities.
 """
 
 from __future__ import annotations
 
 from sivkit import Entity, entity_type
-
-PHONE_COMMAND_ID = "phone-command"
 
 
 @entity_type
@@ -22,6 +20,10 @@ class AgentSession(Entity):
     working_directory: str = ""
     modified_at: str = ""
     last_message: str = ""
+    can_prompt: bool = True
+    can_cancel: bool = True
+    can_approve: bool = True
+    has_history: bool = False
 
 
 @entity_type
@@ -33,17 +35,23 @@ class PermissionRequest(Entity):
     created_at: str = ""
 
 
-@entity_type
-class PhoneCommand(Entity):
-    id: str = PHONE_COMMAND_ID
-    seq: int = 0
-    session_id: str = ""
-    kind: str = ""  # "prompt" | "cancel"
-    text: str = ""
+AGENT_SETTINGS_ID = "agent-settings"
 
 
 @entity_type
-class PermissionDecision(Entity):
-    permission_id: str = ""
-    decision: str = ""  # "approve" | "deny"
-    note: str = ""
+class AgentSettings(Entity):
+    """Synced agent catalog (harnesses/models/efforts/projects) and shared new-chat defaults.
+
+    Desktop (`vii`) is the sole writer; clients update defaults via `create_session` or
+    `set_agent_defaults` RPCs. Nested catalog data is JSON-encoded to stay flat within
+    sivkit's 3-level delta comparison limit.
+    """
+
+    id: str = AGENT_SETTINGS_ID
+    default_backend: str = ""
+    default_provider: str = ""
+    default_model: str = ""
+    default_effort_option_id: str = ""
+    default_effort: str = ""
+    default_workspace: str = ""
+    catalog_json: str = "{}"

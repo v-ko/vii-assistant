@@ -1,20 +1,44 @@
+import type { ChatMessage } from "@misli/chat-ui";
 import { observer } from "mobx-react-lite";
-import { StrictMode, useEffect, useRef, useState } from "react";
+import { StrictMode, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import "../shared/chatStyles.css";
+import { AGENT_SYNC_CHANNEL, parseChatChannelLabel, RPC_CHANNEL } from "../shared/call";
+import { ChatTranscript } from "../shared/ChatTranscript";
+import { NewChatSheet } from "../shared/NewChatSheet";
+import { PermissionCard } from "../shared/PermissionCard";
+import {
+  AgentRpcClient,
+  type CreateSessionOptions,
+  dataChannelRpcTransport,
+} from "../shared/rpcClient";
+import { SessionChatLink } from "../shared/SessionChatLink";
+import { SessionRoster } from "../shared/SessionRoster";
 import { phoneActions } from "./actions";
 import { AgentControlLink } from "./agentLink";
 import {
+  acquireDictationFocus,
   type AudioDevice,
   audioDevices,
   cancelListening,
+  getPendingPushLaunch,
+  getPushStatus,
+  hasNativePush,
   hasNativeVoice,
+  type MusicMode,
   onAudioDevicesChanged,
+  onPushOpened,
+  onPushToken,
   onSttPartial,
   onSttResult,
   onSttState,
   onTtsDone,
   onTtsError,
   onTtsStart,
+  type PushLaunch,
+  type PushStatus,
+  registerPush,
+  releaseDictationFocus,
   setAudioDevice,
   setInSession,
   speak,
@@ -22,13 +46,14 @@ import {
   stopSpeaking,
 } from "./native";
 import { canScanQrCodes, scanQrCode } from "./scan";
-import { forgetPairing, loadPairing, startPhone } from "./session";
-import { formatInterruptPrompt, SpeechBatcher, VoiceReplyTracker } from "./speech";
 import {
-  type AgentSessionVS,
-  type PermissionRequestVS,
-  PhoneAppViewState,
-} from "./viewState";
+  forgetPairing,
+  loadPairing,
+  type PhoneSessionHandle,
+  startPhone,
+} from "./session";
+import { formatInterruptPrompt, SpeechBatcher, VoiceReplyTracker } from "./speech";
+import { type AgentSessionVS, PhoneAppViewState } from "./viewState";
 
 const appState = new PhoneAppViewState(hasNativeVoice());
 
@@ -44,66 +69,60 @@ function QrScanner({
   return <video ref={video} muted playsInline />;
 }
 
-const PermissionCard = observer(function PermissionCard({
-  permission,
-  sessionTitle,
-  decided,
-  synced,
-  onDecide,
-}: {
-  permission: PermissionRequestVS;
-  sessionTitle: string;
-  decided: boolean;
-  synced: boolean;
-  onDecide: (permissionId: string, decision: "approve" | "deny", note: string) => void;
-}) {
-  const [note, setNote] = useState("");
-  const disabled = decided || !synced;
-  return (
-    <section className="card perm-card" style={{ marginBottom: 0 }}>
-      <h3>Permission needed · {sessionTitle}</h3>
-      <p style={{ margin: "0 0 10px" }}>{permission.action_summary}</p>
-      <input
-        type="text"
-        placeholder="Optional note or correction"
-        value={note}
-        disabled={disabled}
-        onChange={(e) => setNote(e.target.value)}
-        style={{ marginBottom: 8 }}
-      />
-      <div className="row">
-        <button
-          className="approve"
-          disabled={disabled}
-          onClick={() => onDecide(permission.id, "approve", note)}
-        >
-          {decided ? "Sent…" : "Approve"}
-        </button>
-        <button
-          className="deny"
-          disabled={disabled}
-          onClick={() => onDecide(permission.id, "deny", note)}
-        >
-          Deny
-        </button>
-      </div>
-    </section>
-  );
-});
-
 const SettingsDrawer = observer(function SettingsDrawer({
   state,
   onPair,
   onForget,
+  onPushToken,
 }: {
   state: PhoneAppViewState;
   onPair: (text: string) => void;
   onForget: () => void;
+  onPushToken?: (token: string) => void;
 }) {
   const [pairingText, setPairingText] = useState("");
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState("");
+  const [pushStatus, setPushStatus] = useState<PushStatus | null>(null);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushError, setPushError] = useState("");
+  const [copiedToken, setCopiedToken] = useState(false);
   const pairing = loadPairing();
+
+  useEffect(() => {
+    if (!hasNativePush()) return;
+    getPushStatus()?.then(setPushStatus, (err) => setPushError(String(err)));
+  }, []);
+
+  const handleEnablePush = async () => {
+    setPushBusy(true);
+    setPushError("");
+    try {
+      const next = await registerPush();
+      if (next) {
+        setPushStatus(next);
+        if (next.token) {
+          phoneActions.appendLog(state, "fcm push token registered");
+          onPushToken?.(next.token);
+        }
+      }
+    } catch (err: any) {
+      setPushError(String(err?.message || err));
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleCopyToken = async () => {
+    if (!pushStatus?.token || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(pushStatus.token);
+      setCopiedToken(true);
+      setTimeout(() => setCopiedToken(false), 1500);
+    } catch {
+      setPushError("Could not copy token to clipboard");
+    }
+  };
 
   return (
     <section className="card">
@@ -177,6 +196,88 @@ const SettingsDrawer = observer(function SettingsDrawer({
         </button>
       </div>
 
+      {hasNativeVoice() && (
+        <>
+          <div className="row between" style={{ marginBottom: 10 }}>
+            <span className="muted">Speech-to-text</span>
+            <div className="row">
+              <button
+                className={`chip ${state.sttMode === "desktop" ? "chosen" : ""}`}
+                onClick={() => phoneActions.setSttMode(state, "desktop")}
+              >
+                Desktop (Parakeet)
+              </button>
+              <button
+                className={`chip ${state.sttMode === "local" ? "chosen" : ""}`}
+                onClick={() => phoneActions.setSttMode(state, "local")}
+              >
+                On-device
+              </button>
+            </div>
+          </div>
+          <div className="row between" style={{ marginBottom: 10 }}>
+            <span className="muted">Music while speaking</span>
+            <div className="row">
+              {(
+                [
+                  ["pause", "Pause"],
+                  ["duck", "Duck"],
+                  ["off", "Off"],
+                ] as [MusicMode, string][]
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  className={`chip ${state.musicMode === mode ? "chosen" : ""}`}
+                  onClick={() => phoneActions.setMusicMode(state, mode)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
+
+      {hasNativePush() && (
+        <div style={{ marginBottom: 10 }}>
+          <div className="row between" style={{ marginBottom: 6 }}>
+            <span className="muted">
+              Push (FCM):{" "}
+              <strong>
+                {!pushStatus
+                  ? "Checking…"
+                  : !pushStatus.configured
+                    ? "No google-services.json"
+                    : pushStatus.token
+                      ? "Ready"
+                      : pushStatus.permission === "denied"
+                        ? "Notifications denied"
+                        : "Not registered"}
+              </strong>
+            </span>
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                className="chip"
+                disabled={pushBusy || (pushStatus != null && !pushStatus.configured)}
+                onClick={() => void handleEnablePush()}
+              >
+                {pushBusy ? "Working…" : pushStatus?.token ? "Refresh" : "Enable"}
+              </button>
+              {pushStatus?.token && (
+                <button className="chip" onClick={() => void handleCopyToken()}>
+                  {copiedToken ? "Copied" : "Copy token"}
+                </button>
+              )}
+            </div>
+          </div>
+          {pushError && (
+            <p className="muted" style={{ color: "var(--red)", margin: "4px 0" }}>
+              {pushError}
+            </p>
+          )}
+        </div>
+      )}
+
       <pre className="log">{state.lines.slice(-40).join("\n") || "No log entries yet."}</pre>
     </section>
   );
@@ -246,7 +347,9 @@ const CallAudioBar = observer(function CallAudioBar({
       const saved = localStorage.getItem("audioDevice");
       const chosen = start.devices.find((d) => d.kind === saved);
       const headphones = start.devices.some((d) => d.kind === "headphones");
-      if (chosen && !headphones && chosen.id !== start.current) {
+      // Only auto-apply saved communication routing when TTS is enabled so opening a session
+      // doesn't steal A2DP Bluetooth music onto the phone speaker/earpiece.
+      if (state.autoSpeak && chosen && !headphones && chosen.id !== start.current) {
         setAudioDevice(chosen.id)?.then(load, () => phoneActions.setAudioDevices(state, start));
       } else {
         phoneActions.setAudioDevices(state, start);
@@ -294,41 +397,126 @@ const CallAudioBar = observer(function CallAudioBar({
 const SessionDetail = observer(function SessionDetail({
   state,
   session,
+  chatLink,
+  rpcClient,
+  sessionHandle,
   onSend,
   onCancel,
   onDecide,
 }: {
   state: PhoneAppViewState;
   session: AgentSessionVS;
-  onSend: (text: string) => void;
+  chatLink: SessionChatLink | null;
+  rpcClient: AgentRpcClient | null;
+  sessionHandle: PhoneSessionHandle | null;
+  onSend: (text: string) => Promise<void>;
   onCancel: () => void;
   onDecide: (permissionId: string, decision: "approve" | "deny", note: string) => void;
 }) {
   const native = hasNativeVoice();
+  const useDesktopStt = state.sttMode === "desktop" || !native;
   const batcherRef = useRef(new SpeechBatcher());
   const trackerRef = useRef(new VoiceReplyTracker());
-  const spokenMsgRef = useRef(session.last_message);
+  const dictationIdRef = useRef<string | null>(null);
+  // Monotonic token invalidating stale async Speak/Pause/Send continuations.
+  const speakAttemptRef = useRef(0);
+  const rpcClientRef = useRef<AgentRpcClient | null>(rpcClient);
+  rpcClientRef.current = rpcClient;
+  const sessionHandleRef = useRef<PhoneSessionHandle | null>(sessionHandle);
+  sessionHandleRef.current = sessionHandle;
+  const activeReplyText =
+    chatLink && chatLink.sessionId === session.id && chatLink.latestAssistantText
+      ? chatLink.latestAssistantText
+      : session.last_message;
+  const spokenMsgRef = useRef(activeReplyText);
   const prevStatusRef = useRef(session.status);
 
-  // Foreground service + proximity screen-off while inside a session on Android.
+  // Foreground service + proximity screen-off while inside a session on Android,
+  // and clean up any active desktop dictation + hardware mic when leaving the session.
   useEffect(() => {
-    if (!native) return;
-    setInSession(true, session.title || "Agent session")?.catch(() => {});
+    if (native) {
+      setInSession(true, session.title || "Agent session")?.catch(() => {});
+    }
     return () => {
-      cancelListening()?.catch(() => {});
-      stopSpeaking()?.catch(() => {});
-      setInSession(false)?.catch(() => {});
+      speakAttemptRef.current++;
+      const pendingDictation = dictationIdRef.current;
+      dictationIdRef.current = null;
+      if (pendingDictation) {
+        rpcClientRef.current?.cancelDictation(pendingDictation).catch(() => {});
+      }
+      sessionHandleRef.current?.releaseMicrophone();
+      if (native) {
+        cancelListening()?.catch(() => {});
+        stopSpeaking()?.catch(() => {});
+        releaseDictationFocus()?.catch(() => {});
+        setInSession(false)?.catch(() => {});
+      }
     };
   }, [native, session.id]);
+
+  // Listen for incremental Parakeet chunk updates and errors pushed over /ws/agent-rpc.
+  useEffect(() => {
+    if (!rpcClient) return;
+    return rpcClient.onEvent((event, params) => {
+      const id = typeof params.dictation_id === "string" ? params.dictation_id : "";
+      if (!id || id !== dictationIdRef.current) return;
+      if (event === "dictation.text") {
+        phoneActions.setPartial(state, typeof params.text === "string" ? params.text : "");
+      } else if (event === "dictation.error") {
+        speakAttemptRef.current++;
+        dictationIdRef.current = null;
+        sessionHandleRef.current?.releaseMicrophone();
+        if (native) releaseDictationFocus()?.catch(() => {});
+        phoneActions.setStartingDictation(state, false);
+        phoneActions.setTranscribing(state, false);
+        phoneActions.setSttState(
+          state,
+          false,
+          typeof params.message === "string" ? params.message : "Transcription failed",
+        );
+      }
+    });
+  }, [rpcClient, state]);
+
+  // If the RPC channel drops mid-dictation, mute the mic and reset listening state cleanly.
+  useEffect(() => {
+    if (!useDesktopStt) return;
+    if (
+      !state.rpcReady &&
+      (state.startingDictation || state.listening || state.transcribing || dictationIdRef.current)
+    ) {
+      speakAttemptRef.current++;
+      dictationIdRef.current = null;
+      sessionHandleRef.current?.releaseMicrophone();
+      if (native) releaseDictationFocus()?.catch(() => {});
+      phoneActions.setStartingDictation(state, false);
+      phoneActions.setTranscribing(state, false);
+      phoneActions.setSttState(state, false, "Connection lost during dictation");
+    }
+  }, [
+    useDesktopStt,
+    state.rpcReady,
+    state.startingDictation,
+    state.listening,
+    state.transcribing,
+    state,
+  ]);
 
   // Native STT & TTS event listeners routed into sivkit actions.
   useEffect(() => {
     if (!native) return;
-    const hPartial = onSttPartial((text) => phoneActions.setPartial(state, text));
-    const hResult = onSttResult((text) => phoneActions.appendSttResult(state, text));
-    const hState = onSttState(({ listening, error }) =>
-      phoneActions.setSttState(state, listening, error),
-    );
+    const hPartial = onSttPartial((text) => {
+      if (state.sttMode === "local") phoneActions.setPartial(state, text);
+    });
+    const hResult = onSttResult((text) => {
+      if (state.sttMode === "local") phoneActions.appendSttResult(state, text);
+    });
+    const hState = onSttState(({ listening, error }) => {
+      if (state.sttMode === "local") {
+        if (!listening) releaseDictationFocus()?.catch(() => {});
+        phoneActions.setSttState(state, listening, error);
+      }
+    });
     const hStart = onTtsStart((id) => {
       trackerRef.current.markStarted(id);
       phoneActions.setSpeaking(state, trackerRef.current.isSpeaking);
@@ -352,7 +540,7 @@ const SessionDetail = observer(function SessionDetail({
   }, [native, state]);
 
   // Stream newly arrived reply text into on-device TTS sentence by sentence.
-  const msg = session.last_message;
+  const msg = activeReplyText;
   const status = session.status;
   const autoSpeak = state.autoSpeak;
   const listening = state.listening;
@@ -396,8 +584,24 @@ const SessionDetail = observer(function SessionDetail({
   const draftText = state.draftText;
   const isRunning = status === "running" || status === "inputNeeded";
   const permissions = state.selectedPermissions;
+  const canOperate = state.synced && state.rpcReady;
 
-  const handleSpeak = () => {
+  const transcriptMessages = useMemo<ChatMessage[]>(() => {
+    if (chatLink && chatLink.sessionId === session.id && chatLink.messages.length > 0) {
+      return chatLink.messages;
+    }
+    if (!session.last_message) return [];
+    return [
+      {
+        id: `last:${session.id}`,
+        role: "assistant",
+        parts: [{ type: "text", text: session.last_message }],
+        status: isRunning ? "running" : "complete",
+      },
+    ];
+  }, [chatLink, chatLink?.messages, session.id, session.last_message, isRunning]);
+
+  const handleSpeak = async () => {
     phoneActions.setVoiceError(state, "");
     batcherRef.current.reset();
     if (state.speaking) {
@@ -406,27 +610,157 @@ const SessionDetail = observer(function SessionDetail({
       if (heard.length > 0) phoneActions.setInterruptWords(state, heard);
       phoneActions.setSpeaking(state, false);
     }
-    startListening()?.catch((err) => phoneActions.setVoiceError(state, String(err)));
+    if (!useDesktopStt) {
+      if (native) acquireDictationFocus(state.musicMode)?.catch(() => {});
+      startListening()?.catch((err) => {
+        if (native) releaseDictationFocus()?.catch(() => {});
+        phoneActions.setVoiceError(state, String(err));
+      });
+      return;
+    }
+    if (state.startingDictation || state.listening || state.transcribing || state.sending) return;
+    const rpc = rpcClientRef.current;
+    const handle = sessionHandleRef.current;
+    if (!rpc || !handle) {
+      phoneActions.setVoiceError(state, "Not connected to desktop");
+      return;
+    }
+    const attempt = ++speakAttemptRef.current;
+    phoneActions.setStartingDictation(state, true);
+    if (native) acquireDictationFocus(state.musicMode)?.catch(() => {});
+    try {
+      await handle.enableMicrophone();
+      if (speakAttemptRef.current !== attempt) return;
+      // Start Android foreground service now that RECORD_AUDIO may have just been granted.
+      if (native) setInSession(true, session.title || "Agent session")?.catch(() => {});
+      const { dictation_id } = await rpc.startDictation();
+      if (speakAttemptRef.current !== attempt) {
+        rpc.cancelDictation(dictation_id).catch(() => {});
+        return;
+      }
+      dictationIdRef.current = dictation_id;
+      phoneActions.setSttState(state, true, "");
+    } catch (err: any) {
+      if (speakAttemptRef.current === attempt) {
+        handle.releaseMicrophone();
+        if (native) releaseDictationFocus()?.catch(() => {});
+        phoneActions.setSttState(state, false, String(err?.message || err));
+      }
+    } finally {
+      if (speakAttemptRef.current === attempt) {
+        phoneActions.setStartingDictation(state, false);
+      }
+    }
   };
 
-  const handlePauseListening = () => {
-    cancelListening()?.catch(() => {});
-    phoneActions.pauseListening(state);
+  const handlePauseListening = async () => {
+    if (!useDesktopStt) {
+      cancelListening()?.catch(() => {});
+      if (native) releaseDictationFocus()?.catch(() => {});
+      phoneActions.pauseListening(state);
+      return;
+    }
+    const attempt = ++speakAttemptRef.current;
+    sessionHandleRef.current?.muteMicrophone();
+    phoneActions.setStartingDictation(state, false);
+    const dictId = dictationIdRef.current;
+    const rpc = rpcClientRef.current;
+    if (!dictId || !rpc) {
+      sessionHandleRef.current?.releaseMicrophone();
+      if (native) releaseDictationFocus()?.catch(() => {});
+      phoneActions.pauseListening(state);
+      return;
+    }
+    phoneActions.setTranscribing(state, true);
+    try {
+      const { text } = await rpc.finishDictation(dictId);
+      if (speakAttemptRef.current !== attempt || dictationIdRef.current !== dictId) return;
+      dictationIdRef.current = null;
+      phoneActions.appendSttResult(state, text);
+      phoneActions.setSttState(state, false);
+    } catch (err: any) {
+      if (speakAttemptRef.current !== attempt || dictationIdRef.current !== dictId) return;
+      dictationIdRef.current = null;
+      phoneActions.setSttState(state, false, String(err?.message || err));
+    } finally {
+      if (speakAttemptRef.current === attempt) {
+        sessionHandleRef.current?.releaseMicrophone();
+        if (native) releaseDictationFocus()?.catch(() => {});
+        phoneActions.setTranscribing(state, false);
+      }
+    }
   };
 
   const handleCancelDraft = () => {
-    cancelListening()?.catch(() => {});
+    speakAttemptRef.current++;
+    if (useDesktopStt) {
+      sessionHandleRef.current?.releaseMicrophone();
+      const dictId = dictationIdRef.current;
+      dictationIdRef.current = null;
+      if (dictId) {
+        rpcClientRef.current?.cancelDictation(dictId).catch(() => {});
+      }
+    } else {
+      cancelListening()?.catch(() => {});
+    }
+    if (native) releaseDictationFocus()?.catch(() => {});
     phoneActions.clearDraft(state);
   };
 
-  const handleSend = () => {
-    if (!draftText) return;
-    if (state.listening) {
-      cancelListening()?.catch(() => {});
+  const handleSend = async () => {
+    if (!session.can_prompt || state.transcribing || state.sending) return;
+    const targetSessionId = session.id;
+    let textToSend = draftText;
+
+    if (useDesktopStt && state.listening && dictationIdRef.current && rpcClientRef.current) {
+      const attempt = ++speakAttemptRef.current;
+      sessionHandleRef.current?.muteMicrophone();
+      phoneActions.setStartingDictation(state, false);
+      const dictId = dictationIdRef.current;
+      phoneActions.setTranscribing(state, true);
+      try {
+        const { text } = await rpcClientRef.current.finishDictation(dictId);
+        if (speakAttemptRef.current !== attempt || dictationIdRef.current !== dictId) return;
+        dictationIdRef.current = null;
+        // Commit transcribed text into the draft first so a failed send never loses it.
+        phoneActions.appendSttResult(state, text);
+        phoneActions.setSttState(state, false);
+        textToSend = state.prompt.trim();
+      } catch (err: any) {
+        if (speakAttemptRef.current !== attempt || dictationIdRef.current !== dictId) return;
+        dictationIdRef.current = null;
+        phoneActions.setSttState(state, false, String(err?.message || err));
+        return;
+      } finally {
+        if (speakAttemptRef.current === attempt) {
+          sessionHandleRef.current?.releaseMicrophone();
+          if (native) releaseDictationFocus()?.catch(() => {});
+          phoneActions.setTranscribing(state, false);
+        }
+      }
+      if (!textToSend) return;
+    } else {
+      if (!textToSend) return;
+      if (!useDesktopStt && state.listening) {
+        cancelListening()?.catch(() => {});
+        if (native) releaseDictationFocus()?.catch(() => {});
+        phoneActions.pauseListening(state);
+        textToSend = state.prompt.trim();
+      }
     }
-    const payload = formatInterruptPrompt(draftText, state.interruptWords);
-    onSend(payload);
-    phoneActions.afterSend(state);
+
+    const payload = formatInterruptPrompt(textToSend, state.interruptWords);
+    phoneActions.setSending(state, true);
+    try {
+      await onSend(payload);
+      if (state.selectedSessionId === targetSessionId) {
+        phoneActions.afterSend(state);
+      }
+    } catch {
+      // Error is surfaced via state.rpcError; keep draft intact so the user can retry.
+    } finally {
+      phoneActions.setSending(state, false);
+    }
   };
 
   const handleStop = () => {
@@ -437,7 +771,7 @@ const SessionDetail = observer(function SessionDetail({
       phoneActions.setSpeaking(state, false);
     }
     batcherRef.current.reset();
-    if (isRunning && state.synced) onCancel();
+    if (isRunning && canOperate && session.can_cancel) onCancel();
   };
 
   return (
@@ -450,10 +784,11 @@ const SessionDetail = observer(function SessionDetail({
         <div className="session-title" style={{ flex: 1, textAlign: "center" }}>
           {session.title || "New session"}
         </div>
+        {state.speaking && <span className="pill running">Speaking…</span>}
         <span className={`pill ${status}`}>{status}</span>
       </div>
 
-      {/* Upper half: scrollable permissions + agent reply */}
+      {/* Upper half: pending permissions + shared @misli/chat-ui transcript */}
       <div className="session-feed">
         {permissions.map((perm) => (
           <PermissionCard
@@ -461,31 +796,52 @@ const SessionDetail = observer(function SessionDetail({
             permission={perm}
             sessionTitle={session.title || "Session"}
             decided={state.decidedPermissionIds.has(perm.id)}
-            synced={state.synced}
+            disabled={!canOperate || !session.can_approve}
             onDecide={onDecide}
           />
         ))}
 
-        <section className="card reply-card">
-          <div className="row between" style={{ marginBottom: 6 }}>
-            <span className="muted">Agent reply</span>
-            {state.speaking && <span className="pill running">Speaking…</span>}
+        {state.rpcError && (
+          <div className="muted" style={{ color: "var(--red)" }}>
+            {state.rpcError}
           </div>
-          <div className="reply">
-            {msg || <span className="muted">No reply yet.</span>}
-          </div>
-        </section>
+        )}
+
+        <ChatTranscript
+          messages={transcriptMessages}
+          isRunning={isRunning}
+          compact={true}
+          showComposer={false}
+          emptyText={
+            session.has_history && (!chatLink || !chatLink.synced)
+              ? "Loading history…"
+              : "No reply yet."
+          }
+        />
       </div>
 
       {/* Bottom dock: prompt line edit + big Cancel/Send + call controls */}
       <div className="session-dock">
-        {(state.listening || state.interruptWords.length > 0 || state.voiceError) && (
+        {(state.startingDictation ||
+          state.listening ||
+          state.transcribing ||
+          state.sending ||
+          state.interruptWords.length > 0 ||
+          state.voiceError) && (
           <div className="row between">
-            {state.listening && (
-              <span className="muted">
-                <span className="recording-dot" />
-                Listening…
-              </span>
+            {state.sending ? (
+              <span className="muted">Sending…</span>
+            ) : state.transcribing ? (
+              <span className="muted">Transcribing…</span>
+            ) : state.startingDictation ? (
+              <span className="muted">Starting mic…</span>
+            ) : (
+              state.listening && (
+                <span className="muted">
+                  <span className="recording-dot" />
+                  {useDesktopStt ? "Listening (Parakeet)…" : "Listening…"}
+                </span>
+              )
             )}
             {state.interruptWords.length > 0 && (
               <span className="muted">
@@ -500,14 +856,37 @@ const SessionDetail = observer(function SessionDetail({
           </div>
         )}
 
+        {state.partial && (
+          <div
+            className="muted"
+            style={{
+              padding: "6px 10px",
+              borderRadius: 8,
+              background: "var(--surface)",
+              border: "1px dashed var(--border)",
+              color: "var(--text)",
+              fontSize: 14,
+            }}
+          >
+            {state.partial}
+          </div>
+        )}
+
         <textarea
           rows={2}
-          placeholder={state.listening ? "Listening…" : "Prompt…"}
-          value={
-            state.partial
-              ? `${state.prompt}${state.prompt.trim() ? " " : ""}${state.partial}`
-              : state.prompt
+          placeholder={
+            !session.can_prompt
+              ? "Session is read-only"
+              : state.transcribing
+                ? "Transcribing…"
+                : state.listening
+                  ? useDesktopStt
+                    ? "Listening… tap Send to submit or Pause to review"
+                    : "Listening…"
+                  : "Prompt…"
           }
+          disabled={!session.can_prompt || state.transcribing || state.sending}
+          value={state.prompt}
           onChange={(e) => phoneActions.setPrompt(state, e.target.value)}
         />
 
@@ -515,57 +894,67 @@ const SessionDetail = observer(function SessionDetail({
         <div className="big-actions">
           <button
             className="big-btn"
-            disabled={!state.listening && !draftText}
+            disabled={
+              !state.startingDictation &&
+              !state.listening &&
+              !state.transcribing &&
+              !draftText
+            }
             onClick={handleCancelDraft}
           >
             Cancel
           </button>
           <button
             className="big-btn primary"
-            disabled={!state.synced || !draftText}
-            onClick={handleSend}
+            disabled={
+              !canOperate ||
+              !session.can_prompt ||
+              state.startingDictation ||
+              state.transcribing ||
+              state.sending ||
+              (!draftText && !(useDesktopStt && state.listening))
+            }
+            onClick={() => void handleSend()}
           >
-            Send
+            {state.sending ? "Sending…" : state.transcribing ? "Transcribing…" : "Send"}
           </button>
         </div>
 
         {/* Call controls: Speak / Pause + Stop */}
-        {native ? (
-          <div className={`call-controls ${isRunning || state.speaking ? "" : "single"}`}>
-            {state.listening ? (
-              <button className="call-btn warn" onClick={handlePauseListening}>
-                Pause
-              </button>
-            ) : (
-              <button
-                className="call-btn approve"
-                disabled={!state.synced}
-                onClick={handleSpeak}
-              >
-                Speak
-              </button>
-            )}
-            {(isRunning || state.speaking) && (
-              <button
-                className="call-btn warn"
-                disabled={!state.synced && !state.speaking}
-                onClick={handleStop}
-              >
-                Stop
-              </button>
-            )}
-          </div>
-        ) : (
-          isRunning && (
+        <div className={`call-controls ${isRunning || state.speaking ? "" : "single"}`}>
+          {state.listening ? (
             <button
               className="call-btn warn"
-              disabled={!state.synced}
+              disabled={state.transcribing || state.sending}
+              onClick={() => void handlePauseListening()}
+            >
+              {state.transcribing ? "Transcribing…" : "Pause"}
+            </button>
+          ) : (
+            <button
+              className="call-btn approve"
+              disabled={
+                !canOperate ||
+                !session.can_prompt ||
+                state.startingDictation ||
+                state.transcribing ||
+                state.sending
+              }
+              onClick={() => void handleSpeak()}
+            >
+              {state.startingDictation ? "Starting…" : "Speak"}
+            </button>
+          )}
+          {(isRunning || state.speaking) && (
+            <button
+              className="call-btn warn"
+              disabled={(!canOperate || !session.can_cancel) && !state.speaking}
               onClick={handleStop}
             >
-              Stop turn
+              Stop
             </button>
-          )
-        )}
+          )}
+        </div>
 
         {native && (
           <CallAudioBar
@@ -589,28 +978,258 @@ const SessionDetail = observer(function SessionDetail({
 const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   const [pairingOffer, setPairingOffer] = useState("");
   const [connectSeq, setConnectSeq] = useState(() => (loadPairing() ? 1 : 0));
+  const [activeChatLink, setActiveChatLink] = useState<SessionChatLink | null>(null);
+  const [rpcClient, setRpcClient] = useState<AgentRpcClient | null>(null);
+  const [sessionHandle, setSessionHandle] = useState<PhoneSessionHandle | null>(null);
+  const [creatingChat, setCreatingChat] = useState(false);
+  const [createError, setCreateError] = useState("");
+  const [pendingPushSessionId, setPendingPushSessionId] = useState<string | null>(null);
+  const [pushToken, setPushToken] = useState<string | null>(null);
+  const lastSyncedPushRef = useRef<{ client: AgentRpcClient; token: string } | null>(null);
   const controlRef = useRef<AgentControlLink | null>(null);
+  const rpcRef = useRef<AgentRpcClient | null>(null);
+  const sessionHandleRef = useRef<PhoneSessionHandle | null>(null);
+  const chatLinkRef = useRef<SessionChatLink | null>(null);
+
+  useEffect(() => {
+    if (!hasNativePush()) return;
+    const handleLaunch = (launch: PushLaunch) => {
+      phoneActions.appendLog(
+        state,
+        `push opened: type=${launch.type} action=${launch.action}${launch.sessionId ? ` session=${launch.sessionId}` : ""}`,
+      );
+      phoneActions.setShowSettings(state, false);
+      if (launch.sessionId) {
+        setPendingPushSessionId(launch.sessionId);
+      }
+      if (loadPairing()) {
+        setConnectSeq((n) => (n === 0 ? 1 : n));
+      }
+    };
+
+    getPendingPushLaunch()?.then(
+      ({ pending }) => {
+        if (pending) handleLaunch(pending);
+      },
+      () => {},
+    );
+    getPushStatus()?.then(
+      (status) => {
+        if (status.token) setPushToken(status.token);
+        if (status.configured && status.permission === "granted") {
+          registerPush()?.then(
+            (reg) => {
+              if (reg.token) {
+                setPushToken(reg.token);
+                phoneActions.appendLog(state, "fcm push token ready");
+              }
+            },
+            (err) => phoneActions.appendLog(state, `fcm register error: ${err}`),
+          );
+        }
+      },
+      () => {},
+    );
+
+    const tokenHandle = onPushToken((token) => {
+      setPushToken(token);
+      phoneActions.appendLog(state, "fcm push token refreshed");
+    });
+    const openHandle = onPushOpened(handleLaunch);
+    return () => {
+      void tokenHandle?.remove();
+      void openHandle?.remove();
+    };
+  }, [state]);
+
+  // Automatically push the device's FCM token to desktop vii once the paired RPC channel is open.
+  useEffect(() => {
+    if (!rpcClient || !state.rpcReady || !pushToken) return;
+    const prev = lastSyncedPushRef.current;
+    if (prev && prev.client === rpcClient && prev.token === pushToken) return;
+    lastSyncedPushRef.current = { client: rpcClient, token: pushToken };
+    rpcClient.registerPushToken(pushToken).then(
+      () => phoneActions.appendLog(state, "fcm token synced to desktop"),
+      (err) => {
+        if (lastSyncedPushRef.current?.client === rpcClient) {
+          lastSyncedPushRef.current = null;
+        }
+        phoneActions.appendLog(state, `fcm token sync failed: ${err}`);
+      },
+    );
+  }, [rpcClient, state, state.rpcReady, pushToken]);
+
+  useEffect(() => {
+    if (!pendingPushSessionId || !state.synced) return;
+    if (state.sessionsById.has(pendingPushSessionId)) {
+      phoneActions.selectSession(state, pendingPushSessionId);
+      setPendingPushSessionId(null);
+    }
+  }, [pendingPushSessionId, state, state.synced, state.sessionsById.size]);
 
   useEffect(() => {
     if (connectSeq === 0) return;
+    let disposed = false;
+    let rpcRetryTimer: ReturnType<typeof setTimeout> | undefined;
+    let chatRetryTimer: ReturnType<typeof setTimeout> | undefined;
     const log = (line: string) => phoneActions.appendLog(state, line);
-    const stop = startPhone(pairingOffer, {
+    const handle = startPhone(pairingOffer, {
       log,
       onSignalingStatus: (s) => phoneActions.setSignalingStatus(state, s),
       onLinkStatus: (s) => phoneActions.setLinkStatus(state, s),
       onDataChannel: (channel) => {
-        controlRef.current?.close();
-        controlRef.current = new AgentControlLink(channel, state, log);
+        if (disposed) return;
+        if (channel.label === AGENT_SYNC_CHANNEL) {
+          controlRef.current?.close();
+          controlRef.current = new AgentControlLink(channel, state, log);
+          return;
+        }
+        if (channel.label === RPC_CHANNEL) {
+          clearTimeout(rpcRetryTimer);
+          rpcRef.current?.close();
+          const transport = dataChannelRpcTransport(channel);
+          const client = new AgentRpcClient(transport, () => {
+            if (disposed || rpcRef.current !== client) return;
+            phoneActions.setRpcReady(state, false);
+            // If the relay closed the RPC channel while WebRTC stayed up, reopen it.
+            rpcRetryTimer = setTimeout(() => {
+              if (!disposed && state.linkStatus === "connected") {
+                sessionHandleRef.current?.reopenRpcChannel();
+              }
+            }, 1500);
+          });
+          rpcRef.current = client;
+          setRpcClient(client);
+          if (channel.readyState === "open") {
+            phoneActions.setRpcReady(state, true);
+          } else {
+            channel.addEventListener("open", () => {
+              if (!disposed && rpcRef.current === client) phoneActions.setRpcReady(state, true);
+            });
+          }
+          return;
+        }
+        const chatSessionId = parseChatChannelLabel(channel.label);
+        if (chatSessionId && state.selectedSessionId === chatSessionId) {
+          clearTimeout(chatRetryTimer);
+          chatLinkRef.current?.close();
+          const next = SessionChatLink.fromDataChannel(chatSessionId, channel, log, () => {
+            if (disposed || chatLinkRef.current !== next) return;
+            // Self-heal if the desktop relay dropped this chat channel while still selected.
+            chatRetryTimer = setTimeout(() => {
+              if (
+                !disposed &&
+                state.selectedSessionId === chatSessionId &&
+                state.linkStatus === "connected"
+              ) {
+                sessionHandleRef.current?.openChatChannel(chatSessionId);
+              }
+            }, 1500);
+          });
+          chatLinkRef.current = next;
+          setActiveChatLink(next);
+        }
       },
     });
+    sessionHandleRef.current = handle;
+    setSessionHandle(handle);
     return () => {
-      stop();
+      disposed = true;
+      clearTimeout(rpcRetryTimer);
+      clearTimeout(chatRetryTimer);
+      handle.stop();
+      sessionHandleRef.current = null;
+      setSessionHandle(null);
       controlRef.current?.close();
       controlRef.current = null;
+      rpcRef.current?.close();
+      rpcRef.current = null;
+      setRpcClient(null);
+      phoneActions.setRpcReady(state, false);
+      chatLinkRef.current?.close();
+      chatLinkRef.current = null;
+      setActiveChatLink(null);
     };
   }, [connectSeq, state]);
 
   const selectedSession = state.selectedSession;
+  const selectedSessionId = selectedSession?.id ?? null;
+  const selectedHasHistory = selectedSession?.has_history ?? false;
+
+  // Open a per-session chat data channel on demand when viewing a history-capable session.
+  useEffect(() => {
+    if (!selectedSessionId || !selectedHasHistory) {
+      chatLinkRef.current?.close();
+      chatLinkRef.current = null;
+      setActiveChatLink(null);
+      return;
+    }
+    sessionHandleRef.current?.openChatChannel(selectedSessionId);
+    return () => {
+      sessionHandleRef.current?.closeChatChannel(selectedSessionId);
+      chatLinkRef.current?.close();
+      chatLinkRef.current = null;
+      setActiveChatLink(null);
+    };
+  }, [selectedSessionId, selectedHasHistory]);
+
+  const handleSendPrompt = async (sessionId: string, text: string): Promise<void> => {
+    phoneActions.setRpcError(state, "");
+    const rpc = rpcRef.current;
+    if (!rpc) {
+      const err = new Error("Not connected to desktop");
+      phoneActions.setRpcError(state, err.message);
+      throw err;
+    }
+    try {
+      await rpc.sendPrompt(sessionId, text);
+    } catch (err: any) {
+      phoneActions.setRpcError(state, String(err?.message || err));
+      throw err;
+    }
+  };
+
+  const handleCancelTurn = (sessionId: string) => {
+    phoneActions.setRpcError(state, "");
+    rpcRef.current?.cancelTurn(sessionId).catch((err) => {
+      phoneActions.setRpcError(state, String(err.message || err));
+    });
+  };
+
+  const handleDecidePermission = (
+    permissionId: string,
+    decision: "approve" | "deny",
+    note: string,
+  ) => {
+    phoneActions.setRpcError(state, "");
+    phoneActions.markPermissionDecided(state, permissionId);
+    rpcRef.current?.resolvePermission(permissionId, decision, note).catch((err) => {
+      phoneActions.unmarkPermissionDecided(state, permissionId);
+      phoneActions.setRpcError(state, String(err.message || err));
+    });
+  };
+
+  const handleCreateSession = async (opts: CreateSessionOptions) => {
+    const rpc = rpcRef.current;
+    if (!rpc) {
+      setCreateError("Not connected to desktop");
+      return;
+    }
+    setCreateError("");
+    setCreatingChat(true);
+    try {
+      const res = await rpc.createSession(opts);
+      phoneActions.setShowNewChat(state, false);
+      if (res?.session_id) {
+        phoneActions.selectSession(state, res.session_id);
+      }
+    } catch (err: any) {
+      setCreateError(String(err?.message || err));
+    } finally {
+      setCreatingChat(false);
+    }
+  };
+
   const inSession = Boolean(selectedSession && !state.showSettings);
 
   return (
@@ -627,18 +1246,34 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
               </span>
             )}
           </div>
-          <button
-            className="ghost"
-            onClick={() => phoneActions.setShowSettings(state, !state.showSettings)}
-          >
-            {state.showSettings ? "Done" : "Settings"}
-          </button>
+          <div className="row" style={{ gap: 6 }}>
+            {state.synced && !state.showSettings && (
+              <button
+                className="primary"
+                style={{ padding: "6px 11px", fontSize: 13 }}
+                disabled={!state.rpcReady}
+                onClick={() => {
+                  setCreateError("");
+                  phoneActions.setShowNewChat(state, !state.showNewChat);
+                }}
+              >
+                {state.showNewChat ? "Cancel" : "+ New"}
+              </button>
+            )}
+            <button
+              className="ghost"
+              onClick={() => phoneActions.setShowSettings(state, !state.showSettings)}
+            >
+              {state.showSettings ? "Done" : "Settings"}
+            </button>
+          </div>
         </header>
       )}
 
       {state.showSettings && (
         <SettingsDrawer
           state={state}
+          onPushToken={(token) => setPushToken(token)}
           onPair={(text) => {
             setPairingOffer(text);
             phoneActions.setPaired(state, true);
@@ -654,31 +1289,50 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
         />
       )}
 
+      {!inSession && !state.showSettings && state.showNewChat && (
+        <NewChatSheet
+          settings={state.agentSettings}
+          rpcReady={state.rpcReady}
+          busy={creatingChat}
+          error={createError}
+          onCreate={handleCreateSession}
+          onCancel={() => phoneActions.setShowNewChat(state, false)}
+        />
+      )}
+
       {selectedSession && !state.showSettings ? (
         <SessionDetail
           state={state}
           session={selectedSession}
-          onSend={(text) => controlRef.current?.sendPrompt(selectedSession.id, text)}
-          onCancel={() => controlRef.current?.cancelTurn(selectedSession.id)}
-          onDecide={(id, decision, note) =>
-            controlRef.current?.decidePermission(id, decision, note)
-          }
+          chatLink={activeChatLink}
+          rpcClient={rpcClient}
+          sessionHandle={sessionHandle}
+          onSend={(text) => handleSendPrompt(selectedSession.id, text)}
+          onCancel={() => handleCancelTurn(selectedSession.id)}
+          onDecide={handleDecidePermission}
         />
       ) : (
         <div>
-          {state.pendingPermissions.map((perm) => (
-            <div key={perm.id} style={{ marginBottom: 10 }}>
-              <PermissionCard
-                permission={perm}
-                sessionTitle={state.sessionsById.get(perm.session_id)?.title || "Agent session"}
-                decided={state.decidedPermissionIds.has(perm.id)}
-                synced={state.synced}
-                onDecide={(id, decision, note) =>
-                  controlRef.current?.decidePermission(id, decision, note)
-                }
-              />
-            </div>
-          ))}
+          {state.pendingPermissions.map((perm) => {
+            const owner = state.sessionsById.get(perm.session_id);
+            return (
+              <div key={perm.id} style={{ marginBottom: 10 }}>
+                <PermissionCard
+                  permission={perm}
+                  sessionTitle={owner?.title || "Agent session"}
+                  decided={state.decidedPermissionIds.has(perm.id)}
+                  disabled={!state.synced || !state.rpcReady || !(owner?.can_approve ?? true)}
+                  onDecide={handleDecidePermission}
+                />
+              </div>
+            );
+          })}
+
+          {state.rpcError && (
+            <p className="muted" style={{ color: "var(--red)" }}>
+              {state.rpcError}
+            </p>
+          )}
 
           {!state.synced && loadPairing() && (
             <section className="card">
@@ -686,38 +1340,15 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
               <pre className="log">{state.lines.slice(-8).join("\n") || "Starting…"}</pre>
             </section>
           )}
-          {state.synced && state.sessionsById.size === 0 && (
-            <p className="muted">No active agent sessions on the desktop.</p>
+          {state.synced && (
+            <SessionRoster
+              sessionsByWorkspace={state.sessionsByWorkspace}
+              pendingPermissions={state.pendingPermissions}
+              selectedSessionId={state.selectedSessionId}
+              onSelect={(id) => phoneActions.selectSession(state, id)}
+              emptyMessage="No active agent sessions on the desktop."
+            />
           )}
-
-          {state.sessionsByWorkspace.map(([folder, items]) => (
-            <div key={folder}>
-              <div className="workspace-title">{folder}</div>
-              {items.map((session) => {
-                const hasPerm = state.pendingPermissions.some((p) => p.session_id === session.id);
-                return (
-                  <button
-                    key={session.id}
-                    className="session-item"
-                    onClick={() => phoneActions.selectSession(state, session.id)}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div className="session-title">{session.title || "New session"}</div>
-                      {session.last_message && (
-                        <div className="muted">
-                          {session.last_message.slice(0, 80)}
-                          {session.last_message.length > 80 ? "…" : ""}
-                        </div>
-                      )}
-                    </div>
-                    <span className={`pill ${hasPerm ? "inputNeeded" : session.status}`}>
-                      {hasPerm ? "permission" : session.status}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          ))}
         </div>
       )}
     </main>

@@ -1,0 +1,332 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Delta } from "sivkit/model/Delta";
+import { InMemoryStore } from "sivkit/storage/domain-store/InMemoryStore";
+import {
+  AgentSettings,
+  parseAgentCatalog,
+} from "../web-app/src/shared/entities";
+import {
+  AgentRpcClient,
+  RpcError,
+  type RpcTransport,
+} from "../web-app/src/shared/rpcClient";
+import {
+  Message,
+  Run,
+  ToolCall,
+  ToolResult,
+} from "../web-app/src/shared/trajectory";
+import {
+  extractLatestAssistantText,
+  normalizeTextAppendFrame,
+  projectTrajectoryMessages,
+} from "../web-app/src/shared/trajectoryProjector";
+
+test("projectTrajectoryMessages orders runs/seq, pairs tool results, renders media chips, and tracks streaming", () => {
+  const store = new InMemoryStore();
+  store.insertOne(
+    Run.create({ id: "r1", agent: "codex", status: "done", created_at: "2026-11-28T10:00:00Z" }),
+  );
+  store.insertOne(
+    Message.create({
+      id: "m1",
+      run_id: "r1",
+      seq: 1,
+      role: "user",
+      kind: "text",
+      text: "Check screenshot",
+      attachments: [
+        { hash: "abc", path: "ab/abc.png", mime: "image/png", width: 1280, height: 720, byte_size: 4096 },
+      ],
+      created_at: "2026-11-28T10:00:01Z",
+    }),
+  );
+  store.insertOne(
+    Message.create({
+      id: "m2",
+      run_id: "r1",
+      seq: 2,
+      role: "assistant",
+      kind: "reasoning",
+      text: "Inspecting diff first",
+      created_at: "2026-11-28T10:00:02Z",
+    }),
+  );
+  store.insertOne(
+    ToolCall.create({
+      id: "tc1",
+      run_id: "r1",
+      seq: 3,
+      call_id: "call-1",
+      name: "git_diff",
+      arguments: '{"file":"a.ts"}',
+      status: "complete",
+      created_at: "2026-11-28T10:00:03Z",
+    }),
+  );
+  store.insertOne(
+    ToolResult.create({
+      id: "tr1",
+      run_id: "r1",
+      seq: 4,
+      call_id: "call-1",
+      is_error: false,
+      text: "+1 -0",
+      created_at: "2026-11-28T10:00:04Z",
+    }),
+  );
+  store.insertOne(
+    Message.create({
+      id: "m3",
+      run_id: "r1",
+      seq: 5,
+      role: "assistant",
+      kind: "text",
+      text: "Looks good",
+      status: "streaming",
+      created_at: "2026-11-28T10:00:05Z",
+    }),
+  );
+
+  const projected = projectTrajectoryMessages(store);
+  assert.equal(projected.length, 2);
+
+  // User message includes text + stubbed media chip.
+  assert.equal(projected[0].role, "user");
+  assert.deepEqual(projected[0].parts, [
+    { type: "text", text: "Check screenshot" },
+    { type: "text", text: "[image/png 1280×720: ab/abc.png]" },
+  ]);
+
+  // Assistant message groups reasoning, paired tool-call/result, and streaming text.
+  assert.equal(projected[1].role, "assistant");
+  assert.equal(projected[1].status, "running");
+  const parts = projected[1].parts;
+  assert.equal(parts.length, 3);
+  assert.deepEqual(parts[0], { type: "reasoning", text: "Inspecting diff first" });
+  assert.deepEqual(parts[1], {
+    type: "tool-call",
+    toolCallId: "call-1",
+    toolName: "git_diff",
+    argsText: '{"file":"a.ts"}',
+    result: "+1 -0",
+    isError: false,
+    status: "complete",
+  });
+  assert.deepEqual(parts[2], { type: "text", text: "Looks good" });
+
+  assert.equal(extractLatestAssistantText(store), "Looks good");
+
+  // Second run reusing the same call_id must NOT overwrite run 1's tool result, and pending calls mark running.
+  store.insertOne(
+    Run.create({ id: "r2", agent: "codex", status: "done", created_at: "2026-11-28T10:01:00Z" }),
+  );
+  store.insertOne(
+    ToolCall.create({
+      id: "tc2",
+      run_id: "r2",
+      seq: 1,
+      call_id: "call-1",
+      name: "git_status",
+      arguments: "{}",
+      status: "complete",
+      created_at: "2026-11-28T10:01:01Z",
+    }),
+  );
+  store.insertOne(
+    ToolResult.create({
+      id: "tr2",
+      run_id: "r2",
+      seq: 2,
+      call_id: "call-1",
+      is_error: true,
+      text: "dirty tree",
+      created_at: "2026-11-28T10:01:02Z",
+    }),
+  );
+  store.insertOne(
+    ToolCall.create({
+      id: "tc3",
+      run_id: "r2",
+      seq: 3,
+      call_id: "call-2",
+      name: "shell",
+      arguments: '{"cmd":"ls"}',
+      status: "awaiting_approval",
+      created_at: "2026-11-28T10:01:03Z",
+    }),
+  );
+
+  // Incoming entity_id@text_append frame translates cleanly into a Message.text delta.
+  const appendRaw = JSON.stringify({
+    type: "delta",
+    seq: 2,
+    base_seq: 1,
+    delta: { "m3@text_append": ["m3", {}, { chunk: ", ship it!" }] },
+  });
+  const normalized = JSON.parse(normalizeTextAppendFrame(appendRaw, store));
+  store.applyDelta(new Delta(normalized.delta));
+
+  const updated = projectTrajectoryMessages(store);
+  assert.equal(updated.length, 3);
+  const r1Parts = updated[1].parts;
+  const r2Parts = updated[2].parts;
+  assert.equal(r1Parts[1].type === "tool-call" && r1Parts[1].result, "+1 -0");
+  assert.equal(r1Parts[1].type === "tool-call" && r1Parts[1].isError, false);
+  assert.deepEqual(r1Parts[2], { type: "text", text: "Looks good, ship it!" });
+  assert.equal(updated[2].status, "running");
+  assert.deepEqual(r2Parts[0], {
+    type: "tool-call",
+    toolCallId: "call-1",
+    toolName: "git_status",
+    argsText: "{}",
+    result: "dirty tree",
+    isError: true,
+    status: "error",
+  });
+  assert.deepEqual(r2Parts[1], {
+    type: "tool-call",
+    toolCallId: "call-2",
+    toolName: "shell",
+    argsText: '{"cmd":"ls"}',
+    result: undefined,
+    isError: false,
+    status: "running",
+  });
+  assert.equal(extractLatestAssistantText(store), "Looks good, ship it!");
+});
+
+test("AgentRpcClient queues until open, resolves results, maps errors, and rejects on close or send failure", async () => {
+  let open = false;
+  let throwOnSend = false;
+  const sent: string[] = [];
+  let onOpenCb: (() => void) | null = null;
+  let onMsgCb: ((t: string) => void) | null = null;
+  let onCloseCb: (() => void) | null = null;
+
+  const transport: RpcTransport = {
+    isOpen: () => open,
+    send: (t) => {
+      if (throwOnSend) throw new Error("socket broken");
+      sent.push(t);
+    },
+    onOpen: (cb) => { onOpenCb = cb; },
+    onMessage: (cb) => { onMsgCb = cb; },
+    onClose: (cb) => { onCloseCb = cb; },
+    close: () => { open = false; },
+  };
+
+  const client = new AgentRpcClient(transport);
+
+  // Call before open queues the frame and flushes when open fires.
+  const p1 = client.sendPrompt("t3:s1", " hello ");
+  assert.equal(sent.length, 0);
+  open = true;
+  onOpenCb!();
+  assert.equal(sent.length, 1);
+  const req1 = JSON.parse(sent[0]);
+  assert.equal(req1.method, "send_prompt");
+  assert.deepEqual(req1.params, { session_id: "t3:s1", text: "hello" });
+  onMsgCb!(JSON.stringify({ id: req1.id, result: { turn_id: "turn-9" } }));
+  assert.deepEqual(await p1, { turn_id: "turn-9" });
+
+  // Server-push notifications (no id) reach onEvent listeners without disturbing pending RPC calls.
+  const events: Array<{ event: string; params: Record<string, unknown> }> = [];
+  const off = client.onEvent((event, params) => events.push({ event, params }));
+  const pDict = client.startDictation();
+  const reqDict = JSON.parse(sent[sent.length - 1]);
+  assert.equal(reqDict.method, "dictation.start");
+  onMsgCb!(JSON.stringify({ id: reqDict.id, result: { dictation_id: "d1" } }));
+  assert.deepEqual(await pDict, { dictation_id: "d1" });
+  onMsgCb!(JSON.stringify({ event: "dictation.text", params: { dictation_id: "d1", text: "chunk one" } }));
+  assert.deepEqual(events, [{ event: "dictation.text", params: { dictation_id: "d1", text: "chunk one" } }]);
+  off();
+
+  // AgentSettings parses synced harness/model/effort catalog and createSession forwards selection.
+  const settings = new AgentSettings({
+    default_provider: "codex",
+    default_model: "gpt-6.2-sol",
+    default_effort_option_id: "reasoningEffort",
+    default_effort: "high",
+    default_workspace: "/sync/projects/misli",
+    catalog_json: JSON.stringify({
+      backends: [
+        {
+          name: "t3",
+          label: "T3 Code",
+          providers: [
+            {
+              id: "codex",
+              name: "Codex",
+              driver: "codex",
+              status: "ready",
+              models: [
+                {
+                  slug: "gpt-6.2-sol",
+                  name: "GPT-6.2-Sol",
+                  effort: {
+                    id: "reasoningEffort",
+                    label: "Reasoning",
+                    defaultValue: "low",
+                    values: [
+                      { id: "low", label: "Low", isDefault: true },
+                      { id: "high", label: "High" },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+          projects: [{ id: "p1", title: "misli", workspaceRoot: "/sync/projects/misli" }],
+        },
+      ],
+    }),
+  });
+  const parsedCatalog = parseAgentCatalog(settings.catalog_json);
+  assert.equal(parsedCatalog.backends[0].providers[0].models[0].effort?.id, "reasoningEffort");
+
+  const pCreate = client.createSession({
+    workingDirectory: "/sync/projects/misli",
+    backend: "t3",
+    provider: "codex",
+    model: "gpt-6.2-sol",
+    effortOptionId: "reasoningEffort",
+    effort: "high",
+  });
+  const reqCreate = JSON.parse(sent[sent.length - 1]);
+  assert.equal(reqCreate.method, "create_session");
+  assert.deepEqual(reqCreate.params, {
+    working_directory: "/sync/projects/misli",
+    backend: "t3",
+    provider: "codex",
+    model: "gpt-6.2-sol",
+    effort_option_id: "reasoningEffort",
+    effort: "high",
+  });
+  onMsgCb!(JSON.stringify({ id: reqCreate.id, result: { session_id: "t3:new-1" } }));
+  assert.deepEqual(await pCreate, { session_id: "t3:new-1" });
+
+  // Server error maps to RpcError with code and message.
+  const p2 = client.cancelTurn("t3:missing");
+  const req2 = JSON.parse(sent[sent.length - 1]);
+  onMsgCb!(JSON.stringify({ id: req2.id, error: { code: "not_found", message: "missing" } }));
+  await assert.rejects(p2, (err: unknown) => err instanceof RpcError && err.code === "not_found");
+
+  // Synchronous send failure rejects immediately instead of hanging.
+  throwOnSend = true;
+  await assert.rejects(
+    client.cancelTurn("t3:s1"),
+    (err: unknown) => err instanceof RpcError && err.code === "send_failed",
+  );
+  throwOnSend = false;
+
+  // Unexpected close rejects in-flight calls AND any subsequent call on the dead client.
+  const p3 = client.resolvePermission("p1", "approve");
+  onCloseCb!();
+  await assert.rejects(p3, (err: unknown) => err instanceof RpcError && err.code === "disconnected");
+  await assert.rejects(
+    client.cancelTurn("t3:s1"),
+    (err: unknown) => err instanceof RpcError && err.code === "disconnected",
+  );
+});

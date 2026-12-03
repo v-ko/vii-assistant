@@ -2,7 +2,14 @@ import { acceptPairingConfirmation, type PairingOffer, pairingRequest } from "si
 import type { LinkStatus, Signal } from "sivkit/peers/peerLink";
 import type { TrustedDevice, TrustStore } from "sivkit/peers/trust";
 import { type Account, type Envelope, type SignalingStatus, XmppSignaling } from "sivkit/peers/xmppSignaling";
-import { AGENT_SYNC_CHANNEL, createDataLink } from "../shared/call";
+import {
+  AGENT_SYNC_CHANNEL,
+  chatChannelLabel,
+  createDataLink,
+  type DataLink,
+  parseChatChannelLabel,
+  RPC_CHANNEL,
+} from "../shared/call";
 import { loadIdentity } from "../shared/identity";
 
 // What the phone keeps after pairing: the account from the QR code and the paired desktop.
@@ -24,21 +31,137 @@ export type PhoneSessionCallbacks = {
   onLinkStatus?: (status: LinkStatus) => void;
 };
 
-// Starts the phone side and returns a stop function, which also works before the start completes.
-export function startPhone(pairingText: string, callbacks: PhoneSessionCallbacks): () => void {
-  let stop = () => {};
+export type PhoneSessionHandle = {
+  stop: () => void;
+  openChatChannel: (sessionId: string) => void;
+  closeChatChannel: (sessionId: string) => void;
+  reopenRpcChannel: () => void;
+  enableMicrophone: () => Promise<void>;
+  muteMicrophone: () => void;
+  releaseMicrophone: () => void;
+};
+
+// Starts the phone side and returns a handle that also works before async connect() completes.
+export function startPhone(
+  pairingText: string,
+  callbacks: PhoneSessionCallbacks,
+): PhoneSessionHandle {
+  let stopFn = () => {};
+  let link: DataLink | null = null;
+  let pendingChatId: string | null = null;
+  let micStream: MediaStream | null = null;
+  let micPromise: Promise<MediaStream> | null = null;
+  let micEpoch = 0;
   let stopped = false;
+
+  const liveAudioTrack = (): MediaStreamTrack | null => {
+    const track = micStream?.getAudioTracks()[0] ?? null;
+    return track && track.readyState === "live" ? track : null;
+  };
+
+  const acquireMicrophone = async (): Promise<MediaStreamTrack> => {
+    const existing = liveAudioTrack();
+    if (existing) return existing;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error("Microphone capture is not available in this browser");
+    }
+    const epoch = micEpoch;
+    // Disable AEC so Android WebView records in normal audio mode instead of MODE_IN_COMMUNICATION,
+    // which otherwise pulls Bluetooth A2DP music onto phone/speaker or drops it to mono HFP.
+    micPromise ??= navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    let stream: MediaStream;
+    try {
+      stream = await micPromise;
+    } finally {
+      micPromise = null;
+    }
+    if (stopped || epoch !== micEpoch) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new Error("Microphone request cancelled");
+    }
+    micStream = stream;
+    const track = stream.getAudioTracks()[0];
+    if (!track) {
+      stream.getTracks().forEach((t) => t.stop());
+      micStream = null;
+      throw new Error("No audio track returned by microphone");
+    }
+    return track;
+  };
+
+  const releaseMicrophone = () => {
+    micEpoch++;
+    micPromise = null;
+    const stream = micStream;
+    micStream = null;
+    void link?.setAudioTrack(null);
+    stream?.getTracks().forEach((t) => t.stop());
+  };
+
   connect(pairingText, callbacks).then(
-    (stopPhone) => (stopped ? stopPhone() : (stop = stopPhone)),
+    (connected) => {
+      if (stopped) {
+        connected.stop();
+        return;
+      }
+      stopFn = connected.stop;
+      link = connected.link;
+      const track = liveAudioTrack();
+      if (track) void link.setAudioTrack(track);
+      if (pendingChatId) {
+        link.openDataChannel(chatChannelLabel(pendingChatId));
+      }
+    },
     (error) => callbacks.log(`error: ${error}`),
   );
-  return () => {
-    stopped = true;
-    stop();
+
+  return {
+    stop: () => {
+      stopped = true;
+      pendingChatId = null;
+      releaseMicrophone();
+      link = null;
+      stopFn();
+    },
+    openChatChannel: (sessionId: string) => {
+      if (stopped) return;
+      pendingChatId = sessionId;
+      link?.openDataChannel(chatChannelLabel(sessionId));
+    },
+    closeChatChannel: (sessionId: string) => {
+      if (pendingChatId === sessionId) pendingChatId = null;
+      link?.closeDataChannel(chatChannelLabel(sessionId));
+    },
+    reopenRpcChannel: () => {
+      if (stopped) return;
+      link?.openDataChannel(RPC_CHANNEL);
+    },
+    enableMicrophone: async () => {
+      if (stopped) throw new Error("Phone session stopped");
+      const track = await acquireMicrophone();
+      track.enabled = true;
+      if (link) {
+        await link.setAudioTrack(track);
+      }
+    },
+    muteMicrophone: () => {
+      const track = liveAudioTrack();
+      if (track) track.enabled = false;
+    },
+    releaseMicrophone,
   };
 }
 
-async function connect(pairingText: string, callbacks: PhoneSessionCallbacks): Promise<() => void> {
+async function connect(
+  pairingText: string,
+  callbacks: PhoneSessionCallbacks,
+): Promise<{ stop: () => void; link: DataLink }> {
   const { log } = callbacks;
   const identity = await loadIdentity();
   const offer = pairingText.trim() ? (JSON.parse(pairingText) as PairingOffer) : null;
@@ -86,10 +209,17 @@ async function connect(pairingText: string, callbacks: PhoneSessionCallbacks): P
       if (desktop) xmpp.send(desktop.publicKey, signal).catch(fail);
     },
     log,
+    sendAudio: true,
     getIceServers: () => xmpp.discoverIceServers(),
     onStatus: callbacks.onLinkStatus,
     onDataChannel: (channel) => {
-      if (channel.label === AGENT_SYNC_CHANNEL) callbacks.onDataChannel(channel);
+      if (
+        channel.label === AGENT_SYNC_CHANNEL ||
+        channel.label === RPC_CHANNEL ||
+        parseChatChannelLabel(channel.label) !== null
+      ) {
+        callbacks.onDataChannel(channel);
+      }
     },
   });
   const xmpp = new XmppSignaling(account, "phone", "desktop", identity, trust, {
@@ -103,8 +233,11 @@ async function connect(pairingText: string, callbacks: PhoneSessionCallbacks): P
     onUnknownSender,
   });
 
-  return () => {
-    link.close();
-    xmpp.disconnect();
+  return {
+    link,
+    stop: () => {
+      link.close();
+      xmpp.disconnect();
+    },
   };
 }

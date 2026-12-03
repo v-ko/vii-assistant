@@ -46,6 +46,8 @@ class ConfigFileAdapter:
             "max_new_tokens": entity.max_new_tokens,
             "transcription": entity.transcription,
             "phone": entity.phone,
+            "agent_defaults": entity.agent_defaults,
+            "inference_server_url": entity.inference_server_url,
         }
 
         try:

@@ -32,7 +32,7 @@ Window {
             anchors.centerIn: parent
             sourceComponent: {
                 var mode = recordingOverlayVM ? recordingOverlayVM.ui_mode : ""
-                if (mode === "recording")
+                if (mode === "recording" || mode === "call")
                     return barsComponent
                 if (mode === "transcribing")
                     return transcribingComponent
@@ -44,7 +44,23 @@ Window {
     Component {
         id: barsComponent
         Row {
+            id: bars
             spacing: 3
+            readonly property bool inCall: recordingOverlayVM.ui_mode === "call"
+
+            // Phone badge when transcribing from the phone audio channel
+            Text {
+                visible: bars.inCall
+                text: "\uD83D\uDCDE"
+                font.pixelSize: 14
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Item {
+                width: 6
+                height: 1
+                visible: bars.inCall
+            }
 
             Repeater {
                 model: 10
@@ -53,7 +69,7 @@ Window {
                     radius: 2.5
                     height: Math.max(4, recordingOverlayVM.bar_levels[index] * 28)
                     anchors.verticalCenter: parent.verticalCenter
-                    color: "#44ff88"
+                    color: bars.inCall ? "#ff4d5e" : "#44ff88"
 
                     Behavior on height {
                         NumberAnimation { duration: 80; easing.type: Easing.OutQuad }

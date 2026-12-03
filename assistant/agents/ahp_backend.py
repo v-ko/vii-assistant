@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
+from sivkit.storage.base_store import Store
+
 from assistant.agents.ahp_connection import (
     ROOT_CHANNEL,
     AhpConnection,
@@ -26,8 +28,10 @@ from assistant.agents.backend import (
     INPUT_NEEDED,
     RUNNING,
     AgentEvents,
+    BackendCapabilities,
     PermissionInfo,
     SessionInfo,
+    Unsubscribe,
 )
 
 log = logging.getLogger(__name__)
@@ -81,6 +85,12 @@ class _Turn:
 
 class AhpBackend:
     name = "ahp"
+    capabilities = BackendCapabilities(
+        can_prompt=True,
+        can_cancel=True,
+        can_approve=True,
+        has_history=False,
+    )
 
     def __init__(
         self,
@@ -157,7 +167,13 @@ class AhpBackend:
 
     # --- commands --------------------------------------------------------
 
-    async def create_session(self, working_directory: Path) -> str:
+    async def create_session(
+        self,
+        working_directory: Path,
+        *,
+        model_selection: dict | None = None,
+    ) -> str:
+        _ = model_selection
         connection = self._require_connection()
         uri = f"ahp-session:/{uuid.uuid4()}"
         directory = working_directory.resolve().as_uri()
@@ -229,6 +245,15 @@ class AhpBackend:
             action["reason"] = note
         await self._require_connection().dispatch(chat, action)
         self._events.permission_cleared(external_id, request_id)
+
+    async def open_session_store(
+        self,
+        external_id: str,
+        store: Store,
+        *,
+        max_tool_result_chars: int | None = None,
+    ) -> Unsubscribe:
+        raise NotImplementedError("AhpBackend does not support trajectory stores")
 
     def open_url(self, external_id: str) -> str:
         parts = urlsplit(external_id)

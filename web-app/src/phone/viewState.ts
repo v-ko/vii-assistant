@@ -7,56 +7,21 @@ import {
 } from "mobx";
 import type { LinkStatus } from "sivkit/peers/peerLink";
 import type { SignalingStatus } from "sivkit/peers/xmppSignaling";
-import { assertInProjection, ProjectedViewState } from "sivkit/registries/Projection";
-import type {
-  AgentSession,
-  AgentSessionData,
-  PermissionRequest,
-  PermissionRequestData,
-} from "./entities";
-import type { AudioDevices } from "./native";
+import {
+  AgentSessionVS,
+  AgentSettingsVS,
+  PermissionRequestVS,
+} from "../shared/entities";
+import type { AudioDevices, MusicMode } from "./native";
 import { loadPairing } from "./session";
 
-export class AgentSessionVS extends ProjectedViewState {
-  _data: AgentSessionData;
+export { AgentSessionVS, AgentSettingsVS, PermissionRequestVS };
+export type { MusicMode };
+export type SttMode = "desktop" | "local";
 
-  constructor(entity: AgentSession) {
-    super();
-    this._data = entity.data();
-    makeObservable(this, { _data: observable });
-  }
-
-  update(entity: AgentSession): void {
-    assertInProjection();
-    this._data = entity.data();
-  }
-
-  get id(): string { return this._data.id; }
-  get title(): string { return this._data.title; }
-  get status(): string { return this._data.status; }
-  get working_directory(): string { return this._data.working_directory; }
-  get modified_at(): string { return this._data.modified_at; }
-  get last_message(): string { return this._data.last_message; }
-}
-
-export class PermissionRequestVS extends ProjectedViewState {
-  _data: PermissionRequestData;
-
-  constructor(entity: PermissionRequest) {
-    super();
-    this._data = entity.data();
-    makeObservable(this, { _data: observable });
-  }
-
-  update(entity: PermissionRequest): void {
-    assertInProjection();
-    this._data = entity.data();
-  }
-
-  get id(): string { return this._data.id; }
-  get session_id(): string { return this._data.session_id; }
-  get action_summary(): string { return this._data.action_summary; }
-  get status(): string { return this._data.status; }
+function loadMusicMode(): MusicMode {
+  const raw = localStorage.getItem("musicMode");
+  return raw === "pause" || raw === "duck" || raw === "off" ? raw : "duck";
 }
 
 export class PhoneAppViewState {
@@ -64,48 +29,69 @@ export class PhoneAppViewState {
   readonly sessionsById: ObservableMap<string, AgentSessionVS> = observable.map();
   readonly permissionsById: ObservableMap<string, PermissionRequestVS> = observable.map();
   readonly decidedPermissionIds: ObservableSet<string> = observable.set();
+  agentSettings: AgentSettingsVS | null = null;
 
   // Action-managed connection & navigation state
   paired: boolean;
   synced = false;
+  rpcReady = false;
+  rpcError = "";
   signalingStatus: SignalingStatus = "offline";
   linkStatus: LinkStatus = "offline";
   showSettings: boolean;
+  showNewChat = false;
   selectedSessionId: string | null = null;
   lines: string[] = [];
 
   // Action-managed voice / call composer state
   prompt = "";
   partial = "";
+  startingDictation = false;
   listening = false;
+  transcribing = false;
+  sending = false;
   speaking = false;
   voiceError = "";
   interruptWords: string[] = [];
   autoSpeak: boolean;
+  sttMode: SttMode;
+  musicMode: MusicMode;
   audioDevices: AudioDevices | null = null;
 
   constructor(hasNativeVoice: boolean) {
     this.paired = Boolean(loadPairing());
     this.showSettings = !this.paired;
     this.autoSpeak = hasNativeVoice && localStorage.getItem("autoSpeak") !== "false";
+    this.sttMode =
+      hasNativeVoice && localStorage.getItem("sttMode") === "local" ? "local" : "desktop";
+    this.musicMode = loadMusicMode();
     makeObservable(this, {
       sessionsById: observable,
       permissionsById: observable,
       decidedPermissionIds: observable,
+      agentSettings: observable.ref,
       paired: observable,
       synced: observable,
+      rpcReady: observable,
+      rpcError: observable,
       signalingStatus: observable,
       linkStatus: observable,
       showSettings: observable,
+      showNewChat: observable,
       selectedSessionId: observable,
       lines: observable,
       prompt: observable,
       partial: observable,
+      startingDictation: observable,
       listening: observable,
+      transcribing: observable,
+      sending: observable,
       speaking: observable,
       voiceError: observable,
       interruptWords: observable,
       autoSpeak: observable,
+      sttMode: observable,
+      musicMode: observable,
       audioDevices: observable,
       selectedSession: computed,
       pendingPermissions: computed,

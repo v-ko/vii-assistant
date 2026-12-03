@@ -1,0 +1,77 @@
+/* Shared Vii roster, new-chat sheet, and empty-state helpers (thread styles live in @misli/chat-ui). */
+.vii-empty {
+  padding: 18px 8px;
+  text-align: center;
+}
+
+.session-item.selected {
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
+
+.session-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.new-chat-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.new-chat-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.new-chat-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.new-chat-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.new-chat-select {
+  width: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font: inherit;
+}
+
+.new-chat-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.new-chat-chips button.chip {
+  padding: 5px 10px;
+  font-size: 12.5px;
+  border-radius: 999px;
+}
+
+.new-chat-chips button.chip.chosen {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.new-chat-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}

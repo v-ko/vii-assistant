@@ -1,4 +1,4 @@
-package org.misli.vii_phone_capacitor;
+package com.sivkit.vii_phone;
 
 import android.Manifest;
 import android.content.Context;
@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -60,6 +61,10 @@ public class ViiVoicePlugin extends Plugin {
     private final boolean[] mutedStreams = new boolean[BEEP_STREAMS.length];
     private final Runnable unmuteBeepRunnable = this::unmuteBeepNow;
     private final Runnable restartRecognizer = this::startRecognizerAttempt;
+    private AudioFocusRequest dictationFocusRequest;
+    private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {};
+    private boolean legacyFocusHeld = false;
+    private String currentMusicMode = "duck";
 
     private final AudioDeviceCallback devicesCallback = new AudioDeviceCallback() {
         @Override
@@ -172,11 +177,14 @@ public class ViiVoicePlugin extends Plugin {
 
     // Mute the streams SpeechRecognizer uses for start/stop/error earcons while dictating.
     // TTS uses USAGE_VOICE_COMMUNICATION (STREAM_VOICE_CALL), so it is unaffected.
+    // Skip STREAM_MUSIC unless music is explicitly set to pause, so duck/off keeps music audible.
     private void muteBeeps() {
         mainHandler.removeCallbacks(unmuteBeepRunnable);
         if (audio == null) return;
+        boolean pauseMusic = "pause".equals(currentMusicMode);
         for (int i = 0; i < BEEP_STREAMS.length; i++) {
             if (mutedStreams[i]) continue;
+            if (BEEP_STREAMS[i] == AudioManager.STREAM_MUSIC && !pauseMusic) continue;
             try {
                 if (!audio.isStreamMute(BEEP_STREAMS[i])) {
                     audio.adjustStreamVolume(BEEP_STREAMS[i], AudioManager.ADJUST_MUTE, 0);
@@ -365,6 +373,71 @@ public class ViiVoicePlugin extends Plugin {
         call.resolve();
     }
 
+    // --- Audio focus during dictation ---------------------------------------
+
+    @PluginMethod
+    public void acquireDictationFocus(PluginCall call) {
+        String raw = call.getString("mode", "duck");
+        String mode = ("pause".equals(raw) || "off".equals(raw)) ? raw : "duck";
+        mainHandler.post(() -> {
+            abandonDictationFocusInternal();
+            currentMusicMode = mode;
+            if (audio != null && !"off".equals(mode)) {
+                int gain = "pause".equals(mode)
+                    ? AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                    : AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                    AudioFocusRequest req = new AudioFocusRequest.Builder(gain)
+                        .setAudioAttributes(attrs)
+                        .setOnAudioFocusChangeListener(focusListener)
+                        .build();
+                    if (audio.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                        dictationFocusRequest = req;
+                    }
+                } else {
+                    @SuppressWarnings("deprecation")
+                    int res = audio.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, gain);
+                    legacyFocusHeld = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+                }
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void releaseDictationFocus(PluginCall call) {
+        mainHandler.post(() -> {
+            abandonDictationFocusInternal();
+            call.resolve();
+        });
+    }
+
+    private void abandonDictationFocusInternal() {
+        if (audio == null) {
+            dictationFocusRequest = null;
+            legacyFocusHeld = false;
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (dictationFocusRequest != null) {
+                try {
+                    audio.abandonAudioFocusRequest(dictationFocusRequest);
+                } catch (Exception ignored) {}
+                dictationFocusRequest = null;
+            }
+        } else if (legacyFocusHeld) {
+            try {
+                @SuppressWarnings("deprecation")
+                int ignoredRes = audio.abandonAudioFocus(focusListener);
+            } catch (Exception ignored) {}
+            legacyFocusHeld = false;
+        }
+    }
+
     // --- Audio routing & session foreground service --------------------------
 
     @PluginMethod
@@ -438,6 +511,7 @@ public class ViiVoicePlugin extends Plugin {
             startSessionService(title);
         } else {
             ctx.stopService(new Intent(ctx, ViiSessionService.class));
+            mainHandler.post(this::abandonDictationFocusInternal);
             if (audio != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audio.clearCommunicationDevice();
             }
@@ -467,6 +541,7 @@ public class ViiVoicePlugin extends Plugin {
         mainHandler.post(() -> {
             destroyRecognizer();
             unmuteBeepNow();
+            abandonDictationFocusInternal();
         });
         if (voice != null) voice.shutdown();
         holdProximity(false);

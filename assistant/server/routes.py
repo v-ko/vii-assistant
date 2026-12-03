@@ -1,8 +1,18 @@
+import asyncio
 import hmac
+import json
+import uuid
 from typing import Any
 
 import sivkit
-from fastapi import APIRouter, Depends, Header, HTTPException, WebSocket
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from pydantic import BaseModel
 
 import assistant.actions.app as app_actions
@@ -11,6 +21,7 @@ import assistant.actions.terminal as terminal_actions
 import assistant.procedures.recording as recording
 import assistant.procedures.snippet as snippet
 from assistant.facade import vii
+from assistant.services.fcm_push import FcmPushError
 from assistant.web.page_token import PAGE_TOKEN
 
 # Create the FastAPI app
@@ -136,11 +147,72 @@ def phone_password_changed() -> CommandResponse:
     return CommandResponse(success=True, message="Password saved")
 
 
+class PhonePushRequest(BaseModel):
+    type: str = "alert"
+    title: str = "Vii"
+    body: str = ""
+    session_id: str = ""
+    call_id: str = ""
+    token: str | None = None
+
+
+@router.get("/phone/push/status")
+def phone_push_status() -> dict[str, Any]:
+    return vii.fcm_push.get_status()
+
+
+@router.post("/phone/push")
+async def phone_push(body: PhonePushRequest) -> dict[str, Any]:
+    try:
+        result = await vii.fcm_push.send_push(
+            push_type=body.type,
+            title=body.title,
+            body=body.body,
+            session_id=body.session_id,
+            call_id=body.call_id,
+            token=body.token,
+        )
+    except FcmPushError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {"success": True, **result}
+
+
 WS_AUTH_SUBPROTOCOL = "vii-token"
+WS_FORBIDDEN_WRITE_CLOSE_CODE = 4403
 
 
-@router.websocket("/ws/agent-sync")
-async def agent_sync_ws(websocket: WebSocket) -> None:
+class _ReadOnlySyncWebSocket:
+    """Proxy around a FastAPI WebSocket that blocks client-originated store deltas.
+
+    Roster and per-session trajectory stores are one-way authority mirrors; all
+    client mutations must go through `/ws/agent-rpc` so paired clients cannot
+    tamper with session capabilities, permissions, or shared trajectories.
+    """
+
+    def __init__(self, websocket: WebSocket) -> None:
+        self._ws = websocket
+
+    async def accept(self, subprotocol: str | None = None) -> None:
+        await self._ws.accept(subprotocol=subprotocol)
+
+    async def send_json(self, data: Any) -> None:
+        await self._ws.send_json(data)
+
+    async def receive_json(self) -> Any:
+        msg = await self._ws.receive_json()
+        if isinstance(msg, dict) and msg.get("type") == "delta":
+            await self._ws.close(
+                code=WS_FORBIDDEN_WRITE_CLOSE_CODE,
+                reason="Read-only sync endpoint; use /ws/agent-rpc for commands",
+            )
+            raise WebSocketDisconnect(code=WS_FORBIDDEN_WRITE_CLOSE_CODE)
+        return msg
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        await self._ws.close(code=code, reason=reason)
+
+
+async def _authenticate_ws(websocket: WebSocket) -> bool:
     subprotocols = websocket.scope.get("subprotocols") or []
     token = (
         subprotocols[1]
@@ -149,5 +221,150 @@ async def agent_sync_ws(websocket: WebSocket) -> None:
     )
     if not hmac.compare_digest(token.encode(), PAGE_TOKEN.encode()):
         await websocket.close(code=4401, reason="Unauthorized")
+        return False
+    return True
+
+
+@router.websocket("/ws/agent-sync")
+async def agent_sync_ws(websocket: WebSocket) -> None:
+    if not await _authenticate_ws(websocket):
         return
-    await vii.agent_sync_endpoint.serve(websocket, subprotocol=WS_AUTH_SUBPROTOCOL)
+    await vii.agent_sync_endpoint.serve(
+        _ReadOnlySyncWebSocket(websocket), subprotocol=WS_AUTH_SUBPROTOCOL  # type: ignore[arg-type]
+    )
+
+
+@router.websocket("/ws/chat-sync/{session_id:path}")
+async def chat_sync_ws(websocket: WebSocket, session_id: str) -> None:
+    if not await _authenticate_ws(websocket):
+        return
+    client = websocket.query_params.get("client", "desktop")
+    max_chars = (
+        vii.agent_sessions.phone_max_tool_result_chars if client == "phone" else None
+    )
+    try:
+        async with vii.agent_sessions.open_session_endpoint(
+            session_id, max_tool_result_chars=max_chars
+        ) as endpoint:
+            await endpoint.serve(
+                _ReadOnlySyncWebSocket(websocket), subprotocol=WS_AUTH_SUBPROTOCOL  # type: ignore[arg-type]
+            )
+    except KeyError:
+        await websocket.close(code=4404, reason="Session not found")
+
+
+MAX_PENDING_RPC_TASKS = 32
+
+
+@router.websocket("/ws/agent-rpc")
+async def agent_rpc_ws(websocket: WebSocket) -> None:
+    if not await _authenticate_ws(websocket):
+        return
+    await websocket.accept(subprotocol=WS_AUTH_SUBPROTOCOL)
+    conn_id = uuid.uuid4().hex
+    send_lock = asyncio.Lock()
+    # Preserve per-connection FIFO order for session commands (e.g. send_prompt -> cancel_turn)
+    # while allowing dictation.cancel to bypass an in-flight dictation.finish immediately.
+    agent_order_lock = asyncio.Lock()
+    pending_tasks: set[asyncio.Task[Any]] = set()
+
+    async def send_json_safe(data: dict[str, Any]) -> None:
+        async with send_lock:
+            try:
+                await websocket.send_json(data)
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def send_event(event: str, params: dict[str, Any]) -> None:
+        await send_json_safe({"event": event, "params": params})
+
+    async def handle_one(payload: Any) -> None:
+        method = payload.get("method") if isinstance(payload, dict) else None
+        if isinstance(method, str) and method.startswith("dictation."):
+            response = await vii.phone_dictation.handle_rpc(
+                payload, conn_id=conn_id, send_event=send_event
+            )
+        elif method == "phone.register_push_token":
+            req_id = payload.get("id")
+            params = (
+                payload.get("params") if isinstance(payload.get("params"), dict) else {}
+            )
+            token = params.get("token")
+            if not isinstance(token, str) or not token.strip():
+                response = {
+                    "id": req_id,
+                    "error": {
+                        "code": "invalid_params",
+                        "message": "token must be a non-empty string",
+                    },
+                }
+            else:
+                phone_actions.save_phone_push_token(token.strip())
+                response = {"id": req_id, "result": {"ok": True}}
+        else:
+            async with agent_order_lock:
+                response = await vii.agent_sessions.handle_rpc(payload)
+        await send_json_safe(response)
+
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                await send_json_safe(
+                    {
+                        "id": None,
+                        "error": {
+                            "code": "invalid_request",
+                            "message": f"Invalid JSON: {exc}",
+                        },
+                    }
+                )
+                continue
+            if len(pending_tasks) >= MAX_PENDING_RPC_TASKS:
+                req_id = payload.get("id") if isinstance(payload, dict) else None
+                await send_json_safe(
+                    {
+                        "id": req_id,
+                        "error": {
+                            "code": "overloaded",
+                            "message": "Too many concurrent RPC requests",
+                        },
+                    }
+                )
+                continue
+            task = asyncio.create_task(handle_one(payload))
+            pending_tasks.add(task)
+            task.add_done_callback(pending_tasks.discard)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        for task in list(pending_tasks):
+            if not task.done():
+                task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        if vii._phone_dictation is not None:
+            vii.phone_dictation.on_connection_closed(conn_id)
+
+
+@router.websocket("/ws/call-audio")
+async def call_audio_ws(websocket: WebSocket) -> None:
+    if not await _authenticate_ws(websocket):
+        return
+    await websocket.accept(subprotocol=WS_AUTH_SUBPROTOCOL)
+    dictation = vii.phone_dictation
+    stream_id = dictation.attach_audio_stream()
+    try:
+        while True:
+            dictation.feed_audio(stream_id, await websocket.receive_bytes())
+    except WebSocketDisconnect:
+        pass
+    finally:
+        dictation.detach_audio_stream(stream_id)
+
+
+@router.post("/agent/rpc", dependencies=[Depends(require_page_token)])
+async def agent_rpc_http(body: dict[str, Any]) -> dict[str, Any]:
+    return await vii.agent_sessions.handle_rpc(body)

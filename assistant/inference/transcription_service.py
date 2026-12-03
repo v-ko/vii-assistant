@@ -5,6 +5,7 @@ Chunking and stitching are intentionally handled on the client side.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +41,7 @@ class TranscriptionService:
         self._device = device or _detect_device()
         self._model: ParakeetTranscriber | None = None
         self._model_type: str | None = None
+        self._infer_lock = threading.Lock()
 
     @property
     def loaded_model(self) -> str | None:
@@ -74,9 +76,10 @@ class TranscriptionService:
         The server performs only model inference. Client code is responsible
         for chunking long audio and stitching multi-chunk outputs.
         """
-        self.load_model(model_type, model_dir)
-        assert self._model is not None
-        return self._model.transcribe(audio, sample_rate)
+        with self._infer_lock:
+            self.load_model(model_type, model_dir)
+            assert self._model is not None
+            return self._model.transcribe(audio, sample_rate)
 
     # Backward-compat alias. New code should call transcribe_chunk().
     def transcribe(

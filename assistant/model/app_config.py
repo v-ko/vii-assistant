@@ -17,6 +17,10 @@ class ViiConfig(Entity):
     phone: dict = attrs.Factory(
         lambda: {"service": "", "account": "", "password": "", "device": None}
     )
+    # Remembered default backend/provider/model/effort/workspace for new agent chats
+    # (shared between desktop /sessions/ and the phone app via synced AgentSettings).
+    agent_defaults: dict = attrs.Factory(dict)
+    inference_server_url: str = ""
 
     @property
     def input_device(self) -> str:

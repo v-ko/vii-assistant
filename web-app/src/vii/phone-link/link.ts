@@ -7,8 +7,14 @@ import {
 import type { Signal } from "sivkit/peers/peerLink";
 import type { TrustedDevice, TrustStore } from "sivkit/peers/trust";
 import { type Account, type Envelope, XmppSignaling } from "sivkit/peers/xmppSignaling";
-import { AGENT_SYNC_CHANNEL, createDataLink } from "../../shared/call";
+import {
+  AGENT_SYNC_CHANNEL,
+  createDataLink,
+  parseChatChannelLabel,
+  RPC_CHANNEL,
+} from "../../shared/call";
 import { loadIdentity } from "../../shared/identity";
+import { sendCallAudio } from "./callAudio";
 import { relayDataChannel } from "./syncRelay";
 
 declare global {
@@ -99,17 +105,35 @@ export async function startLink(log: Log): Promise<void> {
     if (pairing && !code) await showOffer();
   }
 
-  let stopRelay: (() => void) | null = null;
+  const relays = new Map<string, () => void>();
+  const resolveRelayPath = (label: string): string | null => {
+    if (label === AGENT_SYNC_CHANNEL) return "/ws/agent-sync";
+    if (label === RPC_CHANNEL) return "/ws/agent-rpc";
+    const sessionId = parseChatChannelLabel(label);
+    if (sessionId) return `/ws/chat-sync/${encodeURIComponent(sessionId)}?client=phone`;
+    return null;
+  };
+
+  let stopAudio = () => {};
   const link = createDataLink({
     send: (signal) => {
       if (phone) xmpp.send(phone.publicKey, signal).catch(fail);
     },
     log,
     getIceServers: () => xmpp.discoverIceServers(),
+    onTrack: (track) => {
+      if (track.kind !== "audio") return;
+      stopAudio();
+      stopAudio = sendCallAudio(track, apiToken, log);
+    },
     onDataChannel: (channel) => {
-      if (channel.label !== AGENT_SYNC_CHANNEL) return;
-      stopRelay?.();
-      stopRelay = relayDataChannel(channel, apiToken, log);
+      const wsPath = resolveRelayPath(channel.label);
+      if (!wsPath) return;
+      relays.get(channel.label)?.();
+      const stop = relayDataChannel(channel, wsPath, apiToken, log, () => {
+        if (relays.get(channel.label) === stop) relays.delete(channel.label);
+      });
+      relays.set(channel.label, stop);
     },
   });
   const xmpp = new XmppSignaling(config, "desktop", "phone", identity, trust, {

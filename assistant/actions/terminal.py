@@ -196,6 +196,16 @@ def set_input_device(device_id: str) -> None:
     vii.update_config(cfg)
 
 
+@action("terminal.set_inference_server_url")
+def set_inference_server_url(url: str) -> None:
+    from assistant.constants import INFERENCE_HTTP_BASE
+
+    normalized = url.strip().rstrip("/") or INFERENCE_HTTP_BASE
+    cfg = vii.get_config()
+    cfg.inference_server_url = normalized
+    vii.update_config(cfg)
+
+
 @action("terminal.show_context_debug")
 def show_context_debug(focus_mode: str, text: str) -> None:
     vii.app.app_view_model.context_debug_ready.emit(focus_mode, text)

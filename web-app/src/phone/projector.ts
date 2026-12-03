@@ -1,13 +1,17 @@
 import type { Delta } from "sivkit/model/Delta";
 import type { InMemoryStore } from "sivkit/storage/domain-store/InMemoryStore";
-import { AgentSession, PermissionDecision, PermissionRequest } from "./entities";
 import {
+  AGENT_SETTINGS_ID,
+  AgentSession,
   AgentSessionVS,
+  AgentSettings,
+  AgentSettingsVS,
+  PermissionRequest,
   PermissionRequestVS,
-  type PhoneAppViewState,
-} from "./viewState";
+} from "../shared/entities";
+import type { PhoneAppViewState } from "./viewState";
 
-/** Incremental projection called by sivkit after every root action on the synced store. */
+/** Incremental projection called by sivkit after every root action on the synced roster store. */
 export function projectPhoneDelta(
   state: PhoneAppViewState,
   delta: Delta,
@@ -18,8 +22,8 @@ export function projectPhoneDelta(
     if (change.isDelete()) {
       state.sessionsById.delete(id);
       state.permissionsById.delete(id);
-      const oldData = change.reverseComponent as { permission_id?: string };
-      if (oldData.permission_id) state.decidedPermissionIds.delete(oldData.permission_id);
+      state.decidedPermissionIds.delete(id);
+      if (id === AGENT_SETTINGS_ID) state.agentSettings = null;
       continue;
     }
 
@@ -32,8 +36,9 @@ export function projectPhoneDelta(
       const existing = state.permissionsById.get(id);
       if (existing) existing.update(entity);
       else state.permissionsById.set(id, new PermissionRequestVS(entity));
-    } else if (entity instanceof PermissionDecision) {
-      state.decidedPermissionIds.add(entity.permission_id);
+    } else if (entity instanceof AgentSettings) {
+      if (state.agentSettings) state.agentSettings.update(entity);
+      else state.agentSettings = new AgentSettingsVS(entity);
     }
   }
 }
@@ -46,14 +51,15 @@ export function projectFullPhoneStore(
   state.sessionsById.clear();
   state.permissionsById.clear();
   state.decidedPermissionIds.clear();
+  state.agentSettings = null;
 
   for (const entity of store.find({})) {
     if (entity instanceof AgentSession) {
       state.sessionsById.set(entity.id, new AgentSessionVS(entity));
     } else if (entity instanceof PermissionRequest) {
       state.permissionsById.set(entity.id, new PermissionRequestVS(entity));
-    } else if (entity instanceof PermissionDecision) {
-      state.decidedPermissionIds.add(entity.permission_id);
+    } else if (entity instanceof AgentSettings) {
+      state.agentSettings = new AgentSettingsVS(entity);
     }
   }
 }
@@ -62,4 +68,5 @@ export function clearProjectedPhoneStore(state: PhoneAppViewState): void {
   state.sessionsById.clear();
   state.permissionsById.clear();
   state.decidedPermissionIds.clear();
+  state.agentSettings = null;
 }

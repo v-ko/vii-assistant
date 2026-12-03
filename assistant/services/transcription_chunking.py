@@ -48,24 +48,38 @@ def split_audio_into_chunks(
 
 
 def stitch_chunk_results(
-    chunk_results: list[tuple[float, TranscriptionResult]],
+    chunk_results: list[
+        tuple[float, TranscriptionResult] | tuple[float, float, TranscriptionResult]
+    ],
     *,
     chunk_duration_s: int,
 ) -> TranscriptionResult:
     """Stitch chunk-level ASR results into one timeline.
 
-    `chunk_results` items are (chunk_start_time_seconds, result), where each
-    result has timestamps relative to chunk start.
+    `chunk_results` items are either `(chunk_start_s, result)` or
+    `(chunk_start_s, chunk_end_s, result)`, where each result has timestamps
+    relative to chunk start. Providing `chunk_end_s` preserves accurate overlap
+    windows for variable-length chunks (e.g. 30 s first chunk, 37 s subsequent
+    chunks with 7 s overlap).
     """
     if not chunk_results:
         return TranscriptionResult(text="", words=[])
-    if len(chunk_results) == 1:
-        _, result = chunk_results[0]
-        return result
+
+    normalized: list[tuple[float, float, TranscriptionResult]] = []
+    for item in chunk_results:
+        if len(item) == 3:
+            start_s, end_s, res = item
+        else:
+            start_s, res = item
+            end_s = start_s + chunk_duration_s
+        normalized.append((start_s, end_s, res))
+
+    if len(normalized) == 1:
+        return normalized[0][2]
 
     # Shift each chunk result to absolute timeline first.
-    shifted: list[tuple[float, TranscriptionResult]] = []
-    for chunk_start, result in chunk_results:
+    shifted: list[tuple[float, float, TranscriptionResult]] = []
+    for chunk_start, chunk_end, result in normalized:
         words = [
             WordTimestamp(
                 word=w.word, start=w.start + chunk_start, end=w.end + chunk_start
@@ -73,18 +87,18 @@ def stitch_chunk_results(
             for w in result.words
         ]
         shifted.append(
-            (chunk_start, TranscriptionResult(text=result.text, words=words))
+            (chunk_start, chunk_end, TranscriptionResult(text=result.text, words=words))
         )
 
-    stitched: list[WordTimestamp] = list(shifted[0][1].words)
+    stitched: list[WordTimestamp] = list(shifted[0][2].words)
 
     for i in range(1, len(shifted)):
-        prev_start = shifted[i - 1][0]
+        prev_end = shifted[i - 1][1]
         curr_start = shifted[i][0]
-        curr_words = shifted[i][1].words
+        curr_words = shifted[i][2].words
 
         overlap_begin = curr_start
-        overlap_end = prev_start + chunk_duration_s
+        overlap_end = prev_end
 
         left_overlap = [w for w in stitched if w.start >= overlap_begin]
         right_overlap = [w for w in curr_words if w.start <= overlap_end]
