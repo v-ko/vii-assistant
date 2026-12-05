@@ -2,7 +2,7 @@ import type { LinkStatus } from "sivkit/peers/peerLink";
 import type { SignalingStatus } from "sivkit/peers/xmppSignaling";
 import { action } from "sivkit/registries/Action";
 import type { AudioDevices, MusicMode } from "./native";
-import type { PhoneAppViewState, SttMode } from "./viewState";
+import type { LightboxImage, PhoneAppViewState, SttMode } from "./viewState";
 
 class PhoneActions {
   // --- Connection & navigation ---------------------------------------------
@@ -65,9 +65,27 @@ class PhoneActions {
   }
 
   @action
+  setShowAttachTray(state: PhoneAppViewState, show: boolean): void {
+    state.showAttachTray = show;
+  }
+
+  @action
+  openLightbox(state: PhoneAppViewState, image: LightboxImage): void {
+    state.lightboxImage = image;
+    state.showAttachTray = false;
+  }
+
+  @action
+  closeLightbox(state: PhoneAppViewState): void {
+    state.lightboxImage = null;
+  }
+
+  @action
   selectSession(state: PhoneAppViewState, sessionId: string | null): void {
     state.selectedSessionId = sessionId;
     if (sessionId) state.showNewChat = false;
+    state.showAttachTray = false;
+    state.lightboxImage = null;
     state.prompt = "";
     state.partial = "";
     state.startingDictation = false;
@@ -86,6 +104,8 @@ class PhoneActions {
     state.signalingStatus = "offline";
     state.linkStatus = "offline";
     state.selectedSessionId = null;
+    state.showAttachTray = false;
+    state.lightboxImage = null;
     state.lines = [];
     state.prompt = "";
     state.partial = "";

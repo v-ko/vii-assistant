@@ -1,6 +1,14 @@
-import type { ChatMessage } from "@misli/chat-ui";
+import type { ChatImagePart, ChatMessage } from "@misli/chat-ui";
 import { observer } from "mobx-react-lite";
-import { type ClipboardEvent, StrictMode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ClipboardEvent,
+  StrictMode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createRoot } from "react-dom/client";
 import { CacheFileStoreAdapter } from "sivkit/storage/file-store/CacheFileStoreAdapter";
 import {
@@ -362,14 +370,13 @@ function DeviceIcon({ kind }: { kind: AudioDevice["kind"] }) {
 
 function VoiceIcon({ on }: { on: boolean }) {
   return on ? (
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
-      <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-      <line x1="12" y1="19" x2="12" y2="23" />
-      <line x1="8" y1="23" x2="16" y2="23" />
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+      <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
     </svg>
   ) : (
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
       <line x1="23" y1="9" x2="17" y2="15" />
       <line x1="17" y1="9" x2="23" y2="15" />
@@ -377,7 +384,64 @@ function VoiceIcon({ on }: { on: boolean }) {
   );
 }
 
-const CallAudioBar = observer(function CallAudioBar({
+function PlusIcon() {
+  return (
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+      <line x1="12" y1="5" x2="12" y2="19" />
+      <line x1="5" y1="12" x2="19" y2="12" />
+    </svg>
+  );
+}
+
+function SendIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+      <line x1="12" y1="19" x2="12" y2="5" />
+      <polyline points="5 12 12 5 19 12" />
+    </svg>
+  );
+}
+
+function MicIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+      <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+      <line x1="12" y1="19" x2="12" y2="23" />
+      <line x1="8" y1="23" x2="16" y2="23" />
+    </svg>
+  );
+}
+
+function GalleryIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="3" width="18" height="18" rx="3" />
+      <circle cx="8.5" cy="8.5" r="1.5" />
+      <polyline points="21 15 16 10 5 21" />
+    </svg>
+  );
+}
+
+function CameraIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+      <circle cx="12" cy="13" r="4" />
+    </svg>
+  );
+}
+
+function PasteIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+      <rect x="8" y="2" width="8" height="4" rx="1" />
+    </svg>
+  );
+}
+
+const CallAudioControls = observer(function CallAudioControls({
   state,
   onToggleAutoSpeak,
 }: {
@@ -406,33 +470,33 @@ const CallAudioBar = observer(function CallAudioBar({
   const found = state.audioDevices;
   const devices = found && found.devices.length >= 2 ? found.devices : [];
   return (
-    <div className="call-icon-bar">
+    <div className="voice-audio-group">
       {devices.map((device) => {
         const chosen = device.id === found?.current;
         return (
           <button
             key={device.id}
-            className={`icon-action ${chosen ? "chosen" : ""}`}
+            type="button"
+            className={`round-toggle ${chosen ? "chosen" : ""}`}
+            aria-label={deviceLabel(device)}
+            title={deviceLabel(device)}
             onClick={() => {
               localStorage.setItem("audioDevice", device.kind);
               setAudioDevice(device.id)?.catch(() => {});
             }}
           >
-            <span className="circle">
-              <DeviceIcon kind={device.kind} />
-            </span>
-            <span>{deviceLabel(device)}</span>
+            <DeviceIcon kind={device.kind} />
           </button>
         );
       })}
       <button
-        className={`icon-action ${state.autoSpeak ? "chosen" : ""}`}
+        type="button"
+        className={`round-toggle ${state.autoSpeak ? "chosen" : ""}`}
+        aria-label={state.autoSpeak ? "TTS on" : "TTS off"}
+        title={state.autoSpeak ? "TTS on" : "TTS off"}
         onClick={onToggleAutoSpeak}
       >
-        <span className="circle">
-          <VoiceIcon on={state.autoSpeak} />
-        </span>
-        <span>{state.autoSpeak ? "TTS on" : "TTS off"}</span>
+        <VoiceIcon on={state.autoSpeak} />
       </button>
     </div>
   );
@@ -445,65 +509,6 @@ interface PendingAttachment {
   mediaRef: MediaRef | null;
   uploading: boolean;
   error?: string;
-}
-
-function LazyBlobImage({
-  mediaRef,
-  fileStore,
-}: {
-  mediaRef: MediaRef;
-  fileStore: FileStoreAdapter;
-}) {
-  const [src, setSrc] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    let objectUrl: string | null = null;
-    setFailed(false);
-    setExpanded(false);
-    fileStore.getFile(mediaRef.path).then(
-      (blob) => {
-        if (!active) return;
-        if (mediaRef.mime.startsWith("image/") && blob.type && !blob.type.startsWith("image/")) {
-          setFailed(true);
-          return;
-        }
-        objectUrl = URL.createObjectURL(blob);
-        setSrc(objectUrl);
-      },
-      () => {
-        if (active) setFailed(true);
-      },
-    );
-    return () => {
-      active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [fileStore, mediaRef.path, mediaRef.mime]);
-
-  if (failed) return null;
-  if (!src) {
-    return <div className="attach-thumb loading muted">…</div>;
-  }
-  return (
-    <>
-      <button
-        type="button"
-        className="attach-thumb"
-        style={{ padding: 0 }}
-        onClick={() => setExpanded(true)}
-      >
-        <img src={src} alt={mediaRef.path} onError={() => setFailed(true)} />
-      </button>
-      {expanded && (
-        <div className="lightbox" onClick={() => setExpanded(false)}>
-          <img src={src} alt={mediaRef.path} />
-        </div>
-      )}
-    </>
-  );
 }
 
 const SessionDetail = observer(function SessionDetail({
@@ -535,7 +540,54 @@ const SessionDetail = observer(function SessionDetail({
   pendingAttachmentsRef.current = pendingAttachments;
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const attachSeqRef = useRef(0);
+  const imageCacheRef = useRef<Map<string, Promise<string | null>>>(new Map());
+  const imageUrlsRef = useRef<string[]>([]);
+
+  // Revoke resolved inline-image object URLs when fileStore changes or SessionDetail unmounts.
+  useEffect(() => {
+    const cache = imageCacheRef.current;
+    const urls = imageUrlsRef.current;
+    return () => {
+      cache.clear();
+      for (const u of urls.splice(0, urls.length)) URL.revokeObjectURL(u);
+    };
+  }, [fileStore]);
+
+  const resolveImageUrl = useCallback(
+    (part: ChatImagePart): Promise<string | null> => {
+      if (!fileStore) return Promise.resolve(null);
+      const cached = imageCacheRef.current.get(part.src);
+      if (cached) return cached;
+      const pending = fileStore
+        .getFile(part.src)
+        .then((blob) => {
+          if (part.mime?.startsWith("image/") && blob.type && !blob.type.startsWith("image/")) {
+            imageCacheRef.current.delete(part.src);
+            return null;
+          }
+          const url = URL.createObjectURL(blob);
+          imageUrlsRef.current.push(url);
+          return url;
+        })
+        .catch(() => {
+          imageCacheRef.current.delete(part.src);
+          return null;
+        });
+      imageCacheRef.current.set(part.src, pending);
+      return pending;
+    },
+    [fileStore],
+  );
+
+  // Auto-grow composer textarea smoothly up to 112px as the user types or dictates.
+  useEffect(() => {
+    const el = composerInputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
+  }, [state.prompt]);
   const batcherRef = useRef(new SpeechBatcher());
   const trackerRef = useRef(new VoiceReplyTracker());
   const dictationIdRef = useRef<string | null>(null);
@@ -995,6 +1047,24 @@ const SessionDetail = observer(function SessionDetail({
     if (isRunning && canOperate && session.can_cancel) onCancel();
   };
 
+  const hasClearableDraft = Boolean(
+    state.startingDictation ||
+      state.listening ||
+      state.transcribing ||
+      draftText ||
+      pendingAttachments.length > 0,
+  );
+  const canSendNow = Boolean(
+    canOperate &&
+      session.can_prompt &&
+      !state.startingDictation &&
+      !state.transcribing &&
+      !state.sending &&
+      !uploadingAttachments &&
+      (draftText || readyAttachments.length > 0 || (useDesktopStt && state.listening)),
+  );
+  const canAttach = Boolean(canOperate && session.can_prompt && fileStore);
+
   return (
     <div className="session-screen">
       {/* Compact session header */}
@@ -1009,7 +1079,7 @@ const SessionDetail = observer(function SessionDetail({
         <span className={`pill ${status}`}>{status}</span>
       </div>
 
-      {/* Upper half: pending permissions + shared @misli/chat-ui transcript */}
+      {/* Transcript area with inline images */}
       <div className="session-feed">
         {permissions.map((perm) => (
           <PermissionCard
@@ -1033,23 +1103,19 @@ const SessionDetail = observer(function SessionDetail({
           isRunning={isRunning}
           compact={true}
           showComposer={false}
+          resolveImageUrl={fileStore ? resolveImageUrl : undefined}
+          onImageClick={(src, part) =>
+            phoneActions.openLightbox(state, { src, alt: part.alt || "Attachment" })
+          }
           emptyText={
             session.has_history && (!chatLink || !chatLink.synced)
               ? "Loading history…"
               : "No reply yet."
           }
         />
-
-        {fileStore && chatLink && chatLink.attachments.length > 0 && (
-          <div className="attach-strip">
-            {chatLink.attachments.map((ref) => (
-              <LazyBlobImage key={ref.path} mediaRef={ref} fileStore={fileStore} />
-            ))}
-          </div>
-        )}
       </div>
 
-      {/* Bottom dock: attachments + prompt line edit + big Cancel/Send + call controls */}
+      {/* Unified bottom dock: status + staged attachments + attach tray + composer pill + voice bar */}
       <div className="session-dock">
         <input
           ref={galleryInputRef}
@@ -1076,11 +1142,59 @@ const SessionDetail = observer(function SessionDetail({
           }}
         />
 
+        {(state.startingDictation ||
+          state.listening ||
+          state.transcribing ||
+          state.sending ||
+          uploadingAttachments ||
+          state.interruptWords.length > 0 ||
+          state.voiceError ||
+          attachError) && (
+          <div className="row between" style={{ padding: "0 4px" }}>
+            {state.sending ? (
+              <span className="muted">Sending…</span>
+            ) : state.transcribing ? (
+              <span className="muted">Transcribing…</span>
+            ) : uploadingAttachments ? (
+              <span className="muted">Uploading image…</span>
+            ) : state.startingDictation ? (
+              <span className="muted">Starting mic…</span>
+            ) : (
+              state.listening && (
+                <span className="muted">
+                  <span className="recording-dot" />
+                  {useDesktopStt ? "Listening (Parakeet)…" : "Listening…"}
+                </span>
+              )
+            )}
+            {state.interruptWords.length > 0 && (
+              <span className="muted">
+                Interrupt ({state.interruptWords.length} words)
+              </span>
+            )}
+            {(state.voiceError || attachError) && (
+              <span className="muted" style={{ color: "var(--red)" }}>
+                {state.voiceError || attachError}
+              </span>
+            )}
+          </div>
+        )}
+
+        {state.partial && <div className="partial-pill">{state.partial}</div>}
+
         {pendingAttachments.length > 0 && (
           <div className="attach-strip">
             {pendingAttachments.map((att) => (
               <div key={att.id} className="attach-thumb">
-                <img src={att.previewUrl} alt={att.name} />
+                <button
+                  type="button"
+                  className="attach-preview-btn"
+                  onClick={() =>
+                    phoneActions.openLightbox(state, { src: att.previewUrl, alt: att.name })
+                  }
+                >
+                  <img src={att.previewUrl} alt={att.name} />
+                </button>
                 {att.uploading && <span className="attach-badge">…</span>}
                 {att.error && (
                   <span className="attach-badge error" title={att.error}>
@@ -1099,197 +1213,162 @@ const SessionDetail = observer(function SessionDetail({
             ))}
           </div>
         )}
-        {attachError && (
-          <div className="muted" style={{ color: "var(--red)" }}>
-            {attachError}
-          </div>
-        )}
-        {(state.startingDictation ||
-          state.listening ||
-          state.transcribing ||
-          state.sending ||
-          state.interruptWords.length > 0 ||
-          state.voiceError) && (
-          <div className="row between">
-            {state.sending ? (
-              <span className="muted">Sending…</span>
-            ) : state.transcribing ? (
-              <span className="muted">Transcribing…</span>
-            ) : state.startingDictation ? (
-              <span className="muted">Starting mic…</span>
-            ) : (
-              state.listening && (
-                <span className="muted">
-                  <span className="recording-dot" />
-                  {useDesktopStt ? "Listening (Parakeet)…" : "Listening…"}
-                </span>
-              )
-            )}
-            {state.interruptWords.length > 0 && (
-              <span className="muted">
-                Interrupt context ({state.interruptWords.length} words)
-              </span>
-            )}
-            {state.voiceError && (
-              <span className="muted" style={{ color: "var(--red)" }}>
-                {state.voiceError}
-              </span>
-            )}
+
+        {state.showAttachTray && (
+          <div className="attach-tray">
+            <button
+              type="button"
+              className="attach-option"
+              disabled={!canAttach}
+              onClick={() => {
+                phoneActions.setShowAttachTray(state, false);
+                galleryInputRef.current?.click();
+              }}
+            >
+              <GalleryIcon />
+              <span>Gallery</span>
+            </button>
+            <button
+              type="button"
+              className="attach-option"
+              disabled={!canAttach}
+              onClick={() => {
+                phoneActions.setShowAttachTray(state, false);
+                cameraInputRef.current?.click();
+              }}
+            >
+              <CameraIcon />
+              <span>Camera</span>
+            </button>
+            <button
+              type="button"
+              className="attach-option"
+              disabled={!canAttach}
+              onClick={() => {
+                phoneActions.setShowAttachTray(state, false);
+                void handlePasteButton();
+              }}
+            >
+              <PasteIcon />
+              <span>Paste</span>
+            </button>
           </div>
         )}
 
-        {state.partial && (
-          <div
-            className="muted"
-            style={{
-              padding: "6px 10px",
-              borderRadius: 8,
-              background: "var(--surface)",
-              border: "1px dashed var(--border)",
-              color: "var(--text)",
-              fontSize: 14,
+        {/* Unified pill composer */}
+        <div className="composer-pill">
+          <button
+            type="button"
+            className={`composer-circle attach-toggle ${state.showAttachTray ? "open" : ""}`}
+            aria-label="Attach image"
+            disabled={!canAttach}
+            onClick={() => phoneActions.setShowAttachTray(state, !state.showAttachTray)}
+          >
+            <PlusIcon />
+          </button>
+
+          <textarea
+            ref={composerInputRef}
+            className="composer-input"
+            rows={1}
+            placeholder={
+              !session.can_prompt
+                ? "Session is read-only"
+                : state.transcribing
+                  ? "Transcribing…"
+                  : state.listening
+                    ? useDesktopStt
+                      ? "Listening… tap ↑ to send"
+                      : "Listening…"
+                    : "Message…"
+            }
+            disabled={!session.can_prompt || state.transcribing || state.sending}
+            value={state.prompt}
+            onPaste={handlePasteImages}
+            onFocus={() => {
+              if (state.showAttachTray) phoneActions.setShowAttachTray(state, false);
             }}
-          >
-            {state.partial}
-          </div>
-        )}
+            onChange={(e) => phoneActions.setPrompt(state, e.target.value)}
+          />
 
-        <div className="row" style={{ gap: 6 }}>
+          {hasClearableDraft && (
+            <button
+              type="button"
+              className="composer-circle clear-btn"
+              aria-label="Clear draft"
+              onClick={handleCancelDraft}
+            >
+              ×
+            </button>
+          )}
+
           <button
             type="button"
-            className="chip"
-            disabled={!canOperate || !session.can_prompt || !fileStore}
-            onClick={() => galleryInputRef.current?.click()}
-          >
-            Gallery
-          </button>
-          <button
-            type="button"
-            className="chip"
-            disabled={!canOperate || !session.can_prompt || !fileStore}
-            onClick={() => cameraInputRef.current?.click()}
-          >
-            Camera
-          </button>
-          <button
-            type="button"
-            className="chip"
-            disabled={!canOperate || !session.can_prompt || !fileStore}
-            onClick={() => void handlePasteButton()}
-          >
-            Paste
-          </button>
-        </div>
-
-        <textarea
-          rows={2}
-          placeholder={
-            !session.can_prompt
-              ? "Session is read-only"
-              : state.transcribing
-                ? "Transcribing…"
-                : state.listening
-                  ? useDesktopStt
-                    ? "Listening… tap Send to submit or Pause to review"
-                    : "Listening…"
-                  : "Prompt… (or paste image)"
-          }
-          disabled={!session.can_prompt || state.transcribing || state.sending}
-          value={state.prompt}
-          onPaste={handlePasteImages}
-          onChange={(e) => phoneActions.setPrompt(state, e.target.value)}
-        />
-
-        {/* Way-big Cancel / Send */}
-        <div className="big-actions">
-          <button
-            className="big-btn"
-            disabled={
-              !state.startingDictation &&
-              !state.listening &&
-              !state.transcribing &&
-              !draftText &&
-              pendingAttachments.length === 0
-            }
-            onClick={handleCancelDraft}
-          >
-            Cancel
-          </button>
-          <button
-            className="big-btn primary"
-            disabled={
-              !canOperate ||
-              !session.can_prompt ||
-              state.startingDictation ||
-              state.transcribing ||
-              state.sending ||
-              uploadingAttachments ||
-              (!draftText &&
-                readyAttachments.length === 0 &&
-                !(useDesktopStt && state.listening))
-            }
+            className="composer-circle send-btn"
+            aria-label="Send"
+            disabled={!canSendNow}
             onClick={() => void handleSend()}
           >
-            {state.sending
-              ? "Sending…"
-              : state.transcribing
-                ? "Transcribing…"
-                : uploadingAttachments
-                  ? "Uploading…"
-                  : "Send"}
+            <SendIcon />
           </button>
         </div>
 
-        {/* Call controls: Speak / Pause + Stop */}
-        <div className={`call-controls ${isRunning || state.speaking ? "" : "single"}`}>
-          {state.listening ? (
-            <button
-              className="call-btn warn"
-              disabled={state.transcribing || state.sending}
-              onClick={() => void handlePauseListening()}
-            >
-              {state.transcribing ? "Transcribing…" : "Pause"}
-            </button>
-          ) : (
-            <button
-              className="call-btn approve"
-              disabled={
-                !canOperate ||
-                !session.can_prompt ||
-                state.startingDictation ||
-                state.transcribing ||
-                state.sending
-              }
-              onClick={() => void handleSpeak()}
-            >
-              {state.startingDictation ? "Starting…" : "Speak"}
-            </button>
+        {/* Single compact voice + audio routing row */}
+        <div className="voice-bar">
+          {native && (
+            <CallAudioControls
+              state={state}
+              onToggleAutoSpeak={() => {
+                const next = !state.autoSpeak;
+                phoneActions.setAutoSpeak(state, next);
+                if (!next) {
+                  stopSpeaking()?.catch(() => {});
+                  trackerRef.current.reset();
+                  phoneActions.setSpeaking(state, false);
+                }
+              }}
+            />
           )}
-          {(isRunning || state.speaking) && (
-            <button
-              className="call-btn warn"
-              disabled={(!canOperate || !session.can_cancel) && !state.speaking}
-              onClick={handleStop}
-            >
-              Stop
-            </button>
-          )}
-        </div>
 
-        {native && (
-          <CallAudioBar
-            state={state}
-            onToggleAutoSpeak={() => {
-              const next = !state.autoSpeak;
-              phoneActions.setAutoSpeak(state, next);
-              if (!next) {
-                stopSpeaking()?.catch(() => {});
-                trackerRef.current.reset();
-                phoneActions.setSpeaking(state, false);
-              }
-            }}
-          />
-        )}
+          <div className="voice-actions">
+            {state.listening ? (
+              <button
+                type="button"
+                className="voice-pill warn"
+                disabled={state.transcribing || state.sending}
+                onClick={() => void handlePauseListening()}
+              >
+                {state.transcribing ? "Transcribing…" : "Pause"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="voice-pill approve"
+                disabled={
+                  !canOperate ||
+                  !session.can_prompt ||
+                  state.startingDictation ||
+                  state.transcribing ||
+                  state.sending
+                }
+                onClick={() => void handleSpeak()}
+              >
+                <MicIcon />
+                <span>{state.startingDictation ? "Starting…" : "Speak"}</span>
+              </button>
+            )}
+            {(isRunning || state.speaking) && (
+              <button
+                type="button"
+                className="voice-pill stop"
+                disabled={(!canOperate || !session.can_cancel) && !state.speaking}
+                onClick={handleStop}
+              >
+                Stop
+              </button>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -1608,7 +1687,11 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
 
   const inSession = Boolean(selectedSession && !state.showSettings);
   const canGoBack =
-    (state.showSettings && state.paired) || state.showNewChat || Boolean(state.selectedSessionId);
+    Boolean(state.lightboxImage) ||
+    state.showAttachTray ||
+    (state.showSettings && state.paired) ||
+    state.showNewChat ||
+    Boolean(state.selectedSessionId);
 
   // Sync Android system back handling with in-app navigation depth.
   useEffect(() => {
@@ -1616,20 +1699,59 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   }, [canGoBack]);
 
   useEffect(() => {
-    const handle = onBackButton(() => {
-      if (state.showSettings && state.paired) {
+    const popNavigation = () => {
+      if (state.lightboxImage) {
+        phoneActions.closeLightbox(state);
+      } else if (state.showAttachTray) {
+        phoneActions.setShowAttachTray(state, false);
+      } else if (state.showSettings && state.paired) {
         phoneActions.setShowSettings(state, false);
       } else if (state.showNewChat) {
         phoneActions.setShowNewChat(state, false);
       } else if (state.selectedSessionId) {
         phoneActions.selectSession(state, null);
       }
-    });
-    return () => void handle?.remove();
+    };
+    const handle = onBackButton(popNavigation);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && (state.lightboxImage || state.showAttachTray)) {
+        popNavigation();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      void handle?.remove();
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [state]);
 
   return (
     <main className={`app-shell ${inSession ? "in-session" : ""}`}>
+      {state.lightboxImage && (
+        <div
+          className="lightbox"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => phoneActions.closeLightbox(state)}
+        >
+          <button
+            type="button"
+            className="lightbox-close"
+            aria-label="Close image"
+            onClick={(e) => {
+              e.stopPropagation();
+              phoneActions.closeLightbox(state);
+            }}
+          >
+            ×
+          </button>
+          <img
+            src={state.lightboxImage.src}
+            alt={state.lightboxImage.alt || "Preview"}
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
+      )}
       {state.showSettings ? (
         <SettingsView
           state={state}

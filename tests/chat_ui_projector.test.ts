@@ -92,11 +92,18 @@ test("projectTrajectoryMessages orders runs/seq, pairs tool results, renders med
   const projected = projectTrajectoryMessages(store);
   assert.equal(projected.length, 2);
 
-  // User message includes text + stubbed media chip.
+  // User message includes text + inline image part.
   assert.equal(projected[0].role, "user");
   assert.deepEqual(projected[0].parts, [
     { type: "text", text: "Check screenshot" },
-    { type: "text", text: "[image/png 1280×720: ab/abc.png]" },
+    {
+      type: "image",
+      src: "ab/abc.png",
+      mime: "image/png",
+      alt: "ab/abc.png",
+      width: 1280,
+      height: 720,
+    },
   ]);
 
   // Assistant message groups reasoning, paired tool-call/result, and streaming text.

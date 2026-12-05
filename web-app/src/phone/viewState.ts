@@ -18,6 +18,10 @@ import { loadPairing } from "./session";
 export { AgentSessionVS, AgentSettingsVS, PermissionRequestVS };
 export type { MusicMode };
 export type SttMode = "desktop" | "local";
+export interface LightboxImage {
+  src: string;
+  alt?: string;
+}
 
 function loadMusicMode(): MusicMode {
   const raw = localStorage.getItem("musicMode");
@@ -40,6 +44,8 @@ export class PhoneAppViewState {
   linkStatus: LinkStatus = "offline";
   showSettings: boolean;
   showNewChat = false;
+  showAttachTray = false;
+  lightboxImage: LightboxImage | null = null;
   selectedSessionId: string | null = null;
   lines: string[] = [];
 
@@ -78,6 +84,8 @@ export class PhoneAppViewState {
       linkStatus: observable,
       showSettings: observable,
       showNewChat: observable,
+      showAttachTray: observable,
+      lightboxImage: observable.ref,
       selectedSessionId: observable,
       lines: observable,
       prompt: observable,

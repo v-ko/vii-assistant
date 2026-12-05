@@ -1,5 +1,10 @@
 // Shared transcript wrapper over @misli/chat-ui's ChatThread.
-import { type ChatMessage, ChatThread } from "@misli/chat-ui";
+import {
+  type ChatImagePart,
+  type ChatMessage,
+  ChatThread,
+  type ImageUrlResolver,
+} from "@misli/chat-ui";
 import "@misli/chat-ui/styles.css";
 import type { ReactNode } from "react";
 
@@ -13,6 +18,8 @@ export interface ChatTranscriptProps {
   composerPlaceholder?: string;
   emptyText?: string;
   beforeComposer?: ReactNode;
+  resolveImageUrl?: ImageUrlResolver;
+  onImageClick?: (resolvedSrc: string, part: ChatImagePart) => void;
   onSend?: (text: string) => Promise<void> | void;
   onCancel?: () => Promise<void> | void;
 }
@@ -27,6 +34,8 @@ export function ChatTranscript({
   composerPlaceholder,
   emptyText = "No messages yet.",
   beforeComposer,
+  resolveImageUrl,
+  onImageClick,
   onSend,
   onCancel,
 }: ChatTranscriptProps) {
@@ -43,6 +52,8 @@ export function ChatTranscript({
       composerPlaceholder={composerPlaceholder}
       emptyText={emptyText}
       beforeComposer={beforeComposer}
+      resolveImageUrl={resolveImageUrl}
+      onImageClick={onImageClick}
       onSend={onSend}
       onCancel={onCancel}
     />

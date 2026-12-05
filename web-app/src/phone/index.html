@@ -108,7 +108,7 @@
         min-height: 0;
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 6px;
       }
       .session-header {
         flex-shrink: 0;
@@ -116,6 +116,8 @@
         align-items: center;
         justify-content: space-between;
         gap: 8px;
+        padding-bottom: 8px;
+        border-bottom: 1px solid var(--border);
       }
       .session-feed {
         flex: 1;
@@ -123,98 +125,175 @@
         overflow-y: auto;
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 8px;
         padding-right: 2px;
-      }
-      .reply-card {
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        margin-bottom: 0;
-      }
-      .reply {
-        white-space: pre-wrap;
-        word-break: break-word;
-        font-size: 16px;
-        line-height: 1.45;
       }
       .session-dock {
         flex-shrink: 0;
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 8px;
         padding-top: 8px;
         border-top: 1px solid var(--border);
       }
-      .big-actions {
+      .partial-pill {
+        padding: 7px 12px;
+        border-radius: 12px;
+        background: var(--surface);
+        border: 1px dashed var(--border);
+        color: var(--text);
+        font-size: 14px;
+        line-height: 1.4;
+      }
+      /* Expandable attach tray */
+      .attach-tray {
         display: grid;
-        grid-template-columns: 1fr 1.5fr;
-        gap: 10px;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
       }
-      .big-btn {
-        min-height: 64px;
-        font-size: 18px;
-        border-radius: 16px;
-      }
-      .call-controls {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 10px;
-      }
-      .call-btn {
-        min-height: 54px;
-        font-size: 17px;
-        border-radius: 16px;
-      }
-      .call-controls.single {
-        grid-template-columns: 1fr;
-      }
-      .call-icon-bar {
+      .attach-option {
         display: flex;
-        justify-content: center;
-        align-items: flex-start;
-        gap: 18px;
-        padding-top: 4px;
-      }
-      .icon-action {
-        display: flex;
-        flex-direction: column;
         align-items: center;
-        gap: 4px;
-        background: transparent;
-        border: none;
-        padding: 0;
-        color: var(--muted);
-        font-size: 11px;
-        font-weight: 500;
-        min-width: 58px;
+        justify-content: center;
+        gap: 7px;
+        padding: 10px 8px;
+        border-radius: 14px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        color: var(--text);
+        font-size: 13.5px;
+        font-weight: 600;
       }
-      .icon-action .circle {
-        width: 52px;
-        height: 52px;
+      /* Unified ChatGPT/Telegram-style pill composer */
+      .composer-pill {
+        display: flex;
+        align-items: flex-end;
+        gap: 6px;
+        padding: 5px 6px;
+        border-radius: 24px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        transition: border-color 140ms ease;
+      }
+      .composer-pill:focus-within {
+        border-color: var(--accent);
+      }
+      textarea.composer-input {
+        flex: 1;
+        min-width: 0;
+        min-height: 36px;
+        max-height: 112px;
+        padding: 7px 4px;
+        border: none;
+        border-radius: 0;
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        font-size: 15.5px;
+        line-height: 1.4;
+        resize: none;
+        outline: none;
+        overflow-y: auto;
+      }
+      .composer-circle {
+        width: 36px;
+        height: 36px;
+        flex-shrink: 0;
+        border-radius: 50%;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        transition: background 120ms ease, color 120ms ease, transform 150ms ease;
+      }
+      .composer-circle.attach-toggle {
+        background: var(--surface-2);
+        color: var(--text);
+      }
+      .composer-circle.attach-toggle.open {
+        transform: rotate(45deg);
+        background: var(--accent);
+        color: #fff;
+      }
+      .composer-circle.clear-btn {
+        font-size: 20px;
+        font-weight: 500;
+        line-height: 1;
+      }
+      .composer-circle.send-btn {
+        background: var(--accent);
+        color: #fff;
+      }
+      .composer-circle.send-btn:disabled {
+        background: var(--surface-2);
+        color: var(--muted);
+        opacity: 0.55;
+      }
+      /* Single ergonomic voice + audio routing row */
+      .voice-bar {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .voice-audio-group {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .round-toggle {
+        width: 42px;
+        height: 42px;
+        padding: 0;
         border-radius: 50%;
         display: flex;
         align-items: center;
         justify-content: center;
         background: var(--surface-2);
         border: 1px solid var(--border);
-        color: var(--text);
-        transition: background 120ms ease, border-color 120ms ease;
+        color: var(--muted);
+        transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
       }
-      .icon-action.chosen {
-        color: var(--text);
+      .round-toggle svg {
+        width: 19px;
+        height: 19px;
       }
-      .icon-action.chosen .circle {
+      .round-toggle.chosen {
         background: var(--accent);
         border-color: var(--accent);
         color: #fff;
       }
+      .voice-actions {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        gap: 8px;
+      }
+      .voice-pill {
+        flex: 1;
+        height: 44px;
+        padding: 0 16px;
+        border-radius: 22px;
+        font-size: 15.5px;
+        font-weight: 600;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+      }
+      .voice-pill.stop {
+        flex: 0 0 auto;
+        background: #7a2323;
+        border-color: var(--red);
+        color: #fff;
+      }
       @media (max-height: 520px) {
         .session-dock { gap: 6px; padding-top: 6px; }
-        .big-btn { min-height: 46px; font-size: 16px; }
-        .call-btn { min-height: 42px; font-size: 15px; }
-        .icon-action .circle { width: 42px; height: 42px; }
-        textarea { min-height: 44px; }
+        .voice-pill { height: 38px; font-size: 14.5px; }
+        .round-toggle { width: 38px; height: 38px; }
       }
       pre.log {
         font-size: 12px; color: var(--muted); max-height: 180px; overflow: auto;
@@ -222,32 +301,57 @@
       }
       video { width: 100%; border-radius: 10px; margin-top: 8px; }
       .attach-strip {
-        display: flex; gap: 8px; overflow-x: auto; padding: 2px 0;
+        display: flex; gap: 8px; overflow-x: auto; padding: 2px 2px;
       }
       .attach-thumb {
-        position: relative; width: 64px; height: 64px; flex-shrink: 0;
-        border-radius: 10px; overflow: hidden; border: 1px solid var(--border);
+        position: relative; width: 60px; height: 60px; flex-shrink: 0;
+        border-radius: 12px; overflow: hidden; border: 1px solid var(--border);
         background: var(--surface); display: flex; align-items: center; justify-content: center;
+      }
+      .attach-preview-btn {
+        width: 100%; height: 100%; padding: 0; margin: 0; border: none; background: transparent;
       }
       .attach-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
       .attach-remove {
-        position: absolute; top: 2px; right: 2px; width: 20px; height: 20px;
+        position: absolute; top: 3px; right: 3px; width: 20px; height: 20px;
         border-radius: 50%; border: none; padding: 0; font-size: 13px; line-height: 1;
-        background: rgba(0, 0, 0, 0.72); color: #fff;
+        background: rgba(0, 0, 0, 0.76); color: #fff;
+        display: flex; align-items: center; justify-content: center;
       }
       .attach-badge {
-        position: absolute; bottom: 2px; left: 2px; font-size: 11px; padding: 1px 5px;
-        border-radius: 6px; background: rgba(0, 0, 0, 0.75); color: #fff;
+        position: absolute; bottom: 3px; left: 3px; font-size: 11px; padding: 1px 5px;
+        border-radius: 6px; background: rgba(0, 0, 0, 0.78); color: #fff;
       }
       .attach-badge.error { background: var(--red); }
       .lightbox {
         position: fixed; inset: 0; z-index: 1000;
-        background: rgba(0, 0, 0, 0.9);
+        background: rgba(5, 7, 10, 0.94);
+        backdrop-filter: blur(8px);
         display: flex; align-items: center; justify-content: center;
-        padding: 16px;
+        padding: calc(16px + var(--safe-area-inset-top, env(safe-area-inset-top, 0px)))
+          14px
+          calc(16px + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
       }
       .lightbox img {
-        max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px;
+        max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 10px;
+      }
+      .lightbox-close {
+        position: fixed;
+        top: calc(12px + var(--safe-area-inset-top, env(safe-area-inset-top, 0px)));
+        right: 14px;
+        width: 38px;
+        height: 38px;
+        border-radius: 50%;
+        padding: 0;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        background: rgba(255, 255, 255, 0.14);
+        color: #fff;
+        font-size: 22px;
+        font-weight: 500;
+        line-height: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
       }
     </style>
   </head>

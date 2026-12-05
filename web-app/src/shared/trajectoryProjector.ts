@@ -55,7 +55,18 @@ function sortItems(items: TimelineItem[]): TimelineItem[] {
 
 function pushMessageAttachments(parts: ChatPart[], attachments: MediaRef[]): void {
   for (const ref of attachments) {
-    parts.push({ type: "text", text: formatMediaChip(ref) });
+    if (ref.path && ref.mime?.startsWith("image/")) {
+      parts.push({
+        type: "image",
+        src: ref.path,
+        mime: ref.mime,
+        alt: ref.path,
+        ...(typeof ref.width === "number" ? { width: ref.width } : {}),
+        ...(typeof ref.height === "number" ? { height: ref.height } : {}),
+      });
+    } else {
+      parts.push({ type: "text", text: formatMediaChip(ref) });
+    }
   }
 }
 
