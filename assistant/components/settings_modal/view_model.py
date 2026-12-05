@@ -17,6 +17,7 @@ from assistant.actions.phone import (
     remove_phone,
     set_fcm_service_account,
     set_phone_account,
+    set_phone_auto_listen,
     set_phone_listening,
     start_pairing,
 )
@@ -182,6 +183,10 @@ class SettingsModalViewModel(QObject):
     @Slot(str, str, str)
     def setPhoneAccount(self, service: str, account: str, password: str) -> None:
         set_phone_account(service, account, password)
+
+    @Slot(bool)
+    def setPhoneAutoListen(self, enabled: bool) -> None:
+        set_phone_auto_listen(enabled)
 
     @Slot()
     def startPhonePairing(self) -> None:

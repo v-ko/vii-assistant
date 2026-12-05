@@ -116,6 +116,16 @@ def set_fcm_service_account(path: str) -> None:
     vii.update_config(cfg)
 
 
+@action("phone.set_auto_listen")
+def set_phone_auto_listen(enabled: bool) -> None:
+    flag = bool(enabled)
+    cfg = vii.get_config()
+    if bool(cfg.phone.get("auto_listen", False)) == flag:
+        return
+    cfg.phone = {**cfg.phone, "auto_listen": flag}
+    vii.update_config(cfg)
+
+
 @action("phone.password_changed", issuer="service")
 def password_changed() -> None:
     cfg = vii.get_config()

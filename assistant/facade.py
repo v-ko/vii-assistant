@@ -78,9 +78,14 @@ class Facade:
             selected_model=config_data.get("selected_model", ""),
             max_new_tokens=int(config_data.get("max_new_tokens", 4096)),
             transcription=config_data.get("transcription", {"input_device": ""}),
-            phone=config_data.get(
-                "phone", {"service": "", "account": "", "password": "", "device": None}
-            ),
+            phone={
+                "service": "",
+                "account": "",
+                "password": "",
+                "device": None,
+                "auto_listen": False,
+                **(config_data.get("phone") or {}),
+            },
             agent_defaults=config_data.get("agent_defaults", {}),
             inference_server_url=inference_url,
         )

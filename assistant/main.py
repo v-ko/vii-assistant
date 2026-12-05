@@ -114,6 +114,30 @@ def main(command, measure_command_send_time):
         parent=qt_app,
     )
 
+    phone_cfg = vii.get_config().phone
+    if (
+        phone_cfg.get("auto_listen")
+        and phone_cfg.get("service")
+        and phone_cfg.get("account")
+    ):
+        import asyncio
+
+        import sivkit
+
+        from assistant.actions.phone import set_phone_listening
+
+        async def _auto_start_phone_listener() -> None:
+            for _ in range(100):
+                if desktop_server.server is not None and desktop_server.server.started:
+                    break
+                await asyncio.sleep(0.05)
+            if desktop_server.server is not None and desktop_server.server.started:
+                set_phone_listening(True)
+
+        sivkit.call_delayed(
+            lambda: asyncio.ensure_future(_auto_start_phone_listener()), 0
+        )
+
     if command:
         from assistant.actions.terminal import toggle_terminal
         from assistant.procedures.recording import toggle_recording

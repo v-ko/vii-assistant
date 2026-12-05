@@ -15,7 +15,13 @@ class ViiConfig(Entity):
     # (publicKey, name, pairedAt, lastSeen), or None. new_password is set after a removal, until the
     # page reports that the server uses it.
     phone: dict = attrs.Factory(
-        lambda: {"service": "", "account": "", "password": "", "device": None}
+        lambda: {
+            "service": "",
+            "account": "",
+            "password": "",
+            "device": None,
+            "auto_listen": False,
+        }
     )
     # Remembered default backend/provider/model/effort/workspace for new agent chats
     # (shared between desktop /sessions/ and the phone app via synced AgentSettings).

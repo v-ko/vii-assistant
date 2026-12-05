@@ -236,6 +236,13 @@ Popup {
                         }
                     }
 
+                    CheckBox {
+                        id: autoListenCheck
+                        text: "Auto-listen for calls on startup"
+                        checked: !!settingsModalVM.phoneAccount.auto_listen
+                        onToggled: settingsModalVM.setPhoneAutoListen(checked)
+                    }
+
                     Label {
                         readonly property var device: settingsModalVM.phoneAccount.device
                         text: (device ? "Paired phone: " + device.name
