@@ -13,6 +13,7 @@ from starlette.testclient import TestClient
 
 from assistant.agents.backend import BackendCapabilities, SessionInfo
 from assistant.agents.service import AgentSessionService, session_entity_id
+from assistant.agents.t3_backend import T3Backend
 from assistant.facade import vii
 from assistant.server import routes
 from assistant.server.desktop_server import _LoopbackHostMiddleware
@@ -161,3 +162,24 @@ def test_blobs_ws_and_attachment_prompt_workflow(
         assert backend.prompts[0][0] == "th-1"
         assert backend.prompts[0][1] == ""
         assert backend.prompts[0][2] and backend.prompts[0][2][0]["path"] == rel_path
+
+
+@pytest.mark.asyncio
+async def test_t3_backend_fetch_attachment_reads_local_userdata_and_blocks_traversal(
+    tmp_path: Path,
+) -> None:
+    att_dir = tmp_path / "userdata" / "attachments"
+    att_dir.mkdir(parents=True)
+    img_bytes = b"\xff\xd8\xff\xe0fake-jpeg"
+    (att_dir / "thread-1-att-2.jpg").write_bytes(img_bytes)
+
+    t3 = T3Backend(AgentSessionService(), t3_home=tmp_path)
+    data, mime = await t3.fetch_attachment("thread-1-att-2")
+    assert data == img_bytes
+    assert mime == "image/jpeg"
+
+    with pytest.raises(ValueError):
+        await t3.fetch_attachment("../secret")
+
+    with pytest.raises(FileNotFoundError):
+        await t3.fetch_attachment("missing-id")

@@ -456,14 +456,20 @@ function LazyBlobImage({
 }) {
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
     let active = true;
     let objectUrl: string | null = null;
     setFailed(false);
+    setExpanded(false);
     fileStore.getFile(mediaRef.path).then(
       (blob) => {
         if (!active) return;
+        if (mediaRef.mime.startsWith("image/") && blob.type && !blob.type.startsWith("image/")) {
+          setFailed(true);
+          return;
+        }
         objectUrl = URL.createObjectURL(blob);
         setSrc(objectUrl);
       },
@@ -475,16 +481,28 @@ function LazyBlobImage({
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [fileStore, mediaRef.path]);
+  }, [fileStore, mediaRef.path, mediaRef.mime]);
 
   if (failed) return null;
   if (!src) {
     return <div className="attach-thumb loading muted">…</div>;
   }
   return (
-    <a href={src} target="_blank" rel="noopener noreferrer" className="attach-thumb">
-      <img src={src} alt={mediaRef.path} />
-    </a>
+    <>
+      <button
+        type="button"
+        className="attach-thumb"
+        style={{ padding: 0 }}
+        onClick={() => setExpanded(true)}
+      >
+        <img src={src} alt={mediaRef.path} onError={() => setFailed(true)} />
+      </button>
+      {expanded && (
+        <div className="lightbox" onClick={() => setExpanded(false)}>
+          <img src={src} alt={mediaRef.path} />
+        </div>
+      )}
+    </>
   );
 }
 
@@ -1302,7 +1320,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
     const initLocal = async () => {
       if (typeof caches !== "undefined") {
         try {
-          const cacheStore = new CacheFileStoreAdapter("phone", "vii-blobs");
+          const cacheStore = new CacheFileStoreAdapter("phone", "vii-blobs-v2");
           await cacheStore.init();
           if (active) localCacheRef.current = cacheStore;
           return;

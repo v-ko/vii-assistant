@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import mimetypes
+import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 from sivkit.storage.base_store import Store
@@ -28,6 +28,7 @@ from assistant.agents.t3_connection import (
     T3RpcError,
     T3ServerEndpoint,
     T3TokenProvider,
+    default_t3_home,
     find_local_t3_server,
 )
 from assistant.agents.t3_mapper import (
@@ -43,6 +44,7 @@ from assistant.model.trajectory import Message
 log = logging.getLogger(__name__)
 
 ThreadFilter = Callable[[dict[str, Any]], bool]
+_SAFE_ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 @dataclass
@@ -841,22 +843,31 @@ class T3Backend:
         }
 
     async def fetch_attachment(self, attachment_id: str) -> tuple[bytes, str]:
-        if self._endpoint is None:
-            raise ConnectionError("vii is not connected to the local T3 Code server")
-        safe_id = quote(attachment_id, safe="")
-        token = await asyncio.to_thread(
-            self._token_provider.get_token, self._endpoint.origin, force_refresh=False
-        )
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.get(
-                f"{self._endpoint.origin}/attachments/{safe_id}",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            resp.raise_for_status()
-            mime = resp.headers.get("content-type", "application/octet-stream").split(
-                ";", 1
-            )[0]
-            return resp.content, mime
+        if (
+            not attachment_id
+            or ".." in attachment_id
+            or not _SAFE_ATTACHMENT_ID_RE.fullmatch(attachment_id)
+        ):
+            raise ValueError(f"Invalid attachment id: {attachment_id!r}")
+        attachments_dir = (
+            (self._t3_home or default_t3_home()) / "userdata" / "attachments"
+        ).resolve()
+        candidate: Path | None = None
+        if attachments_dir.is_dir():
+            direct = (attachments_dir / attachment_id).resolve()
+            if direct.parent == attachments_dir and direct.is_file():
+                candidate = direct
+            else:
+                for match in sorted(attachments_dir.glob(f"{attachment_id}.*")):
+                    resolved = match.resolve()
+                    if resolved.parent == attachments_dir and resolved.is_file():
+                        candidate = resolved
+                        break
+        if candidate is None:
+            raise FileNotFoundError(f"T3 attachment not found: {attachment_id}")
+        data = await asyncio.to_thread(candidate.read_bytes)
+        mime = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+        return data, mime
 
     async def send_prompt(
         self,
