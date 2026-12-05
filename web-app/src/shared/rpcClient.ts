@@ -1,4 +1,8 @@
 // Thin JSON-RPC client over an RTCDataChannel (phone) or local WebSocket (desktop).
+import {
+  createDataChannelTextDeframer,
+  createDataChannelTextSender,
+} from "sivkit/storage/sync/SyncTransport";
 import type { MediaRef } from "./trajectory";
 
 export const WS_AUTH_SUBPROTOCOL = "vii-token";
@@ -23,16 +27,27 @@ export interface RpcTransport {
 }
 
 export function dataChannelRpcTransport(channel: RTCDataChannel): RpcTransport {
+  const sender = createDataChannelTextSender(channel);
+  let messageCb: ((text: string) => void) | null = null;
+  const deframer = createDataChannelTextDeframer((text) => messageCb?.(text));
+  channel.addEventListener("message", (event) => {
+    deframer.push(typeof event.data === "string" ? event.data : String(event.data));
+  });
+  channel.addEventListener("close", () => {
+    sender.dispose();
+    deframer.clear();
+  });
   return {
     isOpen: () => channel.readyState === "open",
-    send: (text) => channel.send(text),
+    send: (text) => sender.send(text),
     onOpen: (cb) => channel.addEventListener("open", cb),
-    onMessage: (cb) =>
-      channel.addEventListener("message", (event) => {
-        cb(typeof event.data === "string" ? event.data : String(event.data));
-      }),
+    onMessage: (cb) => {
+      messageCb = cb;
+    },
     onClose: (cb) => channel.addEventListener("close", cb),
     close: () => {
+      sender.dispose();
+      deframer.clear();
       if (channel.readyState === "open" || channel.readyState === "connecting") {
         channel.close();
       }

@@ -86,7 +86,7 @@ function QrScanner({
   return <video ref={video} muted playsInline />;
 }
 
-const SettingsDrawer = observer(function SettingsDrawer({
+const SettingsView = observer(function SettingsView({
   state,
   onPair,
   onForget,
@@ -142,79 +142,96 @@ const SettingsDrawer = observer(function SettingsDrawer({
   };
 
   return (
-    <section className="card">
-      <div className="row between" style={{ marginBottom: 8 }}>
-        <strong>Settings &amp; pairing</strong>
-        <button className="ghost" onClick={() => phoneActions.setShowSettings(state, false)}>
-          Close
-        </button>
-      </div>
-      {pairing ? (
-        <div className="row between" style={{ marginBottom: 10 }}>
-          <span className="muted">
-            Paired with <strong>{pairing.desktop.name}</strong>
-          </span>
-          <button className="deny" onClick={onForget}>
-            Forget
+    <div className="settings-screen">
+      <header className="topbar">
+        <div className="row" style={{ gap: 8 }}>
+          {state.paired && (
+            <button className="ghost" onClick={() => phoneActions.setShowSettings(state, false)}>
+              ← Back
+            </button>
+          )}
+          <span className="brand">{state.paired ? "Settings" : "Pair with Vii"}</span>
+        </div>
+        <div className="row" style={{ gap: 6 }}>
+          <span className={`dot ${state.dotClass}`} />
+          <span className="muted">{state.statusLabel}</span>
+        </div>
+      </header>
+
+      <section className="card">
+        <div className="workspace-title" style={{ marginTop: 0 }}>
+          Desktop pairing
+        </div>
+        {pairing ? (
+          <div className="row between" style={{ marginBottom: 10 }}>
+            <span className="muted">
+              Paired with <strong>{pairing.desktop.name}</strong>
+            </span>
+            <button className="deny" onClick={onForget}>
+              Forget
+            </button>
+          </div>
+        ) : (
+          <p className="muted" style={{ marginTop: 0 }}>
+            No desktop paired yet. Scan the QR code from vii settings or paste the pairing text.
+          </p>
+        )}
+
+        {canScanQrCodes && !scanning && (
+          <button
+            className="primary"
+            onClick={() => {
+              setScanError("");
+              setScanning(true);
+            }}
+            style={{ marginBottom: 8 }}
+          >
+            Scan pairing QR code
+          </button>
+        )}
+        {scanning && (
+          <div>
+            <QrScanner
+              onCode={(text) => {
+                setScanning(false);
+                onPair(text);
+              }}
+              onError={(err) => {
+                setScanning(false);
+                setScanError(String(err));
+              }}
+            />
+            <button className="ghost" onClick={() => setScanning(false)} style={{ marginTop: 6 }}>
+              Cancel scan
+            </button>
+          </div>
+        )}
+        {scanError && <p className="muted">Camera error: {scanError}</p>}
+
+        <textarea
+          placeholder="Paste pairing JSON from vii"
+          value={pairingText}
+          onChange={(e) => setPairingText(e.target.value)}
+        />
+        <div className="row" style={{ marginTop: 8 }}>
+          <button
+            className="primary"
+            disabled={!pairingText.trim()}
+            onClick={() => {
+              onPair(pairingText);
+              setPairingText("");
+            }}
+          >
+            Pair &amp; connect
           </button>
         </div>
-      ) : (
-        <p className="muted" style={{ marginTop: 0 }}>
-          No desktop paired yet. Scan the QR code from vii settings or paste the pairing text.
-        </p>
-      )}
-
-      {canScanQrCodes && !scanning && (
-        <button
-          className="primary"
-          onClick={() => {
-            setScanError("");
-            setScanning(true);
-          }}
-          style={{ marginBottom: 8 }}
-        >
-          Scan pairing QR code
-        </button>
-      )}
-      {scanning && (
-        <div>
-          <QrScanner
-            onCode={(text) => {
-              setScanning(false);
-              onPair(text);
-            }}
-            onError={(err) => {
-              setScanning(false);
-              setScanError(String(err));
-            }}
-          />
-          <button className="ghost" onClick={() => setScanning(false)} style={{ marginTop: 6 }}>
-            Cancel scan
-          </button>
-        </div>
-      )}
-      {scanError && <p className="muted">Camera error: {scanError}</p>}
-
-      <textarea
-        placeholder="Paste pairing JSON from vii"
-        value={pairingText}
-        onChange={(e) => setPairingText(e.target.value)}
-      />
-      <div className="row" style={{ marginTop: 8 }}>
-        <button
-          className="primary"
-          disabled={!pairingText.trim()}
-          onClick={() => {
-            onPair(pairingText);
-            setPairingText("");
-          }}
-        >
-          Pair &amp; connect
-        </button>
-      </div>
+      </section>
 
       {hasNativeVoice() && (
-        <>
+        <section className="card">
+          <div className="workspace-title" style={{ marginTop: 0 }}>
+            Voice &amp; audio
+          </div>
           <div className="row between" style={{ marginBottom: 10 }}>
             <span className="muted">Speech-to-text</span>
             <div className="row">
@@ -232,7 +249,7 @@ const SettingsDrawer = observer(function SettingsDrawer({
               </button>
             </div>
           </div>
-          <div className="row between" style={{ marginBottom: 10 }}>
+          <div className="row between">
             <span className="muted">Music while speaking</span>
             <div className="row">
               {(
@@ -252,12 +269,15 @@ const SettingsDrawer = observer(function SettingsDrawer({
               ))}
             </div>
           </div>
-        </>
+        </section>
       )}
 
       {hasNativePush() && (
-        <div style={{ marginBottom: 10 }}>
-          <div className="row between" style={{ marginBottom: 6 }}>
+        <section className="card">
+          <div className="workspace-title" style={{ marginTop: 0 }}>
+            Notifications
+          </div>
+          <div className="row between">
             <span className="muted">
               Push (FCM):{" "}
               <strong>
@@ -288,15 +308,22 @@ const SettingsDrawer = observer(function SettingsDrawer({
             </div>
           </div>
           {pushError && (
-            <p className="muted" style={{ color: "var(--red)", margin: "4px 0" }}>
+            <p className="muted" style={{ color: "var(--red)", margin: "6px 0 0" }}>
               {pushError}
             </p>
           )}
-        </div>
+        </section>
       )}
 
-      <pre className="log">{state.lines.slice(-40).join("\n") || "No log entries yet."}</pre>
-    </section>
+      <section className="card">
+        <div className="workspace-title" style={{ marginTop: 0 }}>
+          Connection log
+        </div>
+        <pre className="log" style={{ maxHeight: 260 }}>
+          {state.lines.slice(-60).join("\n") || "No log entries yet."}
+        </pre>
+      </section>
+    </div>
   );
 });
 
@@ -1585,44 +1612,8 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
 
   return (
     <main className={`app-shell ${inSession ? "in-session" : ""}`}>
-      {!inSession && (
-        <header className="topbar">
-          <div className="brand">
-            <span className={`dot ${state.dotClass}`} />
-            <span>Vii</span>
-            <span className="muted">{state.statusLabel}</span>
-            {state.pendingPermissions.length > 0 && (
-              <span className="pill inputNeeded">
-                {state.pendingPermissions.length} pending
-              </span>
-            )}
-          </div>
-          <div className="row" style={{ gap: 6 }}>
-            {state.synced && !state.showSettings && (
-              <button
-                className="primary"
-                style={{ padding: "6px 11px", fontSize: 13 }}
-                disabled={!state.rpcReady}
-                onClick={() => {
-                  setCreateError("");
-                  phoneActions.setShowNewChat(state, !state.showNewChat);
-                }}
-              >
-                {state.showNewChat ? "Cancel" : "+ New"}
-              </button>
-            )}
-            <button
-              className="ghost"
-              onClick={() => phoneActions.setShowSettings(state, !state.showSettings)}
-            >
-              {state.showSettings ? "Done" : "Settings"}
-            </button>
-          </div>
-        </header>
-      )}
-
-      {state.showSettings && (
-        <SettingsDrawer
+      {state.showSettings ? (
+        <SettingsView
           state={state}
           onPushToken={(token) => setPushToken(token)}
           onPair={(text) => {
@@ -1638,20 +1629,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
             phoneActions.resetForForget(state);
           }}
         />
-      )}
-
-      {!inSession && !state.showSettings && state.showNewChat && (
-        <NewChatSheet
-          settings={state.agentSettings}
-          rpcReady={state.rpcReady}
-          busy={creatingChat}
-          error={createError}
-          onCreate={handleCreateSession}
-          onCancel={() => phoneActions.setShowNewChat(state, false)}
-        />
-      )}
-
-      {selectedSession && !state.showSettings ? (
+      ) : selectedSession ? (
         <SessionDetail
           state={state}
           session={selectedSession}
@@ -1664,44 +1642,91 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
           onDecide={handleDecidePermission}
         />
       ) : (
-        <div>
-          {state.pendingPermissions.map((perm) => {
-            const owner = state.sessionsById.get(perm.session_id);
-            return (
-              <div key={perm.id} style={{ marginBottom: 10 }}>
-                <PermissionCard
-                  permission={perm}
-                  sessionTitle={owner?.title || "Agent session"}
-                  decided={state.decidedPermissionIds.has(perm.id)}
-                  disabled={!state.synced || !state.rpcReady || !(owner?.can_approve ?? true)}
-                  onDecide={handleDecidePermission}
-                />
-              </div>
-            );
-          })}
+        <>
+          <header className="topbar">
+            <div className="brand">
+              <span className={`dot ${state.dotClass}`} />
+              <span>Vii</span>
+              <span className="muted">{state.statusLabel}</span>
+              {state.pendingPermissions.length > 0 && (
+                <span className="pill inputNeeded">
+                  {state.pendingPermissions.length} pending
+                </span>
+              )}
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              {state.synced && (
+                <button
+                  className="primary"
+                  style={{ padding: "6px 11px", fontSize: 13 }}
+                  disabled={!state.rpcReady}
+                  onClick={() => {
+                    setCreateError("");
+                    phoneActions.setShowNewChat(state, !state.showNewChat);
+                  }}
+                >
+                  {state.showNewChat ? "Cancel" : "+ New"}
+                </button>
+              )}
+              <button
+                className="ghost"
+                onClick={() => phoneActions.setShowSettings(state, true)}
+              >
+                Settings
+              </button>
+            </div>
+          </header>
 
-          {state.rpcError && (
-            <p className="muted" style={{ color: "var(--red)" }}>
-              {state.rpcError}
-            </p>
-          )}
-
-          {!state.synced && loadPairing() && (
-            <section className="card">
-              <div className="muted">Connecting to desktop…</div>
-              <pre className="log">{state.lines.slice(-8).join("\n") || "Starting…"}</pre>
-            </section>
-          )}
-          {state.synced && (
-            <SessionRoster
-              sessionsByWorkspace={state.sessionsByWorkspace}
-              pendingPermissions={state.pendingPermissions}
-              selectedSessionId={state.selectedSessionId}
-              onSelect={(id) => phoneActions.selectSession(state, id)}
-              emptyMessage="No active agent sessions on the desktop."
+          {state.showNewChat && (
+            <NewChatSheet
+              settings={state.agentSettings}
+              rpcReady={state.rpcReady}
+              busy={creatingChat}
+              error={createError}
+              onCreate={handleCreateSession}
+              onCancel={() => phoneActions.setShowNewChat(state, false)}
             />
           )}
-        </div>
+
+          <div>
+            {state.pendingPermissions.map((perm) => {
+              const owner = state.sessionsById.get(perm.session_id);
+              return (
+                <div key={perm.id} style={{ marginBottom: 10 }}>
+                  <PermissionCard
+                    permission={perm}
+                    sessionTitle={owner?.title || "Agent session"}
+                    decided={state.decidedPermissionIds.has(perm.id)}
+                    disabled={!state.synced || !state.rpcReady || !(owner?.can_approve ?? true)}
+                    onDecide={handleDecidePermission}
+                  />
+                </div>
+              );
+            })}
+
+            {state.rpcError && (
+              <p className="muted" style={{ color: "var(--red)" }}>
+                {state.rpcError}
+              </p>
+            )}
+
+            {!state.synced && loadPairing() && (
+              <section className="card">
+                <div className="muted">Connecting to desktop…</div>
+                <pre className="log">{state.lines.slice(-8).join("\n") || "Starting…"}</pre>
+              </section>
+            )}
+            {state.synced && (
+              <SessionRoster
+                sessionsByWorkspace={state.sessionsByWorkspace}
+                pendingPermissions={state.pendingPermissions}
+                selectedSessionId={state.selectedSessionId}
+                onSelect={(id) => phoneActions.selectSession(state, id)}
+                emptyMessage="No active agent sessions on the desktop."
+              />
+            )}
+          </div>
+        </>
       )}
     </main>
   );

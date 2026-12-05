@@ -1,4 +1,8 @@
 // Relays messages between a named WebRTC RTCDataChannel and a local vii WebSocket endpoint.
+import {
+  createDataChannelTextDeframer,
+  createDataChannelTextSender,
+} from "sivkit/storage/sync/SyncTransport";
 
 type Log = (line: string) => void;
 
@@ -24,11 +28,24 @@ export function relayDataChannel(
   let closed = false;
   channel.binaryType = "arraybuffer";
 
+  const textSender = createDataChannelTextSender(channel);
+  const deliverToWs = (payload: string | ArrayBuffer) => {
+    if (closed) return;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(payload);
+    } else {
+      queued.push(payload);
+    }
+  };
+  const textDeframer = createDataChannelTextDeframer((msg) => deliverToWs(msg));
+
   const stop = () => {
     if (closed) return;
     closed = true;
     clearTimeout(retryTimer);
     queued.length = 0;
+    textSender.dispose();
+    textDeframer.clear();
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       ws.close();
     }
@@ -57,7 +74,7 @@ export function relayDataChannel(
       if (closed || ws !== socket) return;
       if (channel.readyState === "open") {
         if (typeof event.data === "string") {
-          channel.send(event.data);
+          textSender.send(event.data);
         } else if (event.data instanceof ArrayBuffer) {
           channel.send(event.data);
         } else if (event.data instanceof Blob) {
@@ -65,7 +82,7 @@ export function relayDataChannel(
             if (!closed && channel.readyState === "open") channel.send(buf);
           }, () => {});
         } else {
-          channel.send(String(event.data));
+          textSender.send(String(event.data));
         }
       }
     };
@@ -90,25 +107,21 @@ export function relayDataChannel(
   };
 
   channel.onmessage = (event) => {
-    const deliver = (payload: string | ArrayBuffer) => {
-      if (closed) return;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(payload);
-      } else {
-        queued.push(payload);
-      }
-    };
-    if (typeof event.data === "string" || event.data instanceof ArrayBuffer) {
-      deliver(event.data);
+    if (typeof event.data === "string") {
+      textDeframer.push(event.data);
+    } else if (event.data instanceof ArrayBuffer) {
+      deliverToWs(event.data);
     } else if (event.data instanceof Blob) {
-      event.data.arrayBuffer().then(deliver, () => {});
+      event.data.arrayBuffer().then(deliverToWs, () => {});
     } else {
-      deliver(String(event.data));
+      textDeframer.push(String(event.data));
     }
   };
 
-  channel.onerror = () => {
-    log(`${label} channel error`);
+  channel.onerror = (event) => {
+    const err = (event as Event & { error?: { message?: string; errorDetail?: string } }).error;
+    const detail = err?.message || err?.errorDetail || "";
+    log(detail ? `${label} channel error: ${detail}` : `${label} channel error`);
     stop();
   };
 
