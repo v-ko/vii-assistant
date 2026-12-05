@@ -8,6 +8,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(ViiVoicePlugin.class);
         registerPlugin(ViiPushPlugin.class);
+        registerPlugin(ViiNavPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

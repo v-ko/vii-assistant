@@ -44,14 +44,22 @@ type ViiPushNative = {
   addListener: (event: string, listener: (data: any) => void) => ListenerHandle;
 };
 
+type ViiNavNative = {
+  setCanGoBack: (options: { enabled: boolean }) => Promise<void>;
+  addListener: (event: string, listener: (data: any) => void) => ListenerHandle;
+};
+
 declare global {
   interface Window {
-    Capacitor?: { Plugins?: { ViiVoice?: ViiVoiceNative; ViiPush?: ViiPushNative } };
+    Capacitor?: {
+      Plugins?: { ViiVoice?: ViiVoiceNative; ViiPush?: ViiPushNative; ViiNav?: ViiNavNative };
+    };
   }
 }
 
 const plugin = (): ViiVoiceNative | undefined => window.Capacitor?.Plugins?.ViiVoice;
 const pushPlugin = (): ViiPushNative | undefined => window.Capacitor?.Plugins?.ViiPush;
+const navPlugin = (): ViiNavNative | undefined => window.Capacitor?.Plugins?.ViiNav;
 
 export const hasNativeVoice = (): boolean => Boolean(plugin());
 export const hasNativePush = (): boolean => Boolean(pushPlugin());
@@ -119,3 +127,7 @@ export const onPushReceived = (cb: (launch: PushLaunch) => void): ListenerHandle
   pushPlugin()?.addListener("pushReceived", (d: PushLaunch) => {
     if (d?.type) cb(d);
   });
+
+export const setCanGoBack = (enabled: boolean) => navPlugin()?.setCanGoBack({ enabled });
+export const onBackButton = (cb: () => void): ListenerHandle | undefined =>
+  navPlugin()?.addListener("backButton", () => cb());

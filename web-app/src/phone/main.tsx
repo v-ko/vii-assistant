@@ -42,6 +42,7 @@ import {
   hasNativeVoice,
   type MusicMode,
   onAudioDevicesChanged,
+  onBackButton,
   onPushOpened,
   onPushToken,
   onSttPartial,
@@ -55,6 +56,7 @@ import {
   registerPush,
   releaseDictationFocus,
   setAudioDevice,
+  setCanGoBack,
   setInSession,
   speak,
   startListening,
@@ -1560,6 +1562,26 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   };
 
   const inSession = Boolean(selectedSession && !state.showSettings);
+  const canGoBack =
+    (state.showSettings && state.paired) || state.showNewChat || Boolean(state.selectedSessionId);
+
+  // Sync Android system back handling with in-app navigation depth.
+  useEffect(() => {
+    setCanGoBack(canGoBack)?.catch(() => {});
+  }, [canGoBack]);
+
+  useEffect(() => {
+    const handle = onBackButton(() => {
+      if (state.showSettings && state.paired) {
+        phoneActions.setShowSettings(state, false);
+      } else if (state.showNewChat) {
+        phoneActions.setShowNewChat(state, false);
+      } else if (state.selectedSessionId) {
+        phoneActions.selectSession(state, null);
+      }
+    });
+    return () => void handle?.remove();
+  }, [state]);
 
   return (
     <main className={`app-shell ${inSession ? "in-session" : ""}`}>
