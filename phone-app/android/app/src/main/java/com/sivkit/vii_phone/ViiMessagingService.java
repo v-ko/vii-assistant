@@ -50,7 +50,7 @@ public class ViiMessagingService extends FirebaseMessagingService {
                 NotificationManager.IMPORTANCE_HIGH
             );
             callChannel.setDescription("Ringing incoming calls from desktop Vii");
-            callChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            callChannel.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
             callChannel.enableVibration(true);
             callChannel.setVibrationPattern(new long[] { 0, 800, 600, 800 });
             Uri ringtone = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
@@ -69,7 +69,7 @@ public class ViiMessagingService extends FirebaseMessagingService {
                 NotificationManager.IMPORTANCE_HIGH
             );
             alertChannel.setDescription("Push alerts and permission requests from desktop Vii");
-            alertChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            alertChannel.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
             manager.createNotificationChannel(alertChannel);
         }
     }
@@ -165,7 +165,7 @@ public class ViiMessagingService extends FirebaseMessagingService {
             .setContentText(body.isEmpty() ? "Incoming call from Vii" : body)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setOngoing(true)
             .setAutoCancel(true)
             .setTimeoutAfter(CALL_RING_TIMEOUT_MS)
@@ -196,7 +196,7 @@ public class ViiMessagingService extends FirebaseMessagingService {
             .setContentText(body.isEmpty() ? "Vii needs your attention" : body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
             .setContentIntent(openPending)
             .build();

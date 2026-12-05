@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import QTimer
@@ -50,8 +52,32 @@ class ConfigFileAdapter:
             "inference_server_url": entity.inference_server_url,
         }
 
+        tmp_path: str | None = None
         try:
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            CONFIG_FILE.write_text(json.dumps(data, indent=2))
-        except IOError as e:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(CONFIG_DIR, 0o700)
+            fd, tmp_path = tempfile.mkstemp(
+                dir=CONFIG_DIR, prefix=".config.", suffix=".tmp"
+            )
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, indent=2)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            os.replace(tmp_path, CONFIG_FILE)
+            tmp_path = None
+        except OSError as e:
             log.error("Failed to write config: %s", e)
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass

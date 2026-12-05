@@ -23,6 +23,25 @@ log = logging.getLogger(__name__)
 
 
 class _Page(QWebEnginePage):
+    def __init__(
+        self,
+        profile: QWebEngineProfile,
+        allowed_url: QUrl,
+        parent: QObject | None = None,
+    ):
+        super().__init__(profile, parent)
+        self._allowed_url = allowed_url
+
+    # Prevent window.VII_PHONE_CONFIG (XMPP password + PAGE_TOKEN) from leaking off-origin.
+    def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+        if (
+            url.scheme() != self._allowed_url.scheme()
+            or url.authority() != self._allowed_url.authority()
+        ):
+            log.warning("phone page blocked navigation to %s", url.toString())
+            return False
+        return super().acceptNavigationRequest(url, nav_type, is_main_frame)
+
     # The page logs its call progress to the console.
     def javaScriptConsoleMessage(self, level, message, line_number, source_id):
         log.info("phone page: %s", message)
@@ -53,7 +72,7 @@ class PhoneBackgroundPage(QObject):
             set_phone_status("off")
 
     def _start(self) -> None:
-        page = _Page(self._profile, self)
+        page = _Page(self._profile, self._url, self)
         # Nobody clicks the hidden page, so allow sound without a click.
         page.settings().setAttribute(
             QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False

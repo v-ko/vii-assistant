@@ -35,13 +35,22 @@ class CommandResponse(BaseModel):
     message: str
 
 
+def require_page_token(authorization: str = Header(default="")) -> None:
+    if not hmac.compare_digest(authorization.encode(), f"Bearer {PAGE_TOKEN}".encode()):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
 @router.get("/health")
 async def health_check() -> dict[str, Any]:
     """Health check endpoint."""
     return {"status": "ok", "service": "screenshot-assistant", "version": "0.1.0"}
 
 
-@router.post("/toggle_terminal", response_model=CommandResponse)
+@router.post(
+    "/toggle_terminal",
+    response_model=CommandResponse,
+    dependencies=[Depends(require_page_token)],
+)
 def toggle_terminal() -> CommandResponse:
     """Toggle the terminal window."""
 
@@ -49,21 +58,33 @@ def toggle_terminal() -> CommandResponse:
     return CommandResponse(success=True, message="Terminal toggled")
 
 
-@router.post("/stop", response_model=CommandResponse)
+@router.post(
+    "/stop",
+    response_model=CommandResponse,
+    dependencies=[Depends(require_page_token)],
+)
 def stop_assistant() -> CommandResponse:
     """Interrupt assistant execution."""
     sivkit.call_delayed(app_actions.stop_assistant, 0)
     return CommandResponse(success=True, message="Assistant stopped")
 
 
-@router.post("/toggle_recording", response_model=CommandResponse)
+@router.post(
+    "/toggle_recording",
+    response_model=CommandResponse,
+    dependencies=[Depends(require_page_token)],
+)
 def toggle_recording() -> CommandResponse:
     """Toggle audio recording for transcription."""
     sivkit.call_delayed(recording.toggle_recording, 0)
     return CommandResponse(success=True, message="Recording toggled")
 
 
-@router.post("/snippet", response_model=CommandResponse)
+@router.post(
+    "/snippet",
+    response_model=CommandResponse,
+    dependencies=[Depends(require_page_token)],
+)
 def take_snippet() -> CommandResponse:
     """Activate screen snippet overlay for region selection."""
     sivkit.call_delayed(snippet.start_snippet, 0)
@@ -73,7 +94,11 @@ def take_snippet() -> CommandResponse:
 # ── Supervised mode routes ───────────────────────────────────────
 
 
-@router.post("/supervised/correct", response_model=CommandResponse)
+@router.post(
+    "/supervised/correct",
+    response_model=CommandResponse,
+    dependencies=[Depends(require_page_token)],
+)
 def supervised_correct() -> CommandResponse:
     """Supervisor marks current turn as correct."""
     gate = vii.project_manager.hybrid_segment_service.supervised_gate
@@ -81,7 +106,11 @@ def supervised_correct() -> CommandResponse:
     return CommandResponse(success=True, message="Marked correct")
 
 
-@router.post("/supervised/pass", response_model=CommandResponse)
+@router.post(
+    "/supervised/pass",
+    response_model=CommandResponse,
+    dependencies=[Depends(require_page_token)],
+)
 def supervised_pass() -> CommandResponse:
     """Supervisor passes (no label)."""
     gate = vii.project_manager.hybrid_segment_service.supervised_gate
@@ -93,7 +122,11 @@ class SupervisedErrorRequest(BaseModel):
     correction: str
 
 
-@router.post("/supervised/error", response_model=CommandResponse)
+@router.post(
+    "/supervised/error",
+    response_model=CommandResponse,
+    dependencies=[Depends(require_page_token)],
+)
 def supervised_error(body: SupervisedErrorRequest) -> CommandResponse:
     """Supervisor marks turn as error with correction text."""
     gate = vii.project_manager.hybrid_segment_service.supervised_gate
@@ -102,11 +135,6 @@ def supervised_error(body: SupervisedErrorRequest) -> CommandResponse:
 
 
 # ── Phone page routes ────────────────────────────────────────────────
-
-
-def require_page_token(authorization: str = Header(default="")) -> None:
-    if not hmac.compare_digest(authorization.encode(), f"Bearer {PAGE_TOKEN}".encode()):
-        raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 class PairingTextRequest(BaseModel):
@@ -156,12 +184,12 @@ class PhonePushRequest(BaseModel):
     token: str | None = None
 
 
-@router.get("/phone/push/status")
+@router.get("/phone/push/status", dependencies=[Depends(require_page_token)])
 def phone_push_status() -> dict[str, Any]:
     return vii.fcm_push.get_status()
 
 
-@router.post("/phone/push")
+@router.post("/phone/push", dependencies=[Depends(require_page_token)])
 async def phone_push(body: PhonePushRequest) -> dict[str, Any]:
     try:
         result = await vii.fcm_push.send_push(

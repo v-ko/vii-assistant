@@ -90,7 +90,11 @@ def main(command, measure_command_send_time):
 
     qt_app = init_app(vii)
 
-    print(f"Config: {vii.get_config()}")
+    cfg = vii.get_config()
+    print(
+        f"Config loaded (screen={cfg.capture_screen!r}, model={cfg.selected_model!r}, "
+        f"inference_server={cfg.inference_server_url!r})"
+    )
 
     # Auto-load the configured model on the inference server
     from assistant.actions.terminal import set_model
