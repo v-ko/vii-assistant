@@ -37,6 +37,10 @@ class SessionInfo:
     working_directory: str
     modified_at: str
     capabilities: BackendCapabilities | None = None
+    pinned: bool = False
+    settled: bool = False
+    snoozed: bool = False
+    is_subagent: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,7 +91,13 @@ class AgentBackend(Protocol):
         model_selection: dict[str, Any] | None = None,
     ) -> str: ...
 
-    async def send_prompt(self, external_id: str, text: str) -> str: ...
+    async def send_prompt(
+        self,
+        external_id: str,
+        text: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> str: ...
 
     async def cancel_turn(
         self, external_id: str, turn_id: str | None = None

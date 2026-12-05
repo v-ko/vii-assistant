@@ -17,6 +17,7 @@ from assistant.services.config_file_adapter import CONFIG_FILE, ConfigFileAdapte
 from assistant.utils.misc import get_screen_by_name
 
 if TYPE_CHECKING:
+    from sivkit.storage.blob_store import BlobStore
     from sivkit.storage.starlette_sync import StarletteSyncEndpoint
 
     from assistant.agents.dictation import PhoneDictationService
@@ -44,6 +45,7 @@ class Facade:
     _agent_sync_endpoint: StarletteSyncEndpoint | None = None
     _phone_dictation: PhoneDictationService | None = None
     _fcm_push: FcmPushService | None = None
+    _chat_blobs: BlobStore | None = None
 
     def __init__(self):
         self._config_store = InMemoryStore()
@@ -232,6 +234,16 @@ class Facade:
                 on_token_unregistered=lambda: save_phone_push_token(None),
             )
         return self._fcm_push
+
+    @property
+    def chat_blobs(self) -> BlobStore:
+        if self._chat_blobs is None:
+            from sivkit.storage.blob_store import BlobStore
+
+            from assistant.constants import CHAT_BLOBS_DIR
+
+            self._chat_blobs = BlobStore(CHAT_BLOBS_DIR)
+        return self._chat_blobs
 
     # Model/client selection removed; single client in use.
 

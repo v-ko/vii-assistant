@@ -60,6 +60,10 @@ def _upsert_session_entity(
         can_cancel=caps.can_cancel,
         can_approve=caps.can_approve,
         has_history=caps.has_history,
+        pinned=info.pinned,
+        settled=info.settled,
+        snoozed=info.snoozed,
+        is_subagent=info.is_subagent,
     )
     if existing is None:
         store.insert_one(updated)

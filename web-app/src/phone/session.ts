@@ -4,6 +4,7 @@ import type { TrustedDevice, TrustStore } from "sivkit/peers/trust";
 import { type Account, type Envelope, type SignalingStatus, XmppSignaling } from "sivkit/peers/xmppSignaling";
 import {
   AGENT_SYNC_CHANNEL,
+  BLOBS_CHANNEL,
   chatChannelLabel,
   createDataLink,
   type DataLink,
@@ -36,6 +37,7 @@ export type PhoneSessionHandle = {
   openChatChannel: (sessionId: string) => void;
   closeChatChannel: (sessionId: string) => void;
   reopenRpcChannel: () => void;
+  reopenBlobsChannel: () => void;
   enableMicrophone: () => Promise<void>;
   muteMicrophone: () => void;
   releaseMicrophone: () => void;
@@ -142,6 +144,10 @@ export function startPhone(
       if (stopped) return;
       link?.openDataChannel(RPC_CHANNEL);
     },
+    reopenBlobsChannel: () => {
+      if (stopped) return;
+      link?.openDataChannel(BLOBS_CHANNEL);
+    },
     enableMicrophone: async () => {
       if (stopped) throw new Error("Phone session stopped");
       const track = await acquireMicrophone();
@@ -216,6 +222,7 @@ async function connect(
       if (
         channel.label === AGENT_SYNC_CHANNEL ||
         channel.label === RPC_CHANNEL ||
+        channel.label === BLOBS_CHANNEL ||
         parseChatChannelLabel(channel.label) !== null
       ) {
         callbacks.onDataChannel(channel);

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
+import httpx
 from sivkit.storage.base_store import Store
+from sivkit.storage.blob_store import BlobStore, UnsafePath
 
 from assistant.agents.backend import (
     COMPLETE,
@@ -72,6 +76,7 @@ class T3Backend:
         token_provider: T3TokenProvider | None = None,
         endpoint_finder: Callable[[], T3ServerEndpoint | None] | None = None,
         session_filter: ThreadFilter | None = None,
+        blob_store_getter: Callable[[], BlobStore] | None = None,
         retry_delay: float = 5.0,
     ) -> None:
         self._events = events
@@ -79,6 +84,7 @@ class T3Backend:
         self._token_provider = token_provider or T3TokenProvider(t3_home=t3_home)
         self._find_endpoint = endpoint_finder or (lambda: find_local_t3_server(t3_home))
         self._session_filter = session_filter
+        self._blob_store_getter = blob_store_getter
         self._retry_delay = retry_delay
 
         self._endpoint: T3ServerEndpoint | None = None
@@ -765,8 +771,104 @@ class T3Backend:
         await conn.request("orchestration.dispatchCommand", cmd)
         return thread_id
 
-    async def send_prompt(self, external_id: str, text: str) -> str:
+    def _get_blob_store(self) -> BlobStore:
+        if self._blob_store_getter is not None:
+            return self._blob_store_getter()
+        from assistant.facade import vii
+
+        return vii.chat_blobs
+
+    async def _upload_attachment(
+        self, conn: T3Connection, ref: dict[str, Any]
+    ) -> dict[str, Any]:
+        if self._endpoint is None:
+            raise ConnectionError("vii is not connected to the local T3 Code server")
+        rel_path = str(ref.get("path") or "").strip()
+        if not rel_path:
+            raise ValueError("Attachment is missing 'path'")
+        blob_store = self._get_blob_store()
+        try:
+            abs_path = blob_store.get_path(rel_path)
+        except UnsafePath as exc:
+            raise ValueError(f"Unsafe attachment path: {rel_path}") from exc
+        if abs_path is None:
+            raise KeyError(f"Attachment blob not found: {rel_path}")
+        data = await asyncio.to_thread(abs_path.read_bytes)
+        mime = str(
+            ref.get("mime")
+            or mimetypes.guess_type(abs_path.name)[0]
+            or "application/octet-stream"
+        )
+        att_type = "image" if mime.startswith("image/") else "file"
+        name = str(ref.get("name") or abs_path.name)
+        prep = await conn.request(
+            "attachments.createUploadUrl",
+            {
+                "type": att_type,
+                "name": name,
+                "mimeType": mime,
+                "sizeBytes": len(data),
+            },
+        )
+        if not isinstance(prep, dict) or not prep.get("attachmentId"):
+            raise T3RpcError("T3 attachments.createUploadUrl returned invalid payload")
+        attachment_id = str(prep["attachmentId"])
+        upload_url = prep.get("uploadUrl")
+        if not isinstance(upload_url, str) or not upload_url:
+            rel_url = str(prep.get("relativeUrl") or "")
+            if not rel_url:
+                raise T3RpcError("T3 attachments.createUploadUrl missing upload URL")
+            upload_url = f"{self._endpoint.origin}{rel_url}"
+        token = await asyncio.to_thread(
+            self._token_provider.get_token, self._endpoint.origin, force_refresh=False
+        )
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                upload_url,
+                content=data,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": mime,
+                },
+            )
+            resp.raise_for_status()
+        return {
+            "type": att_type,
+            "id": attachment_id,
+            "name": name,
+            "mimeType": mime,
+            "sizeBytes": len(data),
+        }
+
+    async def fetch_attachment(self, attachment_id: str) -> tuple[bytes, str]:
+        if self._endpoint is None:
+            raise ConnectionError("vii is not connected to the local T3 Code server")
+        safe_id = quote(attachment_id, safe="")
+        token = await asyncio.to_thread(
+            self._token_provider.get_token, self._endpoint.origin, force_refresh=False
+        )
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{self._endpoint.origin}/attachments/{safe_id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            resp.raise_for_status()
+            mime = resp.headers.get("content-type", "application/octet-stream").split(
+                ";", 1
+            )[0]
+            return resp.content, mime
+
+    async def send_prompt(
+        self,
+        external_id: str,
+        text: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> str:
         conn = self._require_connection()
+        uploaded_attachments: list[dict[str, Any]] = []
+        for ref in attachments or []:
+            uploaded_attachments.append(await self._upload_attachment(conn, ref))
         command_id = str(uuid.uuid4())
         message_id = str(uuid.uuid4())
         thread = self._threads.get(external_id) or {}
@@ -783,7 +885,7 @@ class T3Backend:
                 "threadId": external_id,
                 "messageId": message_id,
                 "text": text,
-                "attachments": [],
+                "attachments": uploaded_attachments,
                 "createdBy": "user",
                 "creationSource": "web",
                 "dispatchMode": dispatch_mode,

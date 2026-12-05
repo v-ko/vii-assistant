@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import json
+import mimetypes
 import uuid
 from typing import Any
 
@@ -14,6 +15,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from pydantic import BaseModel
+from sivkit.storage.blob_store import UnsafePath
 
 import assistant.actions.app as app_actions
 import assistant.actions.phone as phone_actions
@@ -391,6 +393,177 @@ async def call_audio_ws(websocket: WebSocket) -> None:
         pass
     finally:
         dictation.detach_audio_stream(stream_id)
+
+
+MAX_BLOB_UPLOAD_BYTES = 10 * 1024 * 1024
+BLOB_CHUNK_BYTES = 16 * 1024
+
+_MIME_EXTENSIONS = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}
+
+
+def _infer_blob_extension(path: str, mime: str) -> str:
+    if mime in _MIME_EXTENSIONS:
+        return _MIME_EXTENSIONS[mime]
+    guessed = mimetypes.guess_extension(mime) if mime else None
+    if guessed:
+        return guessed.lstrip(".")
+    if "." in path:
+        ext = path.rsplit(".", 1)[1].lower()
+        if ext.isalnum() and len(ext) <= 8:
+            return ext
+    return "bin"
+
+
+@router.websocket("/ws/blobs")
+async def blobs_ws(websocket: WebSocket) -> None:
+    """Chunked binary blob transfer backed by sivkit's content-addressed BlobStore."""
+    if not await _authenticate_ws(websocket):
+        return
+    await websocket.accept(subprotocol=WS_AUTH_SUBPROTOCOL)
+    blob_store = vii.chat_blobs
+    put_state: dict[str, Any] | None = None
+
+    try:
+        while True:
+            frame = await websocket.receive()
+            if frame.get("type") == "websocket.disconnect":
+                break
+            raw_bytes = frame.get("bytes")
+            if raw_bytes is not None:
+                if put_state is None:
+                    continue
+                buf: bytearray = put_state["buf"]
+                if len(buf) + len(raw_bytes) > MAX_BLOB_UPLOAD_BYTES:
+                    req_id = put_state["id"]
+                    put_state = None
+                    await websocket.send_json(
+                        {
+                            "op": "error",
+                            "id": req_id,
+                            "message": f"Blob exceeds {MAX_BLOB_UPLOAD_BYTES} byte limit",
+                        }
+                    )
+                    continue
+                buf.extend(raw_bytes)
+                continue
+
+            raw_text = frame.get("text")
+            if raw_text is None:
+                continue
+            try:
+                msg = json.loads(raw_text)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            op = msg.get("op")
+            req_id = str(msg.get("id") or "")
+
+            if op == "put":
+                size = int(msg.get("size") or 0)
+                if size < 0 or size > MAX_BLOB_UPLOAD_BYTES:
+                    await websocket.send_json(
+                        {
+                            "op": "error",
+                            "id": req_id,
+                            "message": f"Blob size {size} exceeds limit",
+                        }
+                    )
+                    continue
+                put_state = {
+                    "id": req_id,
+                    "path": str(msg.get("path") or ""),
+                    "mime": str(msg.get("mime") or "application/octet-stream"),
+                    "buf": bytearray(),
+                }
+            elif op == "end":
+                if put_state is None or put_state["id"] != req_id:
+                    await websocket.send_json(
+                        {"op": "error", "id": req_id, "message": "No active upload"}
+                    )
+                    continue
+                data = bytes(put_state["buf"])
+                ext = _infer_blob_extension(put_state["path"], put_state["mime"])
+                put_state = None
+                rel_path = await asyncio.to_thread(blob_store.add, data, ext)
+                content_hash = blob_store.hash_for_data(data)
+                await websocket.send_json(
+                    {"op": "ok", "id": req_id, "hash": content_hash, "path": rel_path}
+                )
+            elif op == "get":
+                rel_path = str(msg.get("path") or "")
+                data: bytes | None = None
+                mime = "application/octet-stream"
+                if rel_path.startswith("t3:"):
+                    backend = (
+                        vii._agent_sessions._backends.get("t3")
+                        if vii._agent_sessions is not None
+                        else None
+                    )
+                    fetch_fn = getattr(backend, "fetch_attachment", None)
+                    if fetch_fn is not None:
+                        try:
+                            data, mime = await fetch_fn(rel_path[3:])
+                        except Exception as exc:  # noqa: BLE001
+                            await websocket.send_json(
+                                {"op": "error", "id": req_id, "message": str(exc)}
+                            )
+                            continue
+                else:
+                    try:
+                        abs_path = blob_store.get_path(rel_path)
+                    except UnsafePath:
+                        await websocket.send_json(
+                            {
+                                "op": "error",
+                                "id": req_id,
+                                "message": "Invalid blob path",
+                            }
+                        )
+                        continue
+                    if abs_path is not None:
+                        data = await asyncio.to_thread(abs_path.read_bytes)
+                        mime = (
+                            mimetypes.guess_type(abs_path.name)[0]
+                            or "application/octet-stream"
+                        )
+                if data is None:
+                    await websocket.send_json(
+                        {
+                            "op": "error",
+                            "id": req_id,
+                            "message": f"Blob not found: {rel_path}",
+                        }
+                    )
+                    continue
+                await websocket.send_json(
+                    {"op": "meta", "id": req_id, "mime": mime, "size": len(data)}
+                )
+                for offset in range(0, len(data), BLOB_CHUNK_BYTES):
+                    await websocket.send_bytes(data[offset : offset + BLOB_CHUNK_BYTES])
+                await websocket.send_json({"op": "end", "id": req_id})
+            elif op == "delete":
+                rel_path = str(msg.get("path") or "")
+                try:
+                    await asyncio.to_thread(blob_store.remove, rel_path)
+                except UnsafePath:
+                    await websocket.send_json(
+                        {"op": "error", "id": req_id, "message": "Invalid blob path"}
+                    )
+                    continue
+                await websocket.send_json({"op": "ok", "id": req_id})
+            else:
+                await websocket.send_json(
+                    {"op": "error", "id": req_id, "message": f"Unknown blob op: {op}"}
+                )
+    except WebSocketDisconnect:
+        pass
 
 
 @router.post("/agent/rpc", dependencies=[Depends(require_page_token)])

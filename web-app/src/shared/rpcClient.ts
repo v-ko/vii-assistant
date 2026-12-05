@@ -1,4 +1,5 @@
 // Thin JSON-RPC client over an RTCDataChannel (phone) or local WebSocket (desktop).
+import type { MediaRef } from "./trajectory";
 
 export const WS_AUTH_SUBPROTOCOL = "vii-token";
 
@@ -146,11 +147,19 @@ export class AgentRpcClient {
     });
   }
 
-  sendPrompt(sessionId: string, text: string): Promise<{ turn_id: string }> {
-    return this.call<{ turn_id: string }>("send_prompt", {
+  sendPrompt(
+    sessionId: string,
+    text: string,
+    attachments?: MediaRef[],
+  ): Promise<{ turn_id: string }> {
+    const params: Record<string, unknown> = {
       session_id: sessionId,
       text: text.trim(),
-    });
+    };
+    if (attachments && attachments.length > 0) {
+      params.attachments = attachments;
+    }
+    return this.call<{ turn_id: string }>("send_prompt", params);
   }
 
   cancelTurn(sessionId: string): Promise<{ ok: boolean }> {

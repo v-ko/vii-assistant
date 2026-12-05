@@ -454,11 +454,21 @@ class AgentSessionService:
         self.update_agent_defaults(remembered)
         return session_entity_id(backend.name, external_id)
 
-    async def send_prompt(self, session_id: str, text: str) -> str:
+    async def send_prompt(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> str:
         session = self._require_session(session_id)
         backend = self._require_backend_for(session)
         if not session.can_prompt:
             raise PermissionError(f"Session {session_id} does not support prompts")
+        if attachments:
+            return await backend.send_prompt(
+                session.external_id, text, attachments=attachments
+            )
         return await backend.send_prompt(session.external_id, text)
 
     async def cancel_turn(self, session_id: str) -> None:
@@ -522,10 +532,21 @@ class AgentSessionService:
     ) -> dict[str, Any]:
         if method == "send_prompt":
             session_id = _require_str(params, "session_id")
-            text = _require_str(params, "text").strip()
-            if not text:
-                raise ValueError("Prompt text must not be empty")
-            turn_id = await self.send_prompt(session_id, text)
+            raw_text = params.get("text", "")
+            if raw_text is None:
+                raw_text = ""
+            if not isinstance(raw_text, str):
+                raise ValueError("text must be a string")
+            text = raw_text.strip()
+            raw_attachments = params.get("attachments")
+            attachments: list[dict[str, Any]] | None = None
+            if raw_attachments is not None:
+                if not isinstance(raw_attachments, list):
+                    raise ValueError("attachments must be a list")
+                attachments = [a for a in raw_attachments if isinstance(a, dict)]
+            if not text and not attachments:
+                raise ValueError("Prompt text or attachments must not be empty")
+            turn_id = await self.send_prompt(session_id, text, attachments=attachments)
             return {"turn_id": turn_id}
 
         if method == "cancel_turn":

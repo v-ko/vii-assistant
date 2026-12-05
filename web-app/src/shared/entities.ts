@@ -16,6 +16,10 @@ export interface AgentSessionData extends EntityData {
   can_cancel: boolean;
   can_approve: boolean;
   has_history: boolean;
+  pinned: boolean;
+  settled: boolean;
+  snoozed: boolean;
+  is_subagent: boolean;
 }
 
 @entityType("AgentSession")
@@ -36,6 +40,10 @@ export class AgentSession extends Entity<AgentSessionData> {
       can_cancel: data.can_cancel ?? true,
       can_approve: data.can_approve ?? true,
       has_history: data.has_history ?? false,
+      pinned: data.pinned ?? false,
+      settled: data.settled ?? false,
+      snoozed: data.snoozed ?? false,
+      is_subagent: data.is_subagent ?? false,
     });
   }
 
@@ -51,6 +59,10 @@ export class AgentSession extends Entity<AgentSessionData> {
   get can_cancel(): boolean { return this._data.can_cancel; }
   get can_approve(): boolean { return this._data.can_approve; }
   get has_history(): boolean { return this._data.has_history; }
+  get pinned(): boolean { return this._data.pinned; }
+  get settled(): boolean { return this._data.settled; }
+  get snoozed(): boolean { return this._data.snoozed; }
+  get is_subagent(): boolean { return this._data.is_subagent; }
 }
 
 export interface PermissionRequestData extends EntityData {
@@ -109,6 +121,10 @@ export class AgentSessionVS extends ProjectedViewState {
   get can_cancel(): boolean { return this._data.can_cancel; }
   get can_approve(): boolean { return this._data.can_approve; }
   get has_history(): boolean { return this._data.has_history; }
+  get pinned(): boolean { return this._data.pinned; }
+  get settled(): boolean { return this._data.settled; }
+  get snoozed(): boolean { return this._data.snoozed; }
+  get is_subagent(): boolean { return this._data.is_subagent; }
 }
 
 export class PermissionRequestVS extends ProjectedViewState {

@@ -83,6 +83,13 @@ def map_session_info(
         working_directory=work_dir,
         modified_at=str(thread.get("updatedAt") or thread.get("createdAt") or ""),
         capabilities=T3_CAPABILITIES,
+        pinned=bool(thread.get("pinned")),
+        settled=bool(thread.get("settled") or thread.get("settledAt")),
+        snoozed=bool(thread.get("snoozed") or thread.get("snoozedUntil")),
+        is_subagent=bool(
+            thread.get("parentThreadId")
+            or thread.get("relationshipToParent") == "subagent"
+        ),
     )
 
 
@@ -163,10 +170,17 @@ def _map_attachments(raw: Any) -> list[MediaRef]:
     for att in raw:
         if not isinstance(att, dict):
             continue
+        raw_path = att.get("path")
+        if isinstance(raw_path, str) and raw_path:
+            mapped_path = raw_path
+        elif isinstance(att.get("id"), str) and att["id"]:
+            mapped_path = f"t3:{att['id']}"
+        else:
+            mapped_path = str(att.get("name") or "")
         out.append(
             {
                 "hash": att.get("hash") if isinstance(att.get("hash"), str) else None,
-                "path": str(att.get("path") or att.get("name") or att.get("id") or ""),
+                "path": mapped_path,
                 "mime": str(
                     att.get("mimeType") or att.get("mime") or "application/octet-stream"
                 ),

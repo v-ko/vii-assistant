@@ -24,6 +24,10 @@ class AgentSession(Entity):
     can_cancel: bool = True
     can_approve: bool = True
     has_history: bool = False
+    pinned: bool = False
+    settled: bool = False
+    snoozed: bool = False
+    is_subagent: bool = False
 
 
 @entity_type

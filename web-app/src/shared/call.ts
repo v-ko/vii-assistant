@@ -2,6 +2,7 @@ import { type LinkStatus, PeerLink, type Signal } from "sivkit/peers/peerLink";
 
 export const AGENT_SYNC_CHANNEL = "agent-sync";
 export const RPC_CHANNEL = "rpc";
+export const BLOBS_CHANNEL = "blobs";
 export const CHAT_CHANNEL_PREFIX = "chat:";
 
 export function chatChannelLabel(sessionId: string): string {
@@ -82,7 +83,7 @@ export function createDataLink(options: DataLinkOptions): DataLink {
             : ("audio" as const),
         ]
       : [];
-    await link.call(tracks, [AGENT_SYNC_CHANNEL, RPC_CHANNEL]);
+    await link.call(tracks, [AGENT_SYNC_CHANNEL, RPC_CHANNEL, BLOBS_CHANNEL]);
   }
 
   return {

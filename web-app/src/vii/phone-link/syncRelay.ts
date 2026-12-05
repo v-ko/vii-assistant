@@ -17,11 +17,12 @@ export function relayDataChannel(
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
   const url = `${protocol}//${location.host}${wsPath}`;
   const label = channel.label || wsPath;
-  const queued: string[] = [];
+  const queued: Array<string | ArrayBuffer> = [];
   let ws: WebSocket | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retries = 0;
   let closed = false;
+  channel.binaryType = "arraybuffer";
 
   const stop = () => {
     if (closed) return;
@@ -41,6 +42,7 @@ export function relayDataChannel(
   const openWs = () => {
     if (closed || channel.readyState !== "open") return;
     const socket = new WebSocket(url, [WS_AUTH_SUBPROTOCOL, apiToken]);
+    socket.binaryType = "arraybuffer";
     ws = socket;
 
     socket.onopen = () => {
@@ -54,7 +56,17 @@ export function relayDataChannel(
     socket.onmessage = (event) => {
       if (closed || ws !== socket) return;
       if (channel.readyState === "open") {
-        channel.send(typeof event.data === "string" ? event.data : String(event.data));
+        if (typeof event.data === "string") {
+          channel.send(event.data);
+        } else if (event.data instanceof ArrayBuffer) {
+          channel.send(event.data);
+        } else if (event.data instanceof Blob) {
+          event.data.arrayBuffer().then((buf) => {
+            if (!closed && channel.readyState === "open") channel.send(buf);
+          }, () => {});
+        } else {
+          channel.send(String(event.data));
+        }
       }
     };
 
@@ -78,11 +90,20 @@ export function relayDataChannel(
   };
 
   channel.onmessage = (event) => {
-    const data = typeof event.data === "string" ? event.data : String(event.data);
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(data);
+    const deliver = (payload: string | ArrayBuffer) => {
+      if (closed) return;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(payload);
+      } else {
+        queued.push(payload);
+      }
+    };
+    if (typeof event.data === "string" || event.data instanceof ArrayBuffer) {
+      deliver(event.data);
+    } else if (event.data instanceof Blob) {
+      event.data.arrayBuffer().then(deliver, () => {});
     } else {
-      queued.push(data);
+      deliver(String(event.data));
     }
   };
 

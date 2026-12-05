@@ -9,6 +9,7 @@ import {
   webSocketTransport,
 } from "sivkit/storage/sync/WebSocketSyncedStore";
 import { WS_AUTH_SUBPROTOCOL } from "./rpcClient";
+import { type MediaRef, Message } from "./trajectory";
 import {
   extractLatestAssistantText,
   normalizeTextAppendFrame,
@@ -62,6 +63,7 @@ export class SessionChatLink {
   readonly sessionId: string;
   readonly store = new InMemoryStore();
   messages: ChatMessage[] = [];
+  attachments: MediaRef[] = [];
   latestAssistantText = "";
   synced = false;
   error = "";
@@ -80,6 +82,7 @@ export class SessionChatLink {
     this.log = log;
     makeObservable(this, {
       messages: observable.ref,
+      attachments: observable.ref,
       latestAssistantText: observable,
       synced: observable,
       error: observable,
@@ -150,8 +153,19 @@ export class SessionChatLink {
   private reproject(): void {
     const projected = projectTrajectoryMessages(this.store);
     const latest = extractLatestAssistantText(this.store);
+    const seen = new Set<string>();
+    const imageRefs: MediaRef[] = [];
+    for (const entity of this.store.find({})) {
+      if (!(entity instanceof Message)) continue;
+      for (const ref of entity.attachments) {
+        if (!ref.path || !ref.mime.startsWith("image/") || seen.has(ref.path)) continue;
+        seen.add(ref.path);
+        imageRefs.push(ref);
+      }
+    }
     runInAction(() => {
       this.messages = projected;
+      this.attachments = imageRefs;
       this.latestAssistantText = latest;
     });
   }

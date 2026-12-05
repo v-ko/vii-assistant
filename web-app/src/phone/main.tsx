@@ -1,9 +1,22 @@
 import type { ChatMessage } from "@misli/chat-ui";
 import { observer } from "mobx-react-lite";
-import { StrictMode, useEffect, useMemo, useRef, useState } from "react";
+import { type ClipboardEvent, StrictMode, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { CacheFileStoreAdapter } from "sivkit/storage/file-store/CacheFileStoreAdapter";
+import {
+  CachedFileStoreAdapter,
+  DataChannelFileStoreAdapter,
+  dataChannelBlobTransport,
+} from "sivkit/storage/file-store/DataChannelFileStoreAdapter";
+import type { FileStoreAdapter } from "sivkit/storage/file-store/FileStoreAdapter";
+import { InMemoryFileStoreAdapter } from "sivkit/storage/file-store/InMemoryFileStoreAdapter";
 import "../shared/chatStyles.css";
-import { AGENT_SYNC_CHANNEL, parseChatChannelLabel, RPC_CHANNEL } from "../shared/call";
+import {
+  AGENT_SYNC_CHANNEL,
+  BLOBS_CHANNEL,
+  parseChatChannelLabel,
+  RPC_CHANNEL,
+} from "../shared/call";
 import { ChatTranscript } from "../shared/ChatTranscript";
 import { NewChatSheet } from "../shared/NewChatSheet";
 import { PermissionCard } from "../shared/PermissionCard";
@@ -14,8 +27,10 @@ import {
 } from "../shared/rpcClient";
 import { SessionChatLink } from "../shared/SessionChatLink";
 import { SessionRoster } from "../shared/SessionRoster";
+import type { MediaRef } from "../shared/trajectory";
 import { phoneActions } from "./actions";
 import { AgentControlLink } from "./agentLink";
+import { prepareImageForUpload, readClipboardImage } from "./images";
 import {
   acquireDictationFocus,
   type AudioDevice,
@@ -394,11 +409,62 @@ const CallAudioBar = observer(function CallAudioBar({
   );
 });
 
+interface PendingAttachment {
+  id: string;
+  name: string;
+  previewUrl: string;
+  mediaRef: MediaRef | null;
+  uploading: boolean;
+  error?: string;
+}
+
+function LazyBlobImage({
+  mediaRef,
+  fileStore,
+}: {
+  mediaRef: MediaRef;
+  fileStore: FileStoreAdapter;
+}) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+    setFailed(false);
+    fileStore.getFile(mediaRef.path).then(
+      (blob) => {
+        if (!active) return;
+        objectUrl = URL.createObjectURL(blob);
+        setSrc(objectUrl);
+      },
+      () => {
+        if (active) setFailed(true);
+      },
+    );
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [fileStore, mediaRef.path]);
+
+  if (failed) return null;
+  if (!src) {
+    return <div className="attach-thumb loading muted">…</div>;
+  }
+  return (
+    <a href={src} target="_blank" rel="noopener noreferrer" className="attach-thumb">
+      <img src={src} alt={mediaRef.path} />
+    </a>
+  );
+}
+
 const SessionDetail = observer(function SessionDetail({
   state,
   session,
   chatLink,
   rpcClient,
+  fileStore,
   sessionHandle,
   onSend,
   onCancel,
@@ -408,13 +474,21 @@ const SessionDetail = observer(function SessionDetail({
   session: AgentSessionVS;
   chatLink: SessionChatLink | null;
   rpcClient: AgentRpcClient | null;
+  fileStore: FileStoreAdapter | null;
   sessionHandle: PhoneSessionHandle | null;
-  onSend: (text: string) => Promise<void>;
+  onSend: (text: string, attachments?: MediaRef[]) => Promise<void>;
   onCancel: () => void;
   onDecide: (permissionId: string, decision: "approve" | "deny", note: string) => void;
 }) {
   const native = hasNativeVoice();
   const useDesktopStt = state.sttMode === "desktop" || !native;
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [attachError, setAttachError] = useState("");
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const attachSeqRef = useRef(0);
   const batcherRef = useRef(new SpeechBatcher());
   const trackerRef = useRef(new VoiceReplyTracker());
   const dictationIdRef = useRef<string | null>(null);
@@ -451,6 +525,11 @@ const SessionDetail = observer(function SessionDetail({
         releaseDictationFocus()?.catch(() => {});
         setInSession(false)?.catch(() => {});
       }
+      for (const att of pendingAttachmentsRef.current) {
+        URL.revokeObjectURL(att.previewUrl);
+      }
+      setPendingAttachments([]);
+      setAttachError("");
     };
   }, [native, session.id]);
 
@@ -704,11 +783,100 @@ const SessionDetail = observer(function SessionDetail({
       cancelListening()?.catch(() => {});
     }
     if (native) releaseDictationFocus()?.catch(() => {});
+    for (const att of pendingAttachmentsRef.current) {
+      URL.revokeObjectURL(att.previewUrl);
+    }
+    setPendingAttachments([]);
+    setAttachError("");
     phoneActions.clearDraft(state);
   };
 
+  const attachBlobs = async (blobs: Blob[], fallbackName: string) => {
+    if (!fileStore) {
+      setAttachError("Blob channel not connected yet");
+      return;
+    }
+    setAttachError("");
+    for (const raw of blobs) {
+      if (raw.type && !raw.type.startsWith("image/")) continue;
+      const id = `att-${++attachSeqRef.current}`;
+      const prepared = await prepareImageForUpload(raw, fallbackName);
+      const previewUrl = URL.createObjectURL(prepared.blob);
+      setPendingAttachments((prev) => [
+        ...prev,
+        { id, name: prepared.name, previewUrl, mediaRef: null, uploading: true },
+      ]);
+      try {
+        const res = await fileStore.addFile(prepared.blob, prepared.name);
+        const mediaRef: MediaRef = {
+          hash: res.hash || null,
+          path: res.path,
+          mime: prepared.mime,
+          width: prepared.width,
+          height: prepared.height,
+          byte_size: prepared.blob.size,
+        };
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.id === id ? { ...item, mediaRef, uploading: false } : item,
+          ),
+        );
+      } catch (err: any) {
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.id === id
+              ? { ...item, uploading: false, error: String(err?.message || err) }
+              : item,
+          ),
+        );
+      }
+    }
+  };
+
+  const removePendingAttachment = (id: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((a) => a.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((a) => a.id !== id);
+    });
+  };
+
+  const handlePasteImages = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const images: Blob[] = [];
+    for (const item of items) {
+      if (item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) images.push(file);
+      }
+    }
+    if (images.length > 0) {
+      e.preventDefault();
+      void attachBlobs(images, "clipboard.png");
+    }
+  };
+
+  const handlePasteButton = async () => {
+    setAttachError("");
+    try {
+      const blob = await readClipboardImage();
+      if (!blob) {
+        setAttachError("No image found in clipboard");
+        return;
+      }
+      await attachBlobs([blob], "clipboard.png");
+    } catch (err: any) {
+      setAttachError(String(err?.message || "Clipboard image access unavailable"));
+    }
+  };
+
+  const readyAttachments = pendingAttachments
+    .filter((a): a is PendingAttachment & { mediaRef: MediaRef } => a.mediaRef !== null)
+    .map((a) => a.mediaRef);
+  const uploadingAttachments = pendingAttachments.some((a) => a.uploading);
+
   const handleSend = async () => {
-    if (!session.can_prompt || state.transcribing || state.sending) return;
+    if (!session.can_prompt || state.transcribing || state.sending || uploadingAttachments) return;
     const targetSessionId = session.id;
     let textToSend = draftText;
 
@@ -738,9 +906,9 @@ const SessionDetail = observer(function SessionDetail({
           phoneActions.setTranscribing(state, false);
         }
       }
-      if (!textToSend) return;
+      if (!textToSend && readyAttachments.length === 0) return;
     } else {
-      if (!textToSend) return;
+      if (!textToSend && readyAttachments.length === 0) return;
       if (!useDesktopStt && state.listening) {
         cancelListening()?.catch(() => {});
         if (native) releaseDictationFocus()?.catch(() => {});
@@ -749,11 +917,17 @@ const SessionDetail = observer(function SessionDetail({
       }
     }
 
-    const payload = formatInterruptPrompt(textToSend, state.interruptWords);
+    const payload = textToSend ? formatInterruptPrompt(textToSend, state.interruptWords) : "";
+    const toSendAttachments = readyAttachments.length > 0 ? readyAttachments : undefined;
     phoneActions.setSending(state, true);
     try {
-      await onSend(payload);
+      await onSend(payload, toSendAttachments);
       if (state.selectedSessionId === targetSessionId) {
+        for (const att of pendingAttachmentsRef.current) {
+          URL.revokeObjectURL(att.previewUrl);
+        }
+        setPendingAttachments([]);
+        setAttachError("");
         phoneActions.afterSend(state);
       }
     } catch {
@@ -818,10 +992,71 @@ const SessionDetail = observer(function SessionDetail({
               : "No reply yet."
           }
         />
+
+        {fileStore && chatLink && chatLink.attachments.length > 0 && (
+          <div className="attach-strip">
+            {chatLink.attachments.map((ref) => (
+              <LazyBlobImage key={ref.path} mediaRef={ref} fileStore={fileStore} />
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* Bottom dock: prompt line edit + big Cancel/Send + call controls */}
+      {/* Bottom dock: attachments + prompt line edit + big Cancel/Send + call controls */}
       <div className="session-dock">
+        <input
+          ref={galleryInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const files = Array.from(e.target.files ?? []);
+            e.target.value = "";
+            if (files.length > 0) void attachBlobs(files, "photo.jpg");
+          }}
+        />
+        <input
+          ref={cameraInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const files = Array.from(e.target.files ?? []);
+            e.target.value = "";
+            if (files.length > 0) void attachBlobs(files, "camera.jpg");
+          }}
+        />
+
+        {pendingAttachments.length > 0 && (
+          <div className="attach-strip">
+            {pendingAttachments.map((att) => (
+              <div key={att.id} className="attach-thumb">
+                <img src={att.previewUrl} alt={att.name} />
+                {att.uploading && <span className="attach-badge">…</span>}
+                {att.error && (
+                  <span className="attach-badge error" title={att.error}>
+                    !
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="attach-remove"
+                  aria-label="Remove attachment"
+                  onClick={() => removePendingAttachment(att.id)}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        {attachError && (
+          <div className="muted" style={{ color: "var(--red)" }}>
+            {attachError}
+          </div>
+        )}
         {(state.startingDictation ||
           state.listening ||
           state.transcribing ||
@@ -872,6 +1107,33 @@ const SessionDetail = observer(function SessionDetail({
           </div>
         )}
 
+        <div className="row" style={{ gap: 6 }}>
+          <button
+            type="button"
+            className="chip"
+            disabled={!canOperate || !session.can_prompt || !fileStore}
+            onClick={() => galleryInputRef.current?.click()}
+          >
+            Gallery
+          </button>
+          <button
+            type="button"
+            className="chip"
+            disabled={!canOperate || !session.can_prompt || !fileStore}
+            onClick={() => cameraInputRef.current?.click()}
+          >
+            Camera
+          </button>
+          <button
+            type="button"
+            className="chip"
+            disabled={!canOperate || !session.can_prompt || !fileStore}
+            onClick={() => void handlePasteButton()}
+          >
+            Paste
+          </button>
+        </div>
+
         <textarea
           rows={2}
           placeholder={
@@ -883,10 +1145,11 @@ const SessionDetail = observer(function SessionDetail({
                   ? useDesktopStt
                     ? "Listening… tap Send to submit or Pause to review"
                     : "Listening…"
-                  : "Prompt…"
+                  : "Prompt… (or paste image)"
           }
           disabled={!session.can_prompt || state.transcribing || state.sending}
           value={state.prompt}
+          onPaste={handlePasteImages}
           onChange={(e) => phoneActions.setPrompt(state, e.target.value)}
         />
 
@@ -898,7 +1161,8 @@ const SessionDetail = observer(function SessionDetail({
               !state.startingDictation &&
               !state.listening &&
               !state.transcribing &&
-              !draftText
+              !draftText &&
+              pendingAttachments.length === 0
             }
             onClick={handleCancelDraft}
           >
@@ -912,11 +1176,20 @@ const SessionDetail = observer(function SessionDetail({
               state.startingDictation ||
               state.transcribing ||
               state.sending ||
-              (!draftText && !(useDesktopStt && state.listening))
+              uploadingAttachments ||
+              (!draftText &&
+                readyAttachments.length === 0 &&
+                !(useDesktopStt && state.listening))
             }
             onClick={() => void handleSend()}
           >
-            {state.sending ? "Sending…" : state.transcribing ? "Transcribing…" : "Send"}
+            {state.sending
+              ? "Sending…"
+              : state.transcribing
+                ? "Transcribing…"
+                : uploadingAttachments
+                  ? "Uploading…"
+                  : "Send"}
           </button>
         </div>
 
@@ -980,6 +1253,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   const [connectSeq, setConnectSeq] = useState(() => (loadPairing() ? 1 : 0));
   const [activeChatLink, setActiveChatLink] = useState<SessionChatLink | null>(null);
   const [rpcClient, setRpcClient] = useState<AgentRpcClient | null>(null);
+  const [fileStore, setFileStore] = useState<FileStoreAdapter | null>(null);
   const [sessionHandle, setSessionHandle] = useState<PhoneSessionHandle | null>(null);
   const [creatingChat, setCreatingChat] = useState(false);
   const [createError, setCreateError] = useState("");
@@ -988,8 +1262,32 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   const lastSyncedPushRef = useRef<{ client: AgentRpcClient; token: string } | null>(null);
   const controlRef = useRef<AgentControlLink | null>(null);
   const rpcRef = useRef<AgentRpcClient | null>(null);
+  const blobRemoteRef = useRef<DataChannelFileStoreAdapter | null>(null);
+  const localCacheRef = useRef<FileStoreAdapter | null>(null);
   const sessionHandleRef = useRef<PhoneSessionHandle | null>(null);
   const chatLinkRef = useRef<SessionChatLink | null>(null);
+
+  // Initialize local Cache API store once for read-through blob caching.
+  useEffect(() => {
+    let active = true;
+    const initLocal = async () => {
+      if (typeof caches !== "undefined") {
+        try {
+          const cacheStore = new CacheFileStoreAdapter("phone", "vii-blobs");
+          await cacheStore.init();
+          if (active) localCacheRef.current = cacheStore;
+          return;
+        } catch {
+          // Fall back to in-memory cache when Cache API is unavailable.
+        }
+      }
+      if (active) localCacheRef.current = new InMemoryFileStoreAdapter();
+    };
+    void initLocal();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!hasNativePush()) return;
@@ -1071,6 +1369,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
     if (connectSeq === 0) return;
     let disposed = false;
     let rpcRetryTimer: ReturnType<typeof setTimeout> | undefined;
+    let blobRetryTimer: ReturnType<typeof setTimeout> | undefined;
     let chatRetryTimer: ReturnType<typeof setTimeout> | undefined;
     const log = (line: string) => phoneActions.appendLog(state, line);
     const handle = startPhone(pairingOffer, {
@@ -1109,6 +1408,28 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
           }
           return;
         }
+        if (channel.label === BLOBS_CHANNEL) {
+          clearTimeout(blobRetryTimer);
+          blobRemoteRef.current?.close();
+          const transport = dataChannelBlobTransport(channel);
+          const remote = new DataChannelFileStoreAdapter(transport);
+          blobRemoteRef.current = remote;
+          const local = localCacheRef.current ?? new InMemoryFileStoreAdapter();
+          const wrapped: FileStoreAdapter = new CachedFileStoreAdapter(local, remote);
+          setFileStore(wrapped);
+          const prevOnClose = transport.onClose;
+          transport.onClose = () => {
+            prevOnClose?.();
+            if (disposed || blobRemoteRef.current !== remote) return;
+            setFileStore(null);
+            blobRetryTimer = setTimeout(() => {
+              if (!disposed && state.linkStatus === "connected") {
+                sessionHandleRef.current?.reopenBlobsChannel();
+              }
+            }, 1500);
+          };
+          return;
+        }
         const chatSessionId = parseChatChannelLabel(channel.label);
         if (chatSessionId && state.selectedSessionId === chatSessionId) {
           clearTimeout(chatRetryTimer);
@@ -1136,6 +1457,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
     return () => {
       disposed = true;
       clearTimeout(rpcRetryTimer);
+      clearTimeout(blobRetryTimer);
       clearTimeout(chatRetryTimer);
       handle.stop();
       sessionHandleRef.current = null;
@@ -1146,6 +1468,9 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
       rpcRef.current = null;
       setRpcClient(null);
       phoneActions.setRpcReady(state, false);
+      blobRemoteRef.current?.close();
+      blobRemoteRef.current = null;
+      setFileStore(null);
       chatLinkRef.current?.close();
       chatLinkRef.current = null;
       setActiveChatLink(null);
@@ -1173,7 +1498,11 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
     };
   }, [selectedSessionId, selectedHasHistory]);
 
-  const handleSendPrompt = async (sessionId: string, text: string): Promise<void> => {
+  const handleSendPrompt = async (
+    sessionId: string,
+    text: string,
+    attachments?: MediaRef[],
+  ): Promise<void> => {
     phoneActions.setRpcError(state, "");
     const rpc = rpcRef.current;
     if (!rpc) {
@@ -1182,7 +1511,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
       throw err;
     }
     try {
-      await rpc.sendPrompt(sessionId, text);
+      await rpc.sendPrompt(sessionId, text, attachments);
     } catch (err: any) {
       phoneActions.setRpcError(state, String(err?.message || err));
       throw err;
@@ -1306,8 +1635,9 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
           session={selectedSession}
           chatLink={activeChatLink}
           rpcClient={rpcClient}
+          fileStore={fileStore}
           sessionHandle={sessionHandle}
-          onSend={(text) => handleSendPrompt(selectedSession.id, text)}
+          onSend={(text, attachments) => handleSendPrompt(selectedSession.id, text, attachments)}
           onCancel={() => handleCancelTurn(selectedSession.id)}
           onDecide={handleDecidePermission}
         />

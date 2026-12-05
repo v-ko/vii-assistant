@@ -9,6 +9,7 @@ import type { TrustedDevice, TrustStore } from "sivkit/peers/trust";
 import { type Account, type Envelope, XmppSignaling } from "sivkit/peers/xmppSignaling";
 import {
   AGENT_SYNC_CHANNEL,
+  BLOBS_CHANNEL,
   createDataLink,
   parseChatChannelLabel,
   RPC_CHANNEL,
@@ -109,6 +110,7 @@ export async function startLink(log: Log): Promise<void> {
   const resolveRelayPath = (label: string): string | null => {
     if (label === AGENT_SYNC_CHANNEL) return "/ws/agent-sync";
     if (label === RPC_CHANNEL) return "/ws/agent-rpc";
+    if (label === BLOBS_CHANNEL) return "/ws/blobs";
     const sessionId = parseChatChannelLabel(label);
     if (sessionId) return `/ws/chat-sync/${encodeURIComponent(sessionId)}?client=phone`;
     return null;
