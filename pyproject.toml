@@ -36,6 +36,7 @@ inference = [
   "fastapi",
   "uvicorn",
   "json-repair",
+  "huggingface_hub",
   "transformers",
   "torch",
   "torchvision",

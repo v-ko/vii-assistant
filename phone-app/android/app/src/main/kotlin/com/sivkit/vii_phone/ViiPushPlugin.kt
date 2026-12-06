@@ -10,6 +10,7 @@ import com.sivkit.webview.SivkitCall
 import com.sivkit.webview.SivkitHost
 import com.sivkit.webview.SivkitPlugin
 import java.lang.ref.WeakReference
+import java.security.MessageDigest
 
 /**
  * Native bridge for FCM token registration, notification permission, and push/call launch intents.
@@ -61,19 +62,33 @@ class ViiPushPlugin : SivkitPlugin {
         val type = intent.getStringExtra(ViiMessagingService.EXTRA_PUSH_TYPE)
         if (type.isNullOrEmpty()) return
 
+        // Reject spoofed notification extras sent to the exported MainActivity by external apps.
+        val providedSecret = intent.getStringExtra(ViiMessagingService.EXTRA_LAUNCH_SECRET).orEmpty()
+        val ctx = host?.context
+        val expectedSecret = ctx?.let { ViiMessagingService.getOrCreateLaunchSecret(it) }.orEmpty()
+        val secretValid = expectedSecret.isNotEmpty() && MessageDigest.isEqual(
+            providedSecret.toByteArray(Charsets.UTF_8),
+            expectedSecret.toByteArray(Charsets.UTF_8),
+        )
+
         val action = intent.getStringExtra(ViiMessagingService.EXTRA_PUSH_ACTION) ?: "open"
         val sessionId = intent.getStringExtra(ViiMessagingService.EXTRA_SESSION_ID).orEmpty()
         val callId = intent.getStringExtra(ViiMessagingService.EXTRA_CALL_ID).orEmpty()
+        val replyId = intent.getStringExtra(ViiMessagingService.EXTRA_REPLY_ID).orEmpty()
         val title = intent.getStringExtra(ViiMessagingService.EXTRA_TITLE).orEmpty()
         val body = intent.getStringExtra(ViiMessagingService.EXTRA_BODY).orEmpty()
 
         // Clear extras so a subsequent configuration change does not re-trigger the launch.
+        intent.removeExtra(ViiMessagingService.EXTRA_LAUNCH_SECRET)
         intent.removeExtra(ViiMessagingService.EXTRA_PUSH_TYPE)
         intent.removeExtra(ViiMessagingService.EXTRA_PUSH_ACTION)
         intent.removeExtra(ViiMessagingService.EXTRA_SESSION_ID)
         intent.removeExtra(ViiMessagingService.EXTRA_CALL_ID)
+        intent.removeExtra(ViiMessagingService.EXTRA_REPLY_ID)
         intent.removeExtra(ViiMessagingService.EXTRA_TITLE)
         intent.removeExtra(ViiMessagingService.EXTRA_BODY)
+
+        if (!secretValid) return
 
         if (type == "call") {
             host?.context?.let { ViiMessagingService.cancelCallNotification(it) }
@@ -84,6 +99,7 @@ class ViiPushPlugin : SivkitPlugin {
             "action" to action,
             "sessionId" to sessionId,
             "callId" to callId,
+            "replyId" to replyId,
             "title" to title,
             "body" to body,
         )
@@ -230,6 +246,7 @@ class ViiPushPlugin : SivkitPlugin {
             type: String,
             sessionId: String,
             callId: String,
+            replyId: String,
             title: String,
             body: String,
         ) {
@@ -242,6 +259,7 @@ class ViiPushPlugin : SivkitPlugin {
                     "type" to type,
                     "sessionId" to sessionId,
                     "callId" to callId,
+                    "replyId" to replyId,
                     "title" to title,
                     "body" to body,
                 ),

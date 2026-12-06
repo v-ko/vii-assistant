@@ -265,3 +265,110 @@ export class AgentSettingsVS extends ProjectedViewState {
   get catalog_json(): string { return this._data.catalog_json; }
   get catalog(): AgentCatalog { return parseAgentCatalog(this._data.catalog_json); }
 }
+
+export interface VoiceWordTiming {
+  word: string;
+  start_ms: number;
+  end_ms: number;
+}
+
+export function parseWordTimings(raw: string): VoiceWordTiming[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: VoiceWordTiming[] = [];
+    for (const item of parsed) {
+      if (item && typeof item === "object" && typeof item.word === "string" && item.word) {
+        out.push({
+          word: item.word,
+          start_ms: Number.isFinite(item.start_ms) ? Math.max(0, Number(item.start_ms)) : 0,
+          end_ms: Number.isFinite(item.end_ms) ? Math.max(0, Number(item.end_ms)) : 0,
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export interface VoiceReplyData extends EntityData {
+  session_id: string;
+  summary: string;
+  speech: string;
+  audio_path: string;
+  audio_mime: string;
+  sample_rate: number;
+  duration_ms: number;
+  word_timings_json: string;
+  status: string;
+  heard_char_offset: number;
+  played: boolean;
+  created_at: string;
+}
+
+@entityType("VoiceReply")
+export class VoiceReply extends Entity<VoiceReplyData> {
+  constructor(data: Partial<VoiceReplyData> = {}) {
+    super({
+      id: data.id ?? "",
+      parent_id: data.parent_id ?? "",
+      session_id: data.session_id ?? "",
+      summary: data.summary ?? "",
+      speech: data.speech ?? "",
+      audio_path: data.audio_path ?? "",
+      audio_mime: data.audio_mime ?? "",
+      sample_rate: data.sample_rate ?? 24000,
+      duration_ms: data.duration_ms ?? 0,
+      word_timings_json: data.word_timings_json ?? "[]",
+      status: data.status ?? "ready",
+      heard_char_offset: data.heard_char_offset ?? 0,
+      played: data.played ?? false,
+      created_at: data.created_at ?? "",
+    });
+  }
+
+  get session_id(): string { return this._data.session_id; }
+  get summary(): string { return this._data.summary; }
+  get speech(): string { return this._data.speech; }
+  get audio_path(): string { return this._data.audio_path; }
+  get audio_mime(): string { return this._data.audio_mime; }
+  get sample_rate(): number { return this._data.sample_rate; }
+  get duration_ms(): number { return this._data.duration_ms; }
+  get word_timings_json(): string { return this._data.word_timings_json; }
+  get status(): string { return this._data.status; }
+  get heard_char_offset(): number { return this._data.heard_char_offset; }
+  get played(): boolean { return this._data.played; }
+  get created_at(): string { return this._data.created_at; }
+}
+
+export class VoiceReplyVS extends ProjectedViewState {
+  _data: VoiceReplyData;
+
+  constructor(entity: VoiceReply) {
+    super();
+    this._data = entity.data();
+    makeObservable(this, { _data: observable });
+  }
+
+  update(entity: VoiceReply): void {
+    assertInProjection();
+    this._data = entity.data();
+  }
+
+  get id(): string { return this._data.id; }
+  get session_id(): string { return this._data.session_id; }
+  get summary(): string { return this._data.summary; }
+  get speech(): string { return this._data.speech; }
+  get audio_path(): string { return this._data.audio_path; }
+  get audio_mime(): string { return this._data.audio_mime; }
+  get sample_rate(): number { return this._data.sample_rate; }
+  get duration_ms(): number { return this._data.duration_ms; }
+  get word_timings_json(): string { return this._data.word_timings_json; }
+  get wordTimings(): VoiceWordTiming[] { return parseWordTimings(this._data.word_timings_json); }
+  get status(): string { return this._data.status; }
+  get heard_char_offset(): number { return this._data.heard_char_offset; }
+  get played(): boolean { return this._data.played; }
+  get created_at(): string { return this._data.created_at; }
+}

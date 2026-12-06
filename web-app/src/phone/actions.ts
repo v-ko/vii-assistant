@@ -92,9 +92,8 @@ class PhoneActions {
     state.listening = false;
     state.transcribing = false;
     state.sending = false;
-    state.speaking = false;
     state.voiceError = "";
-    state.interruptWords = [];
+    state.interruptedTail = "";
   }
 
   @action
@@ -114,8 +113,10 @@ class PhoneActions {
     state.transcribing = false;
     state.sending = false;
     state.speaking = false;
+    state.activePlaybackReplyId = null;
+    state.activePlaybackSessionId = null;
     state.voiceError = "";
-    state.interruptWords = [];
+    state.interruptedTail = "";
   }
 
   // --- Voice / composer state ----------------------------------------------
@@ -171,8 +172,14 @@ class PhoneActions {
   }
 
   @action
-  setSpeaking(state: PhoneAppViewState, speaking: boolean): void {
-    state.speaking = speaking;
+  setActivePlayback(
+    state: PhoneAppViewState,
+    replyId: string | null,
+    sessionId: string | null,
+  ): void {
+    state.activePlaybackReplyId = replyId;
+    state.activePlaybackSessionId = sessionId;
+    state.speaking = replyId !== null;
   }
 
   @action
@@ -181,8 +188,8 @@ class PhoneActions {
   }
 
   @action
-  setInterruptWords(state: PhoneAppViewState, words: string[]): void {
-    state.interruptWords = words;
+  setInterruptedTail(state: PhoneAppViewState, tail: string): void {
+    state.interruptedTail = tail;
   }
 
   @action
@@ -213,7 +220,7 @@ class PhoneActions {
     state.sending = false;
     state.prompt = "";
     state.partial = "";
-    state.interruptWords = [];
+    state.interruptedTail = "";
     state.voiceError = "";
   }
 

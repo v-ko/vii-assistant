@@ -140,7 +140,15 @@ class AgentSessionService:
         self._reply_turns: dict[str, str] = {}
         self._session_stores: dict[tuple[str, int | None], _ManagedSessionStore] = {}
         self._session_locks: dict[tuple[str, int | None], _LockSlot] = {}
+        self._prompt_preprocessor: (
+            Callable[[str, str, bool, str | None], str] | None
+        ) = None
         self._sync_agent_settings()
+
+    def set_prompt_preprocessor(
+        self, hook: Callable[[str, str, bool, str | None], str] | None
+    ) -> None:
+        self._prompt_preprocessor = hook
 
     @property
     def connected(self) -> bool:
@@ -460,16 +468,34 @@ class AgentSessionService:
         text: str,
         *,
         attachments: list[dict[str, Any]] | None = None,
+        voice: bool = False,
+        interrupted_tail: str | None = None,
     ) -> str:
         session = self._require_session(session_id)
         backend = self._require_backend_for(session)
         if not session.can_prompt:
             raise PermissionError(f"Session {session_id} does not support prompts")
-        if attachments:
-            return await backend.send_prompt(
-                session.external_id, text, attachments=attachments
+        commit_cb: Callable[[], None] | None = None
+        if self._prompt_preprocessor is not None:
+            prepared = self._prompt_preprocessor(
+                session.id, text, voice, interrupted_tail
             )
-        return await backend.send_prompt(session.external_id, text)
+            if isinstance(prepared, tuple):
+                outgoing_text, commit_cb = prepared
+            else:
+                outgoing_text = prepared
+        else:
+            outgoing_text = text
+
+        if attachments:
+            turn_id = await backend.send_prompt(
+                session.external_id, outgoing_text, attachments=attachments
+            )
+        else:
+            turn_id = await backend.send_prompt(session.external_id, outgoing_text)
+        if commit_cb is not None:
+            commit_cb()
+        return turn_id
 
     async def cancel_turn(self, session_id: str) -> None:
         session = self._require_session(session_id)
@@ -546,7 +572,17 @@ class AgentSessionService:
                 attachments = [a for a in raw_attachments if isinstance(a, dict)]
             if not text and not attachments:
                 raise ValueError("Prompt text or attachments must not be empty")
-            turn_id = await self.send_prompt(session_id, text, attachments=attachments)
+            raw_voice = params.get("voice", False)
+            if not isinstance(raw_voice, bool):
+                raise ValueError("voice must be a boolean")
+            interrupted_tail = _optional_str(params, "interrupted_tail")
+            turn_id = await self.send_prompt(
+                session_id,
+                text,
+                attachments=attachments,
+                voice=raw_voice,
+                interrupted_tail=interrupted_tail,
+            )
             return {"turn_id": turn_id}
 
         if method == "cancel_turn":

@@ -19,7 +19,8 @@ os.environ.setdefault("LOGLEVEL", "INFO")
 
 import logging
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sivkit.libs.model import load_from_dict
 from sivkit.loop import AsyncioMainLoop, set_main_loop
@@ -40,6 +41,7 @@ from assistant.inference.transcription_service import (
     TRANSCRIPTION_MODELS,
     TranscriptionService,
 )
+from assistant.inference.tts_service import DEFAULT_LANG_CODE, DEFAULT_VOICE, TtsService
 from assistant.logging_config import configure_logging
 from assistant.model_configs import MODEL_SPECS
 
@@ -60,6 +62,7 @@ async def lifespan(app: FastAPI):
     set_main_loop(AsyncioMainLoop())
     app.state.backend = ModelManager()
     app.state.transcription_service = TranscriptionService()
+    app.state.tts_service = TtsService()
     app.state.active_service = None
     try:
         yield
@@ -318,6 +321,56 @@ async def transcribe_audio(body: TranscribeRequest) -> dict[str, Any]:
             {"word": w.word, "start": w.start, "end": w.end} for w in result.words
         ],
     }
+
+
+class TtsRequest(BaseModel):
+    text: str
+    voice: str = DEFAULT_VOICE
+    speed: float = 1.0
+    lang_code: str = DEFAULT_LANG_CODE
+
+
+@app.post("/tts")
+async def synthesize_tts(body: TtsRequest) -> Response:
+    """Synthesize speech with Kokoro-82M and return base64 int16 PCM + word timings."""
+    import base64
+
+    from assistant.inference.tts_service import TtsBusyError
+
+    svc: TtsService = app.state.tts_service
+    try:
+        result = await svc.synthesize_async(
+            body.text,
+            voice=body.voice,
+            speed=body.speed,
+            lang_code=body.lang_code,
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=400
+        )
+    except TtsBusyError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=503
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.error("TTS synthesis failed: %s", exc, exc_info=True)
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=500
+        )
+
+    return JSONResponse(
+        {
+            "status": "success",
+            "audio_pcm16_b64": base64.b64encode(result.pcm16).decode("ascii"),
+            "sample_rate": result.sample_rate,
+            "duration_ms": result.duration_ms,
+            "words": [
+                {"word": w.word, "start_ms": w.start_ms, "end_ms": w.end_ms}
+                for w in result.words
+            ],
+        }
+    )
 
 
 @app.websocket("/ws/context")

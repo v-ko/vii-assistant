@@ -262,6 +262,7 @@ class FcmPushService:
         body: str = "",
         session_id: str = "",
         call_id: str = "",
+        reply_id: str = "",
         token: str | None = None,
     ) -> dict[str, Any]:
         if push_type not in VALID_PUSH_TYPES:
@@ -288,6 +289,15 @@ class FcmPushService:
 
         # Data-only message ensures Android always invokes ViiMessagingService.onMessageReceived
         # even when the app is killed, allowing full-screen CallStyle ringing notifications.
+        data: dict[str, str] = {
+            "type": push_type,
+            "title": title or "Vii",
+            "body": body,
+            "sessionId": session_id,
+            "callId": resolved_call_id,
+        }
+        if reply_id:
+            data["replyId"] = reply_id
         payload = {
             "message": {
                 "token": target_token,
@@ -295,13 +305,7 @@ class FcmPushService:
                     "priority": "HIGH",
                     "ttl": ttl,
                 },
-                "data": {
-                    "type": push_type,
-                    "title": title or "Vii",
-                    "body": body,
-                    "sessionId": session_id,
-                    "callId": resolved_call_id,
-                },
+                "data": data,
             }
         }
 

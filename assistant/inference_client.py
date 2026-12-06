@@ -251,3 +251,39 @@ class InferenceServerClient:
             raise RuntimeError(f"Transcription server error: {error_msg}")
 
         return data
+
+    # ── Text-to-speech ───────────────────────────────────────────
+
+    @property
+    def tts_url(self) -> str:
+        return f"{self.base_url}/tts"
+
+    async def synthesize_speech(
+        self,
+        text: str,
+        *,
+        voice: str = "af_heart",
+        speed: float = 1.0,
+        lang_code: str = "a",
+        timeout: float = 60.0,
+        client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
+        """POST to /tts and return base64 PCM16 audio + word timings."""
+        payload = {
+            "text": text,
+            "voice": voice,
+            "speed": speed,
+            "lang_code": lang_code,
+        }
+        if client is not None:
+            resp = await client.post(self.tts_url, json=payload)
+        else:
+            async with httpx.AsyncClient(timeout=timeout) as c:
+                resp = await c.post(self.tts_url, json=payload)
+
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("status") != "success":
+            error_msg = data.get("error_message", "Unknown TTS server error")
+            raise RuntimeError(f"TTS server error: {error_msg}")
+        return data

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
     from assistant.agents.dictation import PhoneDictationService
     from assistant.agents.service import AgentSessionService
+    from assistant.agents.voice_replies import VoiceReplyService
     from assistant.app.qml_app import ViiQmlApp
     from assistant.services.audio_recording import AudioRecordingService
     from assistant.services.experiments_manager import ExperimentsManager
@@ -44,6 +45,7 @@ class Facade:
     _agent_sessions: AgentSessionService | None = None
     _agent_sync_endpoint: StarletteSyncEndpoint | None = None
     _phone_dictation: PhoneDictationService | None = None
+    _voice_replies: VoiceReplyService | None = None
     _fcm_push: FcmPushService | None = None
     _chat_blobs: BlobStore | None = None
 
@@ -222,6 +224,14 @@ class Facade:
                 "Phone dictation service not initialized; call init_app() first"
             )
         return self._phone_dictation
+
+    @property
+    def voice_replies(self) -> VoiceReplyService:
+        if self._voice_replies is None:
+            raise RuntimeError(
+                "Voice replies service not initialized; call init_app() first"
+            )
+        return self._voice_replies
 
     @property
     def fcm_push(self) -> FcmPushService:

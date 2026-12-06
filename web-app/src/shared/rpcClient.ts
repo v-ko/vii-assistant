@@ -176,6 +176,7 @@ export class AgentRpcClient {
     sessionId: string,
     text: string,
     attachments?: MediaRef[],
+    options?: { voice?: boolean; interruptedTail?: string },
   ): Promise<{ turn_id: string }> {
     const params: Record<string, unknown> = {
       session_id: sessionId,
@@ -183,6 +184,12 @@ export class AgentRpcClient {
     };
     if (attachments && attachments.length > 0) {
       params.attachments = attachments;
+    }
+    if (options?.voice) {
+      params.voice = true;
+    }
+    if (options?.interruptedTail && options.interruptedTail.trim()) {
+      params.interrupted_tail = options.interruptedTail.trim();
     }
     return this.call<{ turn_id: string }>("send_prompt", params);
   }
@@ -251,6 +258,42 @@ export class AgentRpcClient {
 
   registerPushToken(token: string): Promise<{ ok: boolean }> {
     return this.call<{ ok: boolean }>("phone.register_push_token", { token });
+  }
+
+  setActiveSession(
+    sessionId: string | null,
+    foreground = true,
+  ): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>("phone.set_active_session", {
+      session_id: sessionId,
+      foreground,
+    });
+  }
+
+  markVoiceReplyPlayed(
+    replyId: string,
+    heardCharOffset?: number,
+  ): Promise<{ ok: boolean }> {
+    const params: Record<string, unknown> = { reply_id: replyId };
+    if (heardCharOffset !== undefined) params.heard_char_offset = heardCharOffset;
+    return this.call<{ ok: boolean }>("voice.mark_played", params);
+  }
+
+  reportVoiceInterrupted(
+    sessionId: string,
+    replyId: string,
+    positionMs: number,
+    heardTail: string,
+    heardCharOffset?: number,
+  ): Promise<{ ok: boolean }> {
+    const params: Record<string, unknown> = {
+      session_id: sessionId,
+      reply_id: replyId,
+      position_ms: Math.max(0, Math.round(positionMs)),
+      heard_tail: heardTail,
+    };
+    if (heardCharOffset !== undefined) params.heard_char_offset = heardCharOffset;
+    return this.call<{ ok: boolean }>("voice.report_interrupted", params);
   }
 
   onEvent(listener: RpcEventListener): () => void {

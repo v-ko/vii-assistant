@@ -59,3 +59,25 @@ class AgentSettings(Entity):
     default_effort: str = ""
     default_workspace: str = ""
     catalog_json: str = "{}"
+
+
+@entity_type
+class VoiceReply(Entity):
+    """Synced spoken reply produced via the `vii_voice_reply` MCP tool.
+
+    Desktop (`vii`) is the sole writer; phone clients read cached audio blobs over
+    `/ws/blobs` using `audio_path` and report playback/interruption via `/ws/agent-rpc`.
+    """
+
+    session_id: str = ""
+    summary: str = ""
+    speech: str = ""
+    audio_path: str = ""
+    audio_mime: str = ""
+    sample_rate: int = 24000
+    duration_ms: int = 0
+    word_timings_json: str = "[]"
+    status: str = "ready"
+    heard_char_offset: int = 0
+    played: bool = False
+    created_at: str = ""

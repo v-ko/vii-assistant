@@ -41,12 +41,14 @@ function workspaceLabel(path: string): string {
 export const SessionRoster = observer(function SessionRoster({
   sessionsByWorkspace,
   pendingPermissions,
+  unreadVoiceCounts,
   selectedSessionId,
   onSelect,
   emptyMessage = "No active agent sessions.",
 }: {
   sessionsByWorkspace: [string, AgentSessionVS[]][];
   pendingPermissions: PermissionRequestVS[];
+  unreadVoiceCounts?: Map<string, number>;
   selectedSessionId: string | null;
   onSelect: (sessionId: string) => void;
   emptyMessage?: string;
@@ -86,7 +88,14 @@ export const SessionRoster = observer(function SessionRoster({
         return !s.settled && !s.snoozed && !s.is_subagent;
       }
       if (filter === "attention") {
-        return hasPerm || s.status === "inputNeeded" || s.status === "running" || s.status === "error";
+        const unreadVoice = unreadVoiceCounts?.get(s.id) ?? 0;
+        return (
+          hasPerm ||
+          unreadVoice > 0 ||
+          s.status === "inputNeeded" ||
+          s.status === "running" ||
+          s.status === "error"
+        );
       }
       if (filter === "settled") {
         return s.settled || s.snoozed;
@@ -126,6 +135,11 @@ export const SessionRoster = observer(function SessionRoster({
           )}
         </div>
         <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+          {(unreadVoiceCounts?.get(session.id) ?? 0) > 0 && (
+            <span className="pill running" title="Unplayed voice reply">
+              🔊 {unreadVoiceCounts!.get(session.id)}
+            </span>
+          )}
           {session.settled && <span className="pill">settled</span>}
           {session.is_subagent && <span className="pill">sub</span>}
           <span className={`pill ${hasPerm ? "inputNeeded" : session.status}`}>

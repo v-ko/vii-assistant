@@ -3,6 +3,7 @@ import {
   type ChatImagePart,
   type ChatMessage,
   ChatThread,
+  type ChatVoiceReplyPart,
   type ImageUrlResolver,
 } from "@misli/chat-ui";
 import "@misli/chat-ui/styles.css";
@@ -20,6 +21,9 @@ export interface ChatTranscriptProps {
   beforeComposer?: ReactNode;
   resolveImageUrl?: ImageUrlResolver;
   onImageClick?: (resolvedSrc: string, part: ChatImagePart) => void;
+  activeVoiceReplyId?: string | null;
+  onPlayVoiceReply?: (part: ChatVoiceReplyPart) => void;
+  onStopVoiceReply?: (part: ChatVoiceReplyPart) => void;
   onSend?: (text: string) => Promise<void> | void;
   onCancel?: () => Promise<void> | void;
 }
@@ -36,6 +40,9 @@ export function ChatTranscript({
   beforeComposer,
   resolveImageUrl,
   onImageClick,
+  activeVoiceReplyId,
+  onPlayVoiceReply,
+  onStopVoiceReply,
   onSend,
   onCancel,
 }: ChatTranscriptProps) {
@@ -54,6 +61,9 @@ export function ChatTranscript({
       beforeComposer={beforeComposer}
       resolveImageUrl={resolveImageUrl}
       onImageClick={onImageClick}
+      activeVoiceReplyId={activeVoiceReplyId}
+      onPlayVoiceReply={onPlayVoiceReply}
+      onStopVoiceReply={onStopVoiceReply}
       onSend={onSend}
       onCancel={onCancel}
     />

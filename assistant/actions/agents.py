@@ -12,6 +12,7 @@ from assistant.model.agent_control import (
     AgentSession,
     AgentSettings,
     PermissionRequest,
+    VoiceReply,
 )
 
 
@@ -181,3 +182,45 @@ def upsert_agent_settings(store: Store, settings: AgentSettings) -> None:
         store.insert_one(settings)
     else:
         store.update_one(settings)
+
+
+@action("agents.upsert_voice_reply", issuer="service")
+def upsert_voice_reply(store: Store, reply: VoiceReply) -> None:
+    if store.find_one(id=reply.id) is None:
+        store.insert_one(reply)
+    else:
+        store.update_one(reply)
+
+
+@action("agents.update_voice_reply_playback", issuer="service")
+def update_voice_reply_playback(
+    store: Store,
+    reply_id: str,
+    *,
+    played: bool | None = None,
+    heard_char_offset: int | None = None,
+) -> VoiceReply | None:
+    existing = store.find_one(id=reply_id)
+    if not isinstance(existing, VoiceReply):
+        return None
+    updates: dict[str, object] = {}
+    if played is not None and played != existing.played:
+        updates["played"] = played
+    if heard_char_offset is not None:
+        clamped = max(0, int(heard_char_offset))
+        if clamped != existing.heard_char_offset:
+            updates["heard_char_offset"] = clamped
+    if not updates:
+        return existing
+    updated = attrs.evolve(existing, **updates)
+    store.update_one(updated)
+    return updated
+
+
+@action("agents.remove_voice_reply", issuer="service")
+def remove_voice_reply(store: Store, reply_id: str) -> VoiceReply | None:
+    existing = store.find_one(id=reply_id)
+    if isinstance(existing, VoiceReply):
+        store.remove_one(existing)
+        return existing
+    return None

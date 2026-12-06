@@ -6,6 +6,10 @@ from assistant.actions.recording import set_call_active, set_transcribing_active
 from assistant.agents.dictation import PhoneDictationService
 from assistant.agents.service import AgentSessionService
 from assistant.agents.t3_backend import T3Backend
+from assistant.agents.voice_replies import (
+    InferenceServerTtsSynthesizer,
+    VoiceReplyService,
+)
 from assistant.app.headless_app import ViiHeadlessApp
 from assistant.app.qml_app import ViiQmlApp
 from assistant.app.view_state import AppViewState
@@ -133,6 +137,25 @@ def init_app(facade) -> ViiQmlApp:
         recordings_dir=RECORDINGS_DIR,
         max_saved_recordings=MAX_SAVED_RECORDINGS,
     )
+    voice_replies = VoiceReplyService(
+        agent_sessions,
+        facade.chat_blobs,
+        synthesizer=InferenceServerTtsSynthesizer(facade.inference_client),
+        fcm_push=facade.fcm_push,
+    )
+    facade._voice_replies = voice_replies
+
+    def _prepare_voice_prompt(
+        sid: str, text: str, voice: bool, interrupted_tail: str | None
+    ) -> tuple[str, Any]:
+        outgoing, pending_tail = voice_replies.prepare_prompt_with_ack(
+            sid, text, voice=voice, interrupted_tail=interrupted_tail
+        )
+        return outgoing, (
+            lambda: voice_replies.ack_interruption_consumed(sid, pending_tail)
+        )
+
+    agent_sessions.set_prompt_preprocessor(_prepare_voice_prompt)
     _wire_phone_dictation_overlay(facade._phone_dictation, qt_app)
     agent_sessions.start()
 

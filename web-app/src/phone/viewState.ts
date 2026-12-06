@@ -11,11 +11,12 @@ import {
   AgentSessionVS,
   AgentSettingsVS,
   PermissionRequestVS,
+  VoiceReplyVS,
 } from "../shared/entities";
 import type { AudioDevices, MusicMode } from "./native";
 import { loadPairing } from "./session";
 
-export { AgentSessionVS, AgentSettingsVS, PermissionRequestVS };
+export { AgentSessionVS, AgentSettingsVS, PermissionRequestVS, VoiceReplyVS };
 export type { MusicMode };
 export type SttMode = "desktop" | "local";
 export interface LightboxImage {
@@ -32,6 +33,7 @@ export class PhoneAppViewState {
   // Projection-managed state (written only inside projector.ts)
   readonly sessionsById: ObservableMap<string, AgentSessionVS> = observable.map();
   readonly permissionsById: ObservableMap<string, PermissionRequestVS> = observable.map();
+  readonly voiceRepliesById: ObservableMap<string, VoiceReplyVS> = observable.map();
   readonly decidedPermissionIds: ObservableSet<string> = observable.set();
   agentSettings: AgentSettingsVS | null = null;
 
@@ -57,8 +59,10 @@ export class PhoneAppViewState {
   transcribing = false;
   sending = false;
   speaking = false;
+  activePlaybackReplyId: string | null = null;
+  activePlaybackSessionId: string | null = null;
   voiceError = "";
-  interruptWords: string[] = [];
+  interruptedTail = "";
   autoSpeak: boolean;
   sttMode: SttMode;
   musicMode: MusicMode;
@@ -67,13 +71,14 @@ export class PhoneAppViewState {
   constructor(hasNativeVoice: boolean) {
     this.paired = Boolean(loadPairing());
     this.showSettings = !this.paired;
-    this.autoSpeak = hasNativeVoice && localStorage.getItem("autoSpeak") !== "false";
+    this.autoSpeak = localStorage.getItem("autoSpeak") !== "false";
     this.sttMode =
       hasNativeVoice && localStorage.getItem("sttMode") === "local" ? "local" : "desktop";
     this.musicMode = loadMusicMode();
     makeObservable(this, {
       sessionsById: observable,
       permissionsById: observable,
+      voiceRepliesById: observable,
       decidedPermissionIds: observable,
       agentSettings: observable.ref,
       paired: observable,
@@ -95,8 +100,10 @@ export class PhoneAppViewState {
       transcribing: observable,
       sending: observable,
       speaking: observable,
+      activePlaybackReplyId: observable,
+      activePlaybackSessionId: observable,
       voiceError: observable,
-      interruptWords: observable,
+      interruptedTail: observable,
       autoSpeak: observable,
       sttMode: observable,
       musicMode: observable,
@@ -104,6 +111,7 @@ export class PhoneAppViewState {
       selectedSession: computed,
       pendingPermissions: computed,
       selectedPermissions: computed,
+      unplayedVoiceCountsBySession: computed,
       sessionsByWorkspace: computed,
       draftText: computed,
       statusLabel: computed,
@@ -122,6 +130,22 @@ export class PhoneAppViewState {
   get selectedPermissions(): PermissionRequestVS[] {
     if (!this.selectedSessionId) return [];
     return this.pendingPermissions.filter((p) => p.session_id === this.selectedSessionId);
+  }
+
+  get unplayedVoiceCountsBySession(): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const reply of this.voiceRepliesById.values()) {
+      if (!reply.played) {
+        counts.set(reply.session_id, (counts.get(reply.session_id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }
+
+  voiceRepliesForSession(sessionId: string): VoiceReplyVS[] {
+    return Array.from(this.voiceRepliesById.values())
+      .filter((r) => r.session_id === sessionId)
+      .sort((a, b) => a.created_at.localeCompare(b.created_at));
   }
 
   get sessionsByWorkspace(): [string, AgentSessionVS[]][] {

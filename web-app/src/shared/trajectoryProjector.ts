@@ -1,5 +1,5 @@
 // Pure projector turning a per-session sivkit trajectory store into @misli/chat-ui messages.
-import type { ChatMessage, ChatPart } from "@misli/chat-ui";
+import type { ChatMessage, ChatPart, ChatVoiceReplyPart } from "@misli/chat-ui";
 import type { InMemoryStore } from "sivkit/storage/domain-store/InMemoryStore";
 import {
   type MediaRef,
@@ -113,6 +113,171 @@ function resultKey(runId: string, callId: string): string {
   return `${runId}\0${callId}`;
 }
 
+const VOICE_REPLY_TOOL_RE = /(^|[/:._-])vii_voice_reply$/i;
+
+export function isVoiceReplyToolName(name: string): boolean {
+  return VOICE_REPLY_TOOL_RE.test((name || "").trim());
+}
+
+function tryParseJsonRecord(raw: string | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Ignore non-JSON or partially streamed JSON.
+  }
+  return null;
+}
+
+function parseVoiceReplyResult(raw: string | undefined): Record<string, unknown> | null {
+  const direct = tryParseJsonRecord(raw);
+  if (!direct) return null;
+  if (typeof direct.reply_id === "string" || typeof direct.duration_ms === "number") {
+    return direct;
+  }
+  // Unwrap MCP content-array envelope if a harness stored the raw tool result JSON.
+  if (Array.isArray(direct.content)) {
+    for (const item of direct.content) {
+      if (item && typeof item === "object" && typeof (item as { text?: unknown }).text === "string") {
+        const inner = tryParseJsonRecord((item as { text: string }).text);
+        if (inner) return inner;
+      }
+    }
+  }
+  return direct;
+}
+
+function buildVoiceReplyPart(
+  call: ToolCall,
+  result: ToolResult | undefined,
+  isPending: boolean,
+  isError: boolean,
+): ChatVoiceReplyPart {
+  const args = tryParseJsonRecord(call.arguments);
+  const res = parseVoiceReplyResult(result?.text);
+  const speechText =
+    typeof args?.speech === "string"
+      ? args.speech
+      : typeof args?.speech_text === "string"
+        ? args.speech_text
+        : "";
+  const summary =
+    typeof args?.summary === "string" && args.summary.trim()
+      ? args.summary.trim()
+      : speechText.slice(0, 120);
+  const replyId = typeof res?.reply_id === "string" && res.reply_id ? res.reply_id : undefined;
+  const durationMs =
+    typeof res?.duration_ms === "number" && Number.isFinite(res.duration_ms)
+      ? res.duration_ms
+      : undefined;
+  const errorMessage = isError
+    ? (typeof res?.error === "string" && res.error) || result?.text || "Voice reply failed"
+    : undefined;
+  return {
+    type: "voice-reply",
+    ...(replyId ? { replyId } : {}),
+    summary,
+    speechText,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    status: isError ? "error" : isPending ? "running" : "complete",
+    isError,
+    ...(errorMessage ? { errorMessage } : {}),
+  };
+}
+
+export interface SyncedVoiceReplyRef {
+  id: string;
+  summary: string;
+  speech: string;
+  duration_ms: number;
+  status: string;
+  created_at: string;
+}
+
+/**
+ * Fill in `replyId` / `durationMs` on projected `voice-reply` cards when the upstream harness
+ * (e.g. T3 `dynamic_tool` with `inline_work_output = 0`) omitted raw tool output JSON.
+ * Matches unmatched cards deterministically against the session's synced `VoiceReply` entities.
+ */
+export function enrichVoiceReplyMessages(
+  messages: ChatMessage[],
+  voiceReplies: readonly SyncedVoiceReplyRef[],
+): ChatMessage[] {
+  if (messages.length === 0 || voiceReplies.length === 0) return messages;
+
+  const usedIds = new Set<string>();
+  let needsWork = false;
+  for (const msg of messages) {
+    for (const part of msg.parts) {
+      if (part.type === "voice-reply") {
+        if (part.replyId) usedIds.add(part.replyId);
+        else if (part.status !== "running" && !part.isError) needsWork = true;
+      }
+    }
+  }
+  if (!needsWork) return messages;
+
+  const sorted = [...voiceReplies].sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const normalize = (s: string) => s.trim().replace(/\s+/g, " ");
+
+  const claimMatch = (speechText: string, summary: string): SyncedVoiceReplyRef | null => {
+    const normSpeech = normalize(speechText);
+    if (normSpeech) {
+      for (const vr of sorted) {
+        if (usedIds.has(vr.id)) continue;
+        if (normalize(vr.speech) === normSpeech) {
+          usedIds.add(vr.id);
+          return vr;
+        }
+      }
+    }
+    const normSummary = normalize(summary);
+    if (normSummary) {
+      for (const vr of sorted) {
+        if (usedIds.has(vr.id)) continue;
+        if (normalize(vr.summary) === normSummary) {
+          usedIds.add(vr.id);
+          return vr;
+        }
+      }
+    }
+    return null;
+  };
+
+  let changed = false;
+  const out = messages.map((msg) => {
+    let msgChanged = false;
+    const parts = msg.parts.map((part) => {
+      if (part.type !== "voice-reply" || part.replyId || part.status === "running" || part.isError) {
+        return part;
+      }
+      const matched = claimMatch(part.speechText, part.summary);
+      if (!matched) return part;
+      msgChanged = true;
+      changed = true;
+      if (matched.status !== "ready") {
+        return {
+          ...part,
+          status: "error" as const,
+          isError: true,
+          errorMessage: part.errorMessage || "Audio unavailable",
+        };
+      }
+      return {
+        ...part,
+        replyId: matched.id,
+        durationMs: part.durationMs ?? (matched.duration_ms > 0 ? matched.duration_ms : undefined),
+      };
+    });
+    return msgChanged ? { ...msg, parts } : msg;
+  });
+
+  return changed ? out : messages;
+}
+
 /** Project flat trajectory entities in *store* to ordered @misli/chat-ui ChatMessage items. */
 export function projectTrajectoryMessages(store: InMemoryStore): ChatMessage[] {
   const runs: Run[] = [];
@@ -221,15 +386,19 @@ export function projectTrajectoryMessages(store: InMemoryStore): ChatMessage[] {
           call.status === "error" ||
           call.status === "failed";
         if (isPending) assistantRunning = true;
-        assistantParts.push({
-          type: "tool-call",
-          toolCallId: call.call_id || call.id,
-          toolName: call.name || "tool",
-          argsText: call.arguments,
-          result: formatToolResult(result),
-          isError,
-          status: isError ? "error" : isPending ? "running" : "complete",
-        });
+        if (isVoiceReplyToolName(call.name)) {
+          assistantParts.push(buildVoiceReplyPart(call, result, isPending, isError));
+        } else {
+          assistantParts.push({
+            type: "tool-call",
+            toolCallId: call.call_id || call.id,
+            toolName: call.name || "tool",
+            argsText: call.arguments,
+            result: formatToolResult(result),
+            isError,
+            status: isError ? "error" : isPending ? "running" : "complete",
+          });
+        }
       }
     }
     flushAssistant();

@@ -25,6 +25,7 @@ import {
   parseChatChannelLabel,
   RPC_CHANNEL,
 } from "../shared/call";
+import { enrichVoiceReplyMessages } from "../shared/trajectoryProjector";
 import { ChatTranscript } from "../shared/ChatTranscript";
 import { NewChatSheet } from "../shared/NewChatSheet";
 import { PermissionCard } from "../shared/PermissionCard";
@@ -56,9 +57,6 @@ import {
   onSttPartial,
   onSttResult,
   onSttState,
-  onTtsDone,
-  onTtsError,
-  onTtsStart,
   type PushLaunch,
   type PushStatus,
   registerPush,
@@ -66,9 +64,7 @@ import {
   setAudioDevice,
   setCanGoBack,
   setInSession,
-  speak,
   startListening,
-  stopSpeaking,
 } from "./native";
 import { canScanQrCodes, scanQrCode } from "./scan";
 import {
@@ -77,8 +73,8 @@ import {
   type PhoneSessionHandle,
   startPhone,
 } from "./session";
-import { formatInterruptPrompt, SpeechBatcher, VoiceReplyTracker } from "./speech";
 import { type AgentSessionVS, PhoneAppViewState } from "./viewState";
+import { VoicePlaybackController, WebAudioPlayer } from "./voicePlayback";
 
 const appState = new PhoneAppViewState(hasNativeVoice());
 
@@ -370,16 +366,19 @@ function DeviceIcon({ kind }: { kind: AudioDevice["kind"] }) {
 
 function VoiceIcon({ on }: { on: boolean }) {
   return on ? (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-      <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
+      <line x1="4" y1="10" x2="4" y2="14" />
+      <line x1="9" y1="6" x2="9" y2="18" />
+      <line x1="14" y1="3" x2="14" y2="21" />
+      <line x1="19" y1="8" x2="19" y2="16" />
     </svg>
   ) : (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-      <line x1="23" y1="9" x2="17" y2="15" />
-      <line x1="17" y1="9" x2="23" y2="15" />
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+      <line x1="4" y1="10" x2="4" y2="14" opacity="0.45" />
+      <line x1="9" y1="6" x2="9" y2="18" opacity="0.45" />
+      <line x1="14" y1="3" x2="14" y2="21" opacity="0.45" />
+      <line x1="19" y1="8" x2="19" y2="16" opacity="0.45" />
+      <line x1="3" y1="3" x2="21" y2="21" strokeWidth="2.4" />
     </svg>
   );
 }
@@ -443,19 +442,22 @@ function PasteIcon() {
 
 const CallAudioControls = observer(function CallAudioControls({
   state,
+  native,
   onToggleAutoSpeak,
 }: {
   state: PhoneAppViewState;
+  native: boolean;
   onToggleAutoSpeak: () => void;
 }) {
   useEffect(() => {
+    if (!native) return;
     const load = () =>
       audioDevices()?.then((found) => phoneActions.setAudioDevices(state, found), () => {});
     audioDevices()?.then((start) => {
       const saved = localStorage.getItem("audioDevice");
       const chosen = start.devices.find((d) => d.kind === saved);
       const headphones = start.devices.some((d) => d.kind === "headphones");
-      // Only auto-apply saved communication routing when TTS is enabled so opening a session
+      // Only auto-apply saved communication routing when voice mode is enabled so opening a session
       // doesn't steal A2DP Bluetooth music onto the phone speaker/earpiece.
       if (state.autoSpeak && chosen && !headphones && chosen.id !== start.current) {
         setAudioDevice(chosen.id)?.then(load, () => phoneActions.setAudioDevices(state, start));
@@ -465,9 +467,9 @@ const CallAudioControls = observer(function CallAudioControls({
     }, () => {});
     const handle = onAudioDevicesChanged(load);
     return () => void handle?.remove();
-  }, [state]);
+  }, [native, state]);
 
-  const found = state.audioDevices;
+  const found = native ? state.audioDevices : null;
   const devices = found && found.devices.length >= 2 ? found.devices : [];
   return (
     <div className="voice-audio-group">
@@ -491,12 +493,14 @@ const CallAudioControls = observer(function CallAudioControls({
       })}
       <button
         type="button"
-        className={`round-toggle ${state.autoSpeak ? "chosen" : ""}`}
-        aria-label={state.autoSpeak ? "TTS on" : "TTS off"}
-        title={state.autoSpeak ? "TTS on" : "TTS off"}
+        className={`voice-mode-toggle ${state.autoSpeak ? "is-on" : "is-off"}`}
+        aria-pressed={state.autoSpeak}
+        aria-label={state.autoSpeak ? "Voice mode on" : "Voice mode off"}
+        title={state.autoSpeak ? "Voice mode on" : "Voice mode off"}
         onClick={onToggleAutoSpeak}
       >
         <VoiceIcon on={state.autoSpeak} />
+        <span>{state.autoSpeak ? "Voice" : "Muted"}</span>
       </button>
     </div>
   );
@@ -518,6 +522,7 @@ const SessionDetail = observer(function SessionDetail({
   rpcClient,
   fileStore,
   sessionHandle,
+  playback,
   onSend,
   onCancel,
   onDecide,
@@ -528,7 +533,12 @@ const SessionDetail = observer(function SessionDetail({
   rpcClient: AgentRpcClient | null;
   fileStore: FileStoreAdapter | null;
   sessionHandle: PhoneSessionHandle | null;
-  onSend: (text: string, attachments?: MediaRef[]) => Promise<void>;
+  playback: VoicePlaybackController;
+  onSend: (
+    text: string,
+    attachments?: MediaRef[],
+    options?: { voice?: boolean; interruptedTail?: string },
+  ) => Promise<void>;
   onCancel: () => void;
   onDecide: (permissionId: string, decision: "approve" | "deny", note: string) => void;
 }) {
@@ -588,8 +598,6 @@ const SessionDetail = observer(function SessionDetail({
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
   }, [state.prompt]);
-  const batcherRef = useRef(new SpeechBatcher());
-  const trackerRef = useRef(new VoiceReplyTracker());
   const dictationIdRef = useRef<string | null>(null);
   // Monotonic token invalidating stale async Speak/Pause/Send continuations.
   const speakAttemptRef = useRef(0);
@@ -597,11 +605,6 @@ const SessionDetail = observer(function SessionDetail({
   rpcClientRef.current = rpcClient;
   const sessionHandleRef = useRef<PhoneSessionHandle | null>(sessionHandle);
   sessionHandleRef.current = sessionHandle;
-  const activeReplyText =
-    chatLink && chatLink.sessionId === session.id && chatLink.latestAssistantText
-      ? chatLink.latestAssistantText
-      : session.last_message;
-  const spokenMsgRef = useRef(activeReplyText);
   const prevStatusRef = useRef(session.status);
 
   // Foreground service + proximity screen-off while inside a session on Android,
@@ -620,7 +623,6 @@ const SessionDetail = observer(function SessionDetail({
       sessionHandleRef.current?.releaseMicrophone();
       if (native) {
         cancelListening()?.catch(() => {});
-        stopSpeaking()?.catch(() => {});
         releaseDictationFocus()?.catch(() => {});
         setInSession(false)?.catch(() => {});
       }
@@ -680,7 +682,7 @@ const SessionDetail = observer(function SessionDetail({
     state,
   ]);
 
-  // Native STT & TTS event listeners routed into sivkit actions.
+  // Native on-device STT event listeners routed into sivkit actions.
   useEffect(() => {
     if (!native) return;
     const hPartial = onSttPartial((text) => {
@@ -695,78 +697,40 @@ const SessionDetail = observer(function SessionDetail({
         phoneActions.setSttState(state, listening, error);
       }
     });
-    const hStart = onTtsStart((id) => {
-      trackerRef.current.markStarted(id);
-      phoneActions.setSpeaking(state, trackerRef.current.isSpeaking);
-    });
-    const hDone = onTtsDone((id) => {
-      trackerRef.current.markDone(id);
-      phoneActions.setSpeaking(state, trackerRef.current.isSpeaking);
-    });
-    const hErr = onTtsError((id) => {
-      trackerRef.current.markFailed(id);
-      phoneActions.setSpeaking(state, trackerRef.current.isSpeaking);
-    });
     return () => {
       void hPartial?.remove();
       void hResult?.remove();
       void hState?.remove();
-      void hStart?.remove();
-      void hDone?.remove();
-      void hErr?.remove();
     };
   }, [native, state]);
 
-  // Stream newly arrived reply text into on-device TTS sentence by sentence.
-  const msg = activeReplyText;
+  // Plain assistant text stays silent by default; play a subtle click when a turn finishes
+  // in the active chat without an active voice reply playing.
   const status = session.status;
-  const autoSpeak = state.autoSpeak;
-  const listening = state.listening;
-
   useEffect(() => {
-    if (!native || !autoSpeak || listening) {
-      spokenMsgRef.current = msg;
-      prevStatusRef.current = status;
-      return;
-    }
-
-    if (!msg.startsWith(spokenMsgRef.current)) {
-      batcherRef.current.reset();
-      trackerRef.current.reset();
-      spokenMsgRef.current = "";
-    }
-
-    const speakSentences = (sentences: string[]) => {
-      for (const sentence of sentences) {
-        const id = trackerRef.current.enqueue(sentence);
-        phoneActions.setSpeaking(state, true);
-        speak(id, sentence)?.catch(() => {
-          trackerRef.current.markFailed(id);
-          phoneActions.setSpeaking(state, trackerRef.current.isSpeaking);
-        });
-      }
-    };
-
-    if (msg.length > spokenMsgRef.current.length) {
-      const delta = msg.slice(spokenMsgRef.current.length);
-      spokenMsgRef.current = msg;
-      speakSentences(batcherRef.current.feed(delta));
-    }
-
-    if (prevStatusRef.current === "running" && status !== "running") {
-      speakSentences(batcherRef.current.flush());
-    }
+    const wasRunning = prevStatusRef.current === "running";
     prevStatusRef.current = status;
-  }, [native, autoSpeak, listening, msg, status, state]);
+    if (wasRunning && status !== "running" && !playback.isPlaying && !state.listening) {
+      const hasUnplayedVoice = (state.unplayedVoiceCountsBySession.get(session.id) ?? 0) > 0;
+      if (!hasUnplayedVoice) {
+        playback.playReplyChime("reply");
+      }
+    }
+  }, [status, session.id, playback, state]);
 
   const draftText = state.draftText;
   const isRunning = status === "running" || status === "inputNeeded";
   const permissions = state.selectedPermissions;
   const canOperate = state.synced && state.rpcReady;
 
+  const sessionVoiceReplies = state.voiceRepliesForSession(session.id);
+  const voiceRepliesKey = sessionVoiceReplies
+    .map((r) => `${r.id}:${r.status}:${r.duration_ms}`)
+    .join("|");
+
   const transcriptMessages = useMemo<ChatMessage[]>(() => {
     if (chatLink && chatLink.sessionId === session.id && chatLink.messages.length > 0) {
-      return chatLink.messages;
+      return enrichVoiceReplyMessages(chatLink.messages, sessionVoiceReplies);
     }
     if (!session.last_message) return [];
     return [
@@ -777,16 +741,13 @@ const SessionDetail = observer(function SessionDetail({
         status: isRunning ? "running" : "complete",
       },
     ];
-  }, [chatLink, chatLink?.messages, session.id, session.last_message, isRunning]);
+  }, [chatLink, chatLink?.messages, session.id, session.last_message, isRunning, voiceRepliesKey]);
 
   const handleSpeak = async () => {
+    playback.unlock();
     phoneActions.setVoiceError(state, "");
-    batcherRef.current.reset();
-    if (state.speaking) {
-      stopSpeaking()?.catch(() => {});
-      const heard = trackerRef.current.interrupt();
-      if (heard.length > 0) phoneActions.setInterruptWords(state, heard);
-      phoneActions.setSpeaking(state, false);
+    if (playback.isPlaying) {
+      playback.interrupt({ report: true });
     }
     if (!useDesktopStt) {
       if (native) acquireDictationFocus(state.musicMode)?.catch(() => {});
@@ -1016,11 +977,14 @@ const SessionDetail = observer(function SessionDetail({
       }
     }
 
-    const payload = textToSend ? formatInterruptPrompt(textToSend, state.interruptWords) : "";
     const toSendAttachments = readyAttachments.length > 0 ? readyAttachments : undefined;
+    const interruptedTail = state.interruptedTail || undefined;
     phoneActions.setSending(state, true);
     try {
-      await onSend(payload, toSendAttachments);
+      await onSend(textToSend, toSendAttachments, {
+        voice: state.autoSpeak,
+        interruptedTail,
+      });
       if (state.selectedSessionId === targetSessionId) {
         for (const att of pendingAttachmentsRef.current) {
           URL.revokeObjectURL(att.previewUrl);
@@ -1037,13 +1001,9 @@ const SessionDetail = observer(function SessionDetail({
   };
 
   const handleStop = () => {
-    if (state.speaking) {
-      stopSpeaking()?.catch(() => {});
-      const heard = trackerRef.current.interrupt();
-      if (heard.length > 0) phoneActions.setInterruptWords(state, heard);
-      phoneActions.setSpeaking(state, false);
+    if (playback.isPlaying) {
+      playback.interrupt({ report: true });
     }
-    batcherRef.current.reset();
     if (isRunning && canOperate && session.can_cancel) onCancel();
   };
 
@@ -1107,6 +1067,21 @@ const SessionDetail = observer(function SessionDetail({
           onImageClick={(src, part) =>
             phoneActions.openLightbox(state, { src, alt: part.alt || "Attachment" })
           }
+          activeVoiceReplyId={state.activePlaybackReplyId}
+          onPlayVoiceReply={(part) => {
+            playback.unlock();
+            if (!part.replyId) return;
+            const reply = state.voiceRepliesById.get(part.replyId);
+            if (!reply) {
+              phoneActions.setVoiceError(state, "Voice clip is no longer cached on desktop.");
+              return;
+            }
+            phoneActions.setVoiceError(state, "");
+            void playback.playReply(reply);
+          }}
+          onStopVoiceReply={() => {
+            playback.interrupt({ report: true });
+          }}
           emptyText={
             session.has_history && (!chatLink || !chatLink.synced)
               ? "Loading history…"
@@ -1147,7 +1122,7 @@ const SessionDetail = observer(function SessionDetail({
           state.transcribing ||
           state.sending ||
           uploadingAttachments ||
-          state.interruptWords.length > 0 ||
+          Boolean(state.interruptedTail) ||
           state.voiceError ||
           attachError) && (
           <div className="row between" style={{ padding: "0 4px" }}>
@@ -1167,9 +1142,9 @@ const SessionDetail = observer(function SessionDetail({
                 </span>
               )
             )}
-            {state.interruptWords.length > 0 && (
+            {state.interruptedTail && (
               <span className="muted">
-                Interrupt ({state.interruptWords.length} words)
+                Stopped after: “{state.interruptedTail.slice(0, 48)}”
               </span>
             )}
             {(state.voiceError || attachError) && (
@@ -1315,20 +1290,18 @@ const SessionDetail = observer(function SessionDetail({
 
         {/* Single compact voice + audio routing row */}
         <div className="voice-bar">
-          {native && (
-            <CallAudioControls
-              state={state}
-              onToggleAutoSpeak={() => {
-                const next = !state.autoSpeak;
-                phoneActions.setAutoSpeak(state, next);
-                if (!next) {
-                  stopSpeaking()?.catch(() => {});
-                  trackerRef.current.reset();
-                  phoneActions.setSpeaking(state, false);
-                }
-              }}
-            />
-          )}
+          <CallAudioControls
+            state={state}
+            native={native}
+            onToggleAutoSpeak={() => {
+              playback.unlock();
+              const next = !state.autoSpeak;
+              phoneActions.setAutoSpeak(state, next);
+              if (!next && playback.isPlaying) {
+                playback.interrupt({ report: false });
+              }
+            }}
+          />
 
           <div className="voice-actions">
             {state.listening ? (
@@ -1383,15 +1356,76 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   const [sessionHandle, setSessionHandle] = useState<PhoneSessionHandle | null>(null);
   const [creatingChat, setCreatingChat] = useState(false);
   const [createError, setCreateError] = useState("");
-  const [pendingPushSessionId, setPendingPushSessionId] = useState<string | null>(null);
+  const [pendingPushTarget, setPendingPushTarget] = useState<{
+    sessionId: string;
+    replyId?: string;
+  } | null>(null);
+  const [pendingPlayReply, setPendingPlayReply] = useState<{
+    sessionId: string;
+    replyId: string;
+  } | null>(null);
+  const [documentVisible, setDocumentVisible] = useState<boolean>(
+    typeof document === "undefined" ? true : !document.hidden,
+  );
   const [pushToken, setPushToken] = useState<string | null>(null);
   const lastSyncedPushRef = useRef<{ client: AgentRpcClient; token: string } | null>(null);
   const controlRef = useRef<AgentControlLink | null>(null);
   const rpcRef = useRef<AgentRpcClient | null>(null);
+  const fileStoreRef = useRef<FileStoreAdapter | null>(null);
+  fileStoreRef.current = fileStore;
   const blobRemoteRef = useRef<DataChannelFileStoreAdapter | null>(null);
   const localCacheRef = useRef<FileStoreAdapter | null>(null);
   const sessionHandleRef = useRef<PhoneSessionHandle | null>(null);
   const chatLinkRef = useRef<SessionChatLink | null>(null);
+
+  // App-level playback controller survives session switches and guarantees no leaked audio.
+  const playbackRef = useRef<VoicePlaybackController | null>(null);
+  if (playbackRef.current === null) {
+    playbackRef.current = new VoicePlaybackController({
+      fetchBlob: async (path) => {
+        const fs = fileStoreRef.current;
+        if (!fs) throw new Error("Blob channel not connected yet");
+        const blob = await fs.getFile(path);
+        return blob.arrayBuffer();
+      },
+      player: new WebAudioPlayer(),
+      onStateChange: (replyId, sessionId) => {
+        phoneActions.setActivePlayback(state, replyId, sessionId);
+      },
+      onMarkPlayed: (replyId, heardCharOffset) => {
+        rpcRef.current?.markVoiceReplyPlayed(replyId, heardCharOffset).catch(() => {});
+      },
+      onInterrupted: (report) => {
+        if (report.heardTail) {
+          phoneActions.setInterruptedTail(state, report.heardTail);
+        }
+        rpcRef.current
+          ?.reportVoiceInterrupted(
+            report.sessionId,
+            report.replyId,
+            report.positionMs,
+            report.heardTail,
+            report.heardCharOffset,
+          )
+          .catch(() => {});
+      },
+      onError: (msg) => {
+        phoneActions.setVoiceError(state, msg);
+      },
+    });
+  }
+  const playback = playbackRef.current;
+
+  useEffect(() => {
+    const unlock = () => playback.unlock();
+    window.addEventListener("pointerdown", unlock, { passive: true });
+    window.addEventListener("keydown", unlock, { passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+      playback.dispose();
+    };
+  }, [playback]);
 
   // Initialize local Cache API store once for read-through blob caching.
   useEffect(() => {
@@ -1420,11 +1454,14 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
     const handleLaunch = (launch: PushLaunch) => {
       phoneActions.appendLog(
         state,
-        `push opened: type=${launch.type} action=${launch.action}${launch.sessionId ? ` session=${launch.sessionId}` : ""}`,
+        `push opened: type=${launch.type} action=${launch.action}${launch.sessionId ? ` session=${launch.sessionId}` : ""}${launch.replyId ? ` reply=${launch.replyId}` : ""}`,
       );
       phoneActions.setShowSettings(state, false);
       if (launch.sessionId) {
-        setPendingPushSessionId(launch.sessionId);
+        setPendingPushTarget({
+          sessionId: launch.sessionId,
+          replyId: launch.replyId || undefined,
+        });
       }
       if (loadPairing()) {
         setConnectSeq((n) => (n === 0 ? 1 : n));
@@ -1489,12 +1526,18 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   }, [rpcClient, state, state.rpcReady, pushToken]);
 
   useEffect(() => {
-    if (!pendingPushSessionId || !state.synced) return;
-    if (state.sessionsById.has(pendingPushSessionId)) {
-      phoneActions.selectSession(state, pendingPushSessionId);
-      setPendingPushSessionId(null);
+    if (!pendingPushTarget || !state.synced) return;
+    if (state.sessionsById.has(pendingPushTarget.sessionId)) {
+      phoneActions.selectSession(state, pendingPushTarget.sessionId);
+      if (pendingPushTarget.replyId) {
+        setPendingPlayReply({
+          sessionId: pendingPushTarget.sessionId,
+          replyId: pendingPushTarget.replyId,
+        });
+      }
+      setPendingPushTarget(null);
     }
-  }, [pendingPushSessionId, state, state.synced, state.sessionsById.size]);
+  }, [pendingPushTarget, state, state.synced, state.sessionsById.size]);
 
   useEffect(() => {
     if (connectSeq === 0) return;
@@ -1611,6 +1654,82 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   const selectedSession = state.selectedSession;
   const selectedSessionId = selectedSession?.id ?? null;
   const selectedHasHistory = selectedSession?.has_history ?? false;
+  const inSession = Boolean(selectedSession && !state.showSettings);
+  const focusedSessionId = inSession ? selectedSessionId : null;
+
+  // Track document visibility so focus reporting and autoplay share the exact same foreground gate.
+  useEffect(() => {
+    const onVisibility = () => setDocumentVisible(!document.hidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  // Report live playback readiness + focused session to desktop; require both foreground visibility
+  // and an active synced blob channel before suppressing FCM notifications.
+  const canPlayLiveAudio = documentVisible && state.synced && Boolean(fileStore);
+  useEffect(() => {
+    if (!rpcClient || !state.rpcReady) return;
+    rpcClient.setActiveSession(focusedSessionId, canPlayLiveAudio).catch(() => {});
+  }, [rpcClient, state.rpcReady, focusedSessionId, canPlayLiveAudio]);
+
+  // Never let audio bleed across sessions when navigating away or switching chats.
+  useEffect(() => {
+    playback.stopForSessionSwitch(focusedSessionId);
+    if (pendingPlayReply && focusedSessionId !== pendingPlayReply.sessionId) {
+      setPendingPlayReply(null);
+    }
+  }, [playback, focusedSessionId, pendingPlayReply]);
+
+  // Play an explicit reply requested by tapping a phone notification once blobs + entity sync,
+  // with a bounded timeout so an evicted clip cannot wedge autoplay.
+  const pendingPushReply = pendingPlayReply
+    ? state.voiceRepliesById.get(pendingPlayReply.replyId) ?? null
+    : null;
+  useEffect(() => {
+    if (!pendingPlayReply) return;
+    if (focusedSessionId !== pendingPlayReply.sessionId) {
+      setPendingPlayReply(null);
+      return;
+    }
+    if (pendingPushReply && fileStore) {
+      setPendingPlayReply(null);
+      void playback.playReply(pendingPushReply);
+      return;
+    }
+    if (!state.synced) return;
+    const timer = window.setTimeout(() => {
+      setPendingPlayReply((current) => {
+        if (!current || current.replyId !== pendingPlayReply.replyId) return current;
+        phoneActions.setVoiceError(state, "Voice clip is no longer cached on desktop.");
+        return null;
+      });
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [pendingPlayReply, pendingPushReply, fileStore, focusedSessionId, state, state.synced, playback]);
+
+  // Auto-play newly arrived unplayed voice replies for the active foreground session.
+  const voiceRepliesSignature = Array.from(state.voiceRepliesById.values())
+    .map((r) => `${r.id}:${r.status}:${r.played ? 1 : 0}`)
+    .join("|");
+  useEffect(() => {
+    if (!focusedSessionId || !canPlayLiveAudio) return;
+    if (pendingPlayReply && pendingPlayReply.sessionId === focusedSessionId) return;
+    playback.handleSyncedReplies(
+      Array.from(state.voiceRepliesById.values()),
+      focusedSessionId,
+      state.autoSpeak,
+      state.listening,
+    );
+  }, [
+    playback,
+    focusedSessionId,
+    canPlayLiveAudio,
+    pendingPlayReply,
+    state.autoSpeak,
+    state.listening,
+    voiceRepliesSignature,
+    state.voiceRepliesById,
+  ]);
 
   // Open a per-session chat data channel on demand when viewing a history-capable session.
   useEffect(() => {
@@ -1633,6 +1752,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
     sessionId: string,
     text: string,
     attachments?: MediaRef[],
+    options?: { voice?: boolean; interruptedTail?: string },
   ): Promise<void> => {
     phoneActions.setRpcError(state, "");
     const rpc = rpcRef.current;
@@ -1642,7 +1762,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
       throw err;
     }
     try {
-      await rpc.sendPrompt(sessionId, text, attachments);
+      await rpc.sendPrompt(sessionId, text, attachments, options);
     } catch (err: any) {
       phoneActions.setRpcError(state, String(err?.message || err));
       throw err;
@@ -1690,7 +1810,6 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
     }
   };
 
-  const inSession = Boolean(selectedSession && !state.showSettings);
   const canGoBack =
     Boolean(state.lightboxImage) ||
     state.showAttachTray ||
@@ -1782,7 +1901,10 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
           rpcClient={rpcClient}
           fileStore={fileStore}
           sessionHandle={sessionHandle}
-          onSend={(text, attachments) => handleSendPrompt(selectedSession.id, text, attachments)}
+          playback={playback}
+          onSend={(text, attachments, options) =>
+            handleSendPrompt(selectedSession.id, text, attachments, options)
+          }
           onCancel={() => handleCancelTurn(selectedSession.id)}
           onDecide={handleDecidePermission}
         />
@@ -1865,6 +1987,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
               <SessionRoster
                 sessionsByWorkspace={state.sessionsByWorkspace}
                 pendingPermissions={state.pendingPermissions}
+                unreadVoiceCounts={state.unplayedVoiceCountsBySession}
                 selectedSessionId={state.selectedSessionId}
                 onSelect={(id) => phoneActions.selectSession(state, id)}
                 emptyMessage="No active agent sessions on the desktop."

@@ -8,6 +8,8 @@ import {
   AgentSettingsVS,
   PermissionRequest,
   PermissionRequestVS,
+  VoiceReply,
+  VoiceReplyVS,
 } from "../shared/entities";
 import type { PhoneAppViewState } from "./viewState";
 
@@ -22,6 +24,7 @@ export function projectPhoneDelta(
     if (change.isDelete()) {
       state.sessionsById.delete(id);
       state.permissionsById.delete(id);
+      state.voiceRepliesById.delete(id);
       state.decidedPermissionIds.delete(id);
       if (id === AGENT_SETTINGS_ID) state.agentSettings = null;
       continue;
@@ -36,6 +39,10 @@ export function projectPhoneDelta(
       const existing = state.permissionsById.get(id);
       if (existing) existing.update(entity);
       else state.permissionsById.set(id, new PermissionRequestVS(entity));
+    } else if (entity instanceof VoiceReply) {
+      const existing = state.voiceRepliesById.get(id);
+      if (existing) existing.update(entity);
+      else state.voiceRepliesById.set(id, new VoiceReplyVS(entity));
     } else if (entity instanceof AgentSettings) {
       if (state.agentSettings) state.agentSettings.update(entity);
       else state.agentSettings = new AgentSettingsVS(entity);
@@ -50,6 +57,7 @@ export function projectFullPhoneStore(
 ): void {
   state.sessionsById.clear();
   state.permissionsById.clear();
+  state.voiceRepliesById.clear();
   state.decidedPermissionIds.clear();
   state.agentSettings = null;
 
@@ -58,6 +66,8 @@ export function projectFullPhoneStore(
       state.sessionsById.set(entity.id, new AgentSessionVS(entity));
     } else if (entity instanceof PermissionRequest) {
       state.permissionsById.set(entity.id, new PermissionRequestVS(entity));
+    } else if (entity instanceof VoiceReply) {
+      state.voiceRepliesById.set(entity.id, new VoiceReplyVS(entity));
     } else if (entity instanceof AgentSettings) {
       state.agentSettings = new AgentSettingsVS(entity);
     }
@@ -67,6 +77,7 @@ export function projectFullPhoneStore(
 export function clearProjectedPhoneStore(state: PhoneAppViewState): void {
   state.sessionsById.clear();
   state.permissionsById.clear();
+  state.voiceRepliesById.clear();
   state.decidedPermissionIds.clear();
   state.agentSettings = null;
 }

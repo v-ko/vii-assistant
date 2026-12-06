@@ -11,9 +11,12 @@ from fastapi import (
     Depends,
     Header,
     HTTPException,
+    Request,
+    Response,
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sivkit.storage.blob_store import UnsafePath
 
@@ -23,6 +26,10 @@ import assistant.actions.terminal as terminal_actions
 import assistant.procedures.recording as recording
 import assistant.procedures.snippet as snippet
 from assistant.facade import vii
+from assistant.server.mcp_server import (
+    SUPPORTED_MCP_PROTOCOL_VERSIONS,
+    handle_mcp_rpc,
+)
 from assistant.services.fcm_push import FcmPushError
 from assistant.web.page_token import PAGE_TOKEN
 
@@ -46,6 +53,76 @@ def require_page_token(authorization: str = Header(default="")) -> None:
 async def health_check() -> dict[str, Any]:
     """Health check endpoint."""
     return {"status": "ok", "service": "screenshot-assistant", "version": "0.1.0"}
+
+
+@router.post("/mcp")
+@router.post("/mcp/")
+async def mcp_post(request: Request) -> Response:
+    """Streamable HTTP MCP endpoint for local coding agents (loopback-only)."""
+    if request.headers.get("origin"):
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32000,
+                    "message": "Cross-origin MCP requests forbidden",
+                },
+            },
+            status_code=403,
+        )
+    proto_hdr = request.headers.get("mcp-protocol-version")
+    if proto_hdr and proto_hdr.strip() not in SUPPORTED_MCP_PROTOCOL_VERSIONS:
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32600,
+                    "message": f"Unsupported MCP-Protocol-Version: {proto_hdr}",
+                },
+            },
+            status_code=400,
+        )
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": "Parse error: invalid JSON"},
+            },
+            status_code=400,
+        )
+    if vii._voice_replies is None:
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": body.get("id") if isinstance(body, dict) else None,
+                "error": {
+                    "code": -32603,
+                    "message": "Voice reply service not initialized",
+                },
+            },
+            status_code=503,
+        )
+    result = await handle_mcp_rpc(body, vii.voice_replies)
+    if result is None:
+        return Response(status_code=202)
+    return JSONResponse(result)
+
+
+@router.get("/mcp")
+@router.get("/mcp/")
+async def mcp_get() -> Response:
+    return Response(status_code=405)
+
+
+@router.delete("/mcp")
+@router.delete("/mcp/")
+async def mcp_delete() -> Response:
+    return Response(status_code=200)
 
 
 @router.post(
@@ -314,6 +391,10 @@ async def agent_rpc_ws(websocket: WebSocket) -> None:
             response = await vii.phone_dictation.handle_rpc(
                 payload, conn_id=conn_id, send_event=send_event
             )
+        elif method == "phone.set_active_session" or (
+            isinstance(method, str) and method.startswith("voice.")
+        ):
+            response = await vii.voice_replies.handle_rpc(payload, conn_id=conn_id)
         elif method == "phone.register_push_token":
             req_id = payload.get("id")
             params = (
@@ -377,6 +458,8 @@ async def agent_rpc_ws(websocket: WebSocket) -> None:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
         if vii._phone_dictation is not None:
             vii.phone_dictation.on_connection_closed(conn_id)
+        if vii._voice_replies is not None:
+            vii.voice_replies.on_connection_closed(conn_id)
 
 
 @router.websocket("/ws/call-audio")

@@ -27,6 +27,7 @@ export type PushLaunch = {
   action: string;
   sessionId: string;
   callId: string;
+  replyId?: string;
   title: string;
   body: string;
 };

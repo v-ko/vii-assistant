@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { groupChatParts } from "../../chat-ui/src/types";
 import { Delta } from "sivkit/model/Delta";
 import { InMemoryStore } from "sivkit/storage/domain-store/InMemoryStore";
 import {
@@ -18,6 +19,7 @@ import {
   ToolResult,
 } from "../web-app/src/shared/trajectory";
 import {
+  enrichVoiceReplyMessages,
   extractLatestAssistantText,
   normalizeTextAppendFrame,
   projectTrajectoryMessages,
@@ -336,4 +338,183 @@ test("AgentRpcClient queues until open, resolves results, maps errors, and rejec
     client.cancelTurn("t3:s1"),
     (err: unknown) => err instanceof RpcError && err.code === "disconnected",
   );
+});
+
+test("projectTrajectoryMessages renders vii_voice_reply calls as top-level voice-reply cards", () => {
+  const store = new InMemoryStore();
+  store.insertOne(
+    Run.create({ id: "r1", agent: "codex", status: "done", created_at: "2026-11-28T10:00:00Z" }),
+  );
+  store.insertOne(
+    ToolCall.create({
+      id: "tc1",
+      run_id: "r1",
+      seq: 1,
+      call_id: "c1",
+      name: "git_status",
+      arguments: "{}",
+      status: "complete",
+      created_at: "2026-11-28T10:00:01Z",
+    }),
+  );
+  store.insertOne(
+    ToolResult.create({
+      id: "tr1",
+      run_id: "r1",
+      seq: 2,
+      call_id: "c1",
+      is_error: false,
+      text: "clean",
+      created_at: "2026-11-28T10:00:02Z",
+    }),
+  );
+  // Prefixed MCP tool name with real MCP `speech` argument & content-array result wrapper.
+  store.insertOne(
+    ToolCall.create({
+      id: "tc2",
+      run_id: "r1",
+      seq: 3,
+      call_id: "c2",
+      name: "mcp__vii__vii_voice_reply",
+      arguments: JSON.stringify({
+        session_id: "t3:s1",
+        speech: "All tests pass and the build is green.",
+        summary: "Tests pass; build green",
+      }),
+      status: "complete",
+      created_at: "2026-11-28T10:00:03Z",
+    }),
+  );
+  store.insertOne(
+    ToolResult.create({
+      id: "tr2",
+      run_id: "r1",
+      seq: 4,
+      call_id: "c2",
+      is_error: false,
+      text: JSON.stringify({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ reply_id: "vr-42", duration_ms: 2800, delivered: "live" }),
+          },
+        ],
+      }),
+      created_at: "2026-11-28T10:00:04Z",
+    }),
+  );
+  // Failed voice reply call surfaces errorMessage.
+  store.insertOne(
+    ToolCall.create({
+      id: "tc3",
+      run_id: "r1",
+      seq: 5,
+      call_id: "c3",
+      name: "vii-vii_voice_reply",
+      arguments: JSON.stringify({
+        session_id: "t3:s1",
+        speech: "Second attempt.",
+        summary: "Second attempt",
+      }),
+      status: "error",
+      created_at: "2026-11-28T10:00:05Z",
+    }),
+  );
+  store.insertOne(
+    ToolResult.create({
+      id: "tr3",
+      run_id: "r1",
+      seq: 6,
+      call_id: "c3",
+      is_error: true,
+      text: "TTS server unavailable",
+      created_at: "2026-11-28T10:00:06Z",
+    }),
+  );
+
+  const projected = projectTrajectoryMessages(store);
+  assert.equal(projected.length, 1);
+  assert.equal(projected[0].parts.length, 3);
+  assert.equal(projected[0].parts[0].type, "tool-call");
+  assert.deepEqual(projected[0].parts[1], {
+    type: "voice-reply",
+    replyId: "vr-42",
+    summary: "Tests pass; build green",
+    speechText: "All tests pass and the build is green.",
+    durationMs: 2800,
+    status: "complete",
+    isError: false,
+  });
+  assert.deepEqual(projected[0].parts[2], {
+    type: "voice-reply",
+    summary: "Second attempt",
+    speechText: "Second attempt.",
+    status: "error",
+    isError: true,
+    errorMessage: "TTS server unavailable",
+  });
+
+  // groupChatParts keeps voice-reply cards separate from tool-groups.
+  const grouped = groupChatParts(projected[0].parts);
+  assert.deepEqual(
+    grouped.map((g) => g.type),
+    ["tool-group", "voice-reply", "voice-reply"],
+  );
+
+  // When T3 omits dynamic_tool output (ToolResult.text falls back to title), enrichVoiceReplyMessages
+  // binds replyId and durationMs from synced VoiceReply entities without stealing already-bound IDs.
+  store.insertOne(
+    ToolCall.create({
+      id: "tc4",
+      run_id: "r1",
+      seq: 7,
+      call_id: "c4",
+      name: "vii.vii_voice_reply",
+      arguments: JSON.stringify({
+        session_id: "t3:s1",
+        speech: "Spoken via dynamic tool without inline output.",
+        summary: "Dynamic tool reply",
+      }),
+      status: "complete",
+      created_at: "2026-11-28T10:00:07Z",
+    }),
+  );
+  store.insertOne(
+    ToolResult.create({
+      id: "tr4",
+      run_id: "r1",
+      seq: 8,
+      call_id: "c4",
+      is_error: false,
+      text: "vii voice reply",
+      created_at: "2026-11-28T10:00:08Z",
+    }),
+  );
+  const enriched = enrichVoiceReplyMessages(projectTrajectoryMessages(store), [
+    {
+      id: "vr-42",
+      summary: "Tests pass; build green",
+      speech: "All tests pass and the build is green.",
+      duration_ms: 2800,
+      status: "ready",
+      created_at: "2026-11-28T10:00:04Z",
+    },
+    {
+      id: "vreply:dyn99",
+      summary: "Dynamic tool reply",
+      speech: "Spoken via dynamic tool without inline output.",
+      duration_ms: 6150,
+      status: "ready",
+      created_at: "2026-11-28T10:00:08Z",
+    },
+  ]);
+  assert.deepEqual(enriched[0].parts[3], {
+    type: "voice-reply",
+    replyId: "vreply:dyn99",
+    summary: "Dynamic tool reply",
+    speechText: "Spoken via dynamic tool without inline output.",
+    durationMs: 6150,
+    status: "complete",
+    isError: false,
+  });
 });
