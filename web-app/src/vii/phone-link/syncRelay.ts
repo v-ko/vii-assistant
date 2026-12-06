@@ -37,7 +37,12 @@ export function relayDataChannel(
       queued.push(payload);
     }
   };
-  const textDeframer = createDataChannelTextDeframer((msg) => deliverToWs(msg));
+  const textDeframer = createDataChannelTextDeframer((msg) => deliverToWs(msg), {
+    onError: (reason) => {
+      log(`${label} relay framing error: ${reason}`);
+      stop();
+    },
+  });
 
   const stop = () => {
     if (closed) return;
@@ -73,16 +78,28 @@ export function relayDataChannel(
     socket.onmessage = (event) => {
       if (closed || ws !== socket) return;
       if (channel.readyState === "open") {
-        if (typeof event.data === "string") {
-          textSender.send(event.data);
-        } else if (event.data instanceof ArrayBuffer) {
-          channel.send(event.data);
-        } else if (event.data instanceof Blob) {
-          event.data.arrayBuffer().then((buf) => {
-            if (!closed && channel.readyState === "open") channel.send(buf);
-          }, () => {});
-        } else {
-          textSender.send(String(event.data));
+        try {
+          if (typeof event.data === "string") {
+            textSender.send(event.data);
+          } else if (event.data instanceof ArrayBuffer) {
+            channel.send(event.data);
+          } else if (event.data instanceof Blob) {
+            event.data.arrayBuffer().then((buf) => {
+              if (!closed && channel.readyState === "open") {
+                try {
+                  channel.send(buf);
+                } catch (err) {
+                  log(`${label} relay send error: ${err instanceof Error ? err.message : String(err)}`);
+                  stop();
+                }
+              }
+            }, () => {});
+          } else {
+            textSender.send(String(event.data));
+          }
+        } catch (err) {
+          log(`${label} relay send error: ${err instanceof Error ? err.message : String(err)}`);
+          stop();
         }
       }
     };

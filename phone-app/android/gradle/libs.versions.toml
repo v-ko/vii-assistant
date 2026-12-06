@@ -1,0 +1,17 @@
+[versions]
+agp = "8.13.1"
+kotlin = "2.2.21"
+googleServices = "4.4.2"
+coreKtx = "1.16.0"
+firebaseBom = "33.12.0"
+
+[libraries]
+androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+firebase-bom = { group = "com.google.firebase", name = "firebase-bom", version.ref = "firebaseBom" }
+firebase-messaging = { group = "com.google.firebase", name = "firebase-messaging" }
+sivkit-webview = { group = "com.sivkit", name = "sivkit-webview" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+google-services = { id = "com.google.gms.google-services", version.ref = "googleServices" }

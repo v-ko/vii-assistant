@@ -1,11 +1,20 @@
-// TypeScript bridge to the Android ViiVoice Capacitor plugin.
-// All calls gracefully no-op in a plain desktop browser where the plugin is absent.
+// TypeScript bridge to the Android Vii native plugins over SivkitBridge.
+// All calls gracefully no-op in a plain desktop browser where the native host is absent.
+
+import {
+  hasSivkitHost,
+  type ListenerHandle,
+  onBackButton as bridgeOnBackButton,
+  setCanGoBack as bridgeSetCanGoBack,
+  sivkitBridge,
+} from "sivkit/platform/androidBridge";
+
+export type { ListenerHandle };
 
 export type AudioDeviceKind = "phone" | "speaker" | "headphones";
 export type AudioDevice = { id: number; kind: AudioDeviceKind; name: string };
 export type AudioDevices = { devices: AudioDevice[]; current: number };
 export type MusicMode = "pause" | "duck" | "off";
-export type ListenerHandle = { remove: () => Promise<void> | void };
 
 export type PushPermission = "granted" | "prompt" | "denied";
 export type PushStatus = {
@@ -22,112 +31,91 @@ export type PushLaunch = {
   body: string;
 };
 
-type ViiVoiceNative = {
-  startListening: () => Promise<void>;
-  stopListening: () => Promise<void>;
-  cancelListening: () => Promise<void>;
-  speak: (options: { id: string; text: string }) => Promise<void>;
-  stopSpeaking: () => Promise<void>;
-  acquireDictationFocus: (options: { mode: MusicMode }) => Promise<void>;
-  releaseDictationFocus: () => Promise<void>;
-  audioDevices: () => Promise<AudioDevices>;
-  setAudioDevice: (options: { id: number }) => Promise<void>;
-  setInSession: (options: { active: boolean; title?: string }) => Promise<void>;
-  addListener: (event: string, listener: (data: any) => void) => ListenerHandle;
-};
+const VOICE = "ViiVoice";
+const PUSH = "ViiPush";
 
-type ViiPushNative = {
-  getStatus: () => Promise<PushStatus>;
-  register: () => Promise<PushStatus>;
-  getPendingLaunch: () => Promise<{ pending: PushLaunch | null }>;
-  dismissCall: () => Promise<void>;
-  addListener: (event: string, listener: (data: any) => void) => ListenerHandle;
-};
+export const hasNativeVoice = (): boolean => hasSivkitHost();
+export const hasNativePush = (): boolean => hasSivkitHost();
 
-type ViiNavNative = {
-  setCanGoBack: (options: { enabled: boolean }) => Promise<void>;
-  addListener: (event: string, listener: (data: any) => void) => ListenerHandle;
-};
+const callVoice = <T = void>(
+  method: string,
+  args: Record<string, unknown> = {},
+  timeoutMs?: number,
+): Promise<T> | undefined =>
+  hasSivkitHost() ? sivkitBridge.call<T>(VOICE, method, args, timeoutMs) : undefined;
 
-declare global {
-  interface Window {
-    Capacitor?: {
-      Plugins?: { ViiVoice?: ViiVoiceNative; ViiPush?: ViiPushNative; ViiNav?: ViiNavNative };
-    };
-  }
-}
+const callPush = <T = void>(
+  method: string,
+  args: Record<string, unknown> = {},
+  timeoutMs?: number,
+): Promise<T> | undefined =>
+  hasSivkitHost() ? sivkitBridge.call<T>(PUSH, method, args, timeoutMs) : undefined;
 
-const plugin = (): ViiVoiceNative | undefined => window.Capacitor?.Plugins?.ViiVoice;
-const pushPlugin = (): ViiPushNative | undefined => window.Capacitor?.Plugins?.ViiPush;
-const navPlugin = (): ViiNavNative | undefined => window.Capacitor?.Plugins?.ViiNav;
-
-export const hasNativeVoice = (): boolean => Boolean(plugin());
-export const hasNativePush = (): boolean => Boolean(pushPlugin());
-
-export const startListening = () => plugin()?.startListening();
-export const stopListening = () => plugin()?.stopListening();
-export const cancelListening = () => plugin()?.cancelListening();
-export const speak = (id: string, text: string) => plugin()?.speak({ id, text });
-export const stopSpeaking = () => plugin()?.stopSpeaking();
+// Runtime permission prompts may take arbitrary user time, so disable RPC timeout on them.
+export const startListening = () => callVoice("startListening", {}, 0);
+export const stopListening = () => callVoice("stopListening");
+export const cancelListening = () => callVoice("cancelListening");
+export const speak = (id: string, text: string) => callVoice("speak", { id, text });
+export const stopSpeaking = () => callVoice("stopSpeaking");
 export const acquireDictationFocus = (mode: MusicMode) =>
-  plugin()?.acquireDictationFocus({ mode });
-export const releaseDictationFocus = () => plugin()?.releaseDictationFocus();
-export const audioDevices = () => plugin()?.audioDevices();
-export const setAudioDevice = (id: number) => plugin()?.setAudioDevice({ id });
+  callVoice("acquireDictationFocus", { mode });
+export const releaseDictationFocus = () => callVoice("releaseDictationFocus");
+export const audioDevices = () => callVoice<AudioDevices>("audioDevices");
+export const setAudioDevice = (id: number) => callVoice("setAudioDevice", { id });
 export const setInSession = (active: boolean, title?: string) =>
-  plugin()?.setInSession({ active, title });
+  callVoice("setInSession", { active, title: title ?? "" });
 
 export const onSttPartial = (cb: (text: string) => void): ListenerHandle | undefined =>
-  plugin()?.addListener("sttPartial", (d: { text?: string }) => cb(d.text ?? ""));
+  sivkitBridge.addListener(VOICE, "sttPartial", (d: { text?: string }) => cb(d.text ?? ""));
 
 export const onSttResult = (cb: (text: string) => void): ListenerHandle | undefined =>
-  plugin()?.addListener("sttResult", (d: { text?: string }) => cb(d.text ?? ""));
+  sivkitBridge.addListener(VOICE, "sttResult", (d: { text?: string }) => cb(d.text ?? ""));
 
 export const onSttState = (
   cb: (state: { listening: boolean; error?: string }) => void,
 ): ListenerHandle | undefined =>
-  plugin()?.addListener("sttState", (d: { listening?: boolean; error?: string }) =>
+  sivkitBridge.addListener(VOICE, "sttState", (d: { listening?: boolean; error?: string }) =>
     cb({ listening: Boolean(d.listening), error: d.error }),
   );
 
 export const onTtsStart = (cb: (id: string) => void): ListenerHandle | undefined =>
-  plugin()?.addListener("ttsStart", (d: { id?: string }) => {
+  sivkitBridge.addListener(VOICE, "ttsStart", (d: { id?: string }) => {
     if (d.id) cb(d.id);
   });
 
 export const onTtsDone = (cb: (id: string) => void): ListenerHandle | undefined =>
-  plugin()?.addListener("ttsDone", (d: { id?: string }) => {
+  sivkitBridge.addListener(VOICE, "ttsDone", (d: { id?: string }) => {
     if (d.id) cb(d.id);
   });
 
 export const onTtsError = (cb: (id: string) => void): ListenerHandle | undefined =>
-  plugin()?.addListener("ttsError", (d: { id?: string }) => {
+  sivkitBridge.addListener(VOICE, "ttsError", (d: { id?: string }) => {
     if (d.id) cb(d.id);
   });
 
 export const onAudioDevicesChanged = (cb: () => void): ListenerHandle | undefined =>
-  plugin()?.addListener("audioDevicesChanged", cb);
+  sivkitBridge.addListener(VOICE, "audioDevicesChanged", cb);
 
-export const getPushStatus = () => pushPlugin()?.getStatus();
-export const registerPush = () => pushPlugin()?.register();
-export const getPendingPushLaunch = () => pushPlugin()?.getPendingLaunch();
-export const dismissIncomingCall = () => pushPlugin()?.dismissCall();
+export const getPushStatus = () => callPush<PushStatus>("getStatus");
+export const registerPush = () => callPush<PushStatus>("register", {}, 0);
+export const getPendingPushLaunch = () =>
+  callPush<{ pending: PushLaunch | null }>("getPendingLaunch");
+export const dismissIncomingCall = () => callPush("dismissCall");
 
 export const onPushToken = (cb: (token: string) => void): ListenerHandle | undefined =>
-  pushPlugin()?.addListener("pushToken", (d: { token?: string }) => {
+  sivkitBridge.addListener(PUSH, "pushToken", (d: { token?: string }) => {
     if (d.token) cb(d.token);
   });
 
 export const onPushOpened = (cb: (launch: PushLaunch) => void): ListenerHandle | undefined =>
-  pushPlugin()?.addListener("pushOpened", (d: PushLaunch) => {
+  sivkitBridge.addListener(PUSH, "pushOpened", (d: PushLaunch) => {
     if (d?.type) cb(d);
   });
 
 export const onPushReceived = (cb: (launch: PushLaunch) => void): ListenerHandle | undefined =>
-  pushPlugin()?.addListener("pushReceived", (d: PushLaunch) => {
+  sivkitBridge.addListener(PUSH, "pushReceived", (d: PushLaunch) => {
     if (d?.type) cb(d);
   });
 
-export const setCanGoBack = (enabled: boolean) => navPlugin()?.setCanGoBack({ enabled });
-export const onBackButton = (cb: () => void): ListenerHandle | undefined =>
-  navPlugin()?.addListener("backButton", () => cb());
+export const setCanGoBack = (enabled: boolean) => bridgeSetCanGoBack(enabled);
+export const onBackButton = (cb: () => void): ListenerHandle | undefined => bridgeOnBackButton(cb);

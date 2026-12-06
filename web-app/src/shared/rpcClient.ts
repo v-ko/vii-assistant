@@ -29,7 +29,16 @@ export interface RpcTransport {
 export function dataChannelRpcTransport(channel: RTCDataChannel): RpcTransport {
   const sender = createDataChannelTextSender(channel);
   let messageCb: ((text: string) => void) | null = null;
-  const deframer = createDataChannelTextDeframer((text) => messageCb?.(text));
+  const close = () => {
+    sender.dispose();
+    deframer.clear();
+    if (channel.readyState === "open" || channel.readyState === "connecting") {
+      channel.close();
+    }
+  };
+  const deframer = createDataChannelTextDeframer((text) => messageCb?.(text), {
+    onError: () => close(),
+  });
   channel.addEventListener("message", (event) => {
     deframer.push(typeof event.data === "string" ? event.data : String(event.data));
   });
@@ -39,19 +48,20 @@ export function dataChannelRpcTransport(channel: RTCDataChannel): RpcTransport {
   });
   return {
     isOpen: () => channel.readyState === "open",
-    send: (text) => sender.send(text),
+    send: (text) => {
+      try {
+        sender.send(text);
+      } catch (err) {
+        close();
+        throw err;
+      }
+    },
     onOpen: (cb) => channel.addEventListener("open", cb),
     onMessage: (cb) => {
       messageCb = cb;
     },
     onClose: (cb) => channel.addEventListener("close", cb),
-    close: () => {
-      sender.dispose();
-      deframer.clear();
-      if (channel.readyState === "open" || channel.readyState === "connecting") {
-        channel.close();
-      }
-    },
+    close,
   };
 }
 

@@ -37,7 +37,7 @@ def tail_logcat() -> None:
         sys.exit("adb not found on PATH")
     print("Streaming Android WebView console logs (Ctrl-C to stop)…")
     proc = subprocess.Popen(
-        [adb, "logcat", "-v", "time", "Capacitor/Console:V", "chromium:I", "*:S"],
+        [adb, "logcat", "-v", "time", "SivkitWeb/Console:V", "chromium:I", "*:S"],
         stdout=sys.stdout,
         stderr=sys.stderr,
     )

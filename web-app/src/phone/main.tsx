@@ -1431,12 +1431,16 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
       }
     };
 
-    getPendingPushLaunch()?.then(
-      ({ pending }) => {
-        if (pending) handleLaunch(pending);
-      },
-      () => {},
-    );
+    const drainPendingLaunch = () => {
+      getPendingPushLaunch()?.then(
+        ({ pending }) => {
+          if (pending) handleLaunch(pending);
+        },
+        () => {},
+      );
+    };
+
+    drainPendingLaunch();
     getPushStatus()?.then(
       (status) => {
         if (status.token) setPushToken(status.token);
@@ -1459,7 +1463,8 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
       setPushToken(token);
       phoneActions.appendLog(state, "fcm push token refreshed");
     });
-    const openHandle = onPushOpened(handleLaunch);
+    // Use pushOpened as a wakeup signal and consume the single pending launch atomically.
+    const openHandle = onPushOpened(() => drainPendingLaunch());
     return () => {
       void tokenHandle?.remove();
       void openHandle?.remove();

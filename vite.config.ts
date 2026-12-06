@@ -7,7 +7,7 @@ const sivkitPackage = fromRoot("../sivkit/typescript");
 const chatUiSrc = fromRoot("../chat-ui/src");
 
 // Each host has its own source folder with one folder per page. vii serves its build from the
-// Python package, and Capacitor bundles the phone build.
+// Python package, and the Android host app bundles the phone build.
 const hosts = {
   vii: {
     root: "web-app/src/vii",
