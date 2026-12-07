@@ -18,6 +18,8 @@ import {
   ToolCall,
   ToolResult,
 } from "../web-app/src/shared/trajectory";
+import { phoneActions } from "../web-app/src/phone/actions";
+import { PhoneAppViewState } from "../web-app/src/phone/viewState";
 import {
   enrichVoiceReplyMessages,
   extractLatestAssistantText,
@@ -517,4 +519,67 @@ test("projectTrajectoryMessages renders vii_voice_reply calls as top-level voice
     status: "complete",
     isError: false,
   });
+});
+
+test("PhoneAppViewState merges live partial dictation into composerText and never strands partial on stop or error", () => {
+  const prevStorage = globalThis.localStorage;
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, val: string) => store.set(key, String(val)),
+      removeItem: (key: string) => store.delete(key),
+    },
+  });
+
+  try {
+    const state = new PhoneAppViewState(false);
+
+    // Typed prefix + incremental partial updates combine in natural order without mutating prompt.
+    phoneActions.setPrompt(state, "Check logs:\n");
+    phoneActions.setSttState(state, true, "");
+    phoneActions.setPartial(state, "first chunk");
+    assert.equal(state.composerText, "Check logs:\nfirst chunk");
+    assert.equal(state.draftText, "Check logs:\nfirst chunk");
+    assert.equal(state.prompt, "Check logs:\n");
+
+    phoneActions.setPartial(state, "first chunk and second");
+    assert.equal(state.composerText, "Check logs:\nfirst chunk and second");
+
+    // Unexpected stop/error commits already-transcribed partial into prompt so nothing is lost or stranded.
+    phoneActions.setSttState(state, false, "Connection lost during dictation");
+    assert.equal(state.listening, false);
+    assert.equal(state.partial, "");
+    assert.equal(state.prompt, "Check logs:\nfirst chunk and second");
+    assert.equal(state.composerText, "Check logs:\nfirst chunk and second");
+    assert.equal(state.voiceError, "Connection lost during dictation");
+
+    // Next dictation finishes cleanly with appendSttResult without duplicating partial text.
+    phoneActions.setSttState(state, true, "");
+    phoneActions.setPartial(state, "and third");
+    assert.equal(state.composerText, "Check logs:\nfirst chunk and second and third");
+    phoneActions.appendSttResult(state, "and third final");
+    phoneActions.setSttState(state, false);
+    assert.equal(state.partial, "");
+    assert.equal(state.prompt, "Check logs:\nfirst chunk and second and third final");
+
+    // Pause commits partial; clearDraft wipes everything.
+    phoneActions.setSttState(state, true, "");
+    phoneActions.setPartial(state, "trailing thought");
+    phoneActions.pauseListening(state);
+    assert.equal(state.listening, false);
+    assert.equal(state.partial, "");
+    assert.equal(state.prompt, "Check logs:\nfirst chunk and second and third final trailing thought");
+
+    phoneActions.clearDraft(state);
+    assert.equal(state.prompt, "");
+    assert.equal(state.partial, "");
+    assert.equal(state.composerText, "");
+  } finally {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: prevStorage,
+    });
+  }
 });

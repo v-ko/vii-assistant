@@ -2,7 +2,12 @@ import type { LinkStatus } from "sivkit/peers/peerLink";
 import type { SignalingStatus } from "sivkit/peers/xmppSignaling";
 import { action } from "sivkit/registries/Action";
 import type { AudioDevices, MusicMode } from "./native";
-import type { LightboxImage, PhoneAppViewState, SttMode } from "./viewState";
+import {
+  joinDraftText,
+  type LightboxImage,
+  type PhoneAppViewState,
+  type SttMode,
+} from "./viewState";
 
 class PhoneActions {
   // --- Connection & navigation ---------------------------------------------
@@ -134,12 +139,19 @@ class PhoneActions {
   @action
   appendSttResult(state: PhoneAppViewState, text: string): void {
     state.partial = "";
-    if (!text) return;
-    state.prompt = state.prompt.trim() ? `${state.prompt.trim()} ${text}` : text;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    state.prompt = joinDraftText(state.prompt, trimmed);
   }
 
   @action
   setSttState(state: PhoneAppViewState, listening: boolean, error?: string): void {
+    if (!listening) {
+      if (state.partial.trim()) {
+        state.prompt = joinDraftText(state.prompt, state.partial);
+      }
+      state.partial = "";
+    }
     state.listening = listening;
     if (error !== undefined) state.voiceError = error;
   }
@@ -194,9 +206,8 @@ class PhoneActions {
 
   @action
   pauseListening(state: PhoneAppViewState): void {
-    const partial = state.partial.trim();
-    if (partial) {
-      state.prompt = state.prompt.trim() ? `${state.prompt.trim()} ${partial}` : partial;
+    if (state.partial.trim()) {
+      state.prompt = joinDraftText(state.prompt, state.partial);
     }
     state.partial = "";
     state.listening = false;

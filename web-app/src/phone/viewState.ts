@@ -14,7 +14,6 @@ import {
   VoiceReplyVS,
 } from "../shared/entities";
 import type { AudioDevices, MusicMode } from "./native";
-import { loadPairing } from "./session";
 
 export { AgentSessionVS, AgentSettingsVS, PermissionRequestVS, VoiceReplyVS };
 export type { MusicMode };
@@ -22,6 +21,13 @@ export type SttMode = "desktop" | "local";
 export interface LightboxImage {
   src: string;
   alt?: string;
+}
+
+export function joinDraftText(base: string, addition: string): string {
+  const trimmedAddition = addition.trim();
+  if (!trimmedAddition) return base;
+  if (!base.trim()) return trimmedAddition;
+  return /\s$/.test(base) ? `${base}${trimmedAddition}` : `${base} ${trimmedAddition}`;
 }
 
 function loadMusicMode(): MusicMode {
@@ -68,8 +74,8 @@ export class PhoneAppViewState {
   musicMode: MusicMode;
   audioDevices: AudioDevices | null = null;
 
-  constructor(hasNativeVoice: boolean) {
-    this.paired = Boolean(loadPairing());
+  constructor(hasNativeVoice: boolean, paired = false) {
+    this.paired = paired;
     this.showSettings = !this.paired;
     this.autoSpeak = localStorage.getItem("autoSpeak") !== "false";
     this.sttMode =
@@ -113,6 +119,7 @@ export class PhoneAppViewState {
       selectedPermissions: computed,
       unplayedVoiceCountsBySession: computed,
       sessionsByWorkspace: computed,
+      composerText: computed,
       draftText: computed,
       statusLabel: computed,
       dotClass: computed,
@@ -160,8 +167,12 @@ export class PhoneAppViewState {
     return [...folders].sort(([a], [b]) => a.localeCompare(b));
   }
 
+  get composerText(): string {
+    return joinDraftText(this.prompt, this.partial);
+  }
+
   get draftText(): string {
-    return [this.prompt.trim(), this.partial.trim()].filter(Boolean).join(" ");
+    return this.composerText.trim();
   }
 
   get statusLabel(): string {

@@ -76,7 +76,7 @@ import {
 import { type AgentSessionVS, PhoneAppViewState } from "./viewState";
 import { VoicePlaybackController, WebAudioPlayer } from "./voicePlayback";
 
-const appState = new PhoneAppViewState(hasNativeVoice());
+const appState = new PhoneAppViewState(hasNativeVoice(), Boolean(loadPairing()));
 
 function QrScanner({
   onCode,
@@ -591,13 +591,20 @@ const SessionDetail = observer(function SessionDetail({
     [fileStore],
   );
 
-  // Auto-grow composer textarea smoothly up to 112px as the user types or dictates.
+  const composerText = state.composerText;
+
+  // Auto-grow composer textarea smoothly up to its CSS max-height as the user types or dictates,
+  // and keep the newest dictated words in view while listening.
   useEffect(() => {
     const el = composerInputRef.current;
     if (!el) return;
+    const maxHeight = parseFloat(getComputedStyle(el).maxHeight) || 112;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
-  }, [state.prompt]);
+    el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
+    if (state.listening) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [composerText, state.listening]);
   const dictationIdRef = useRef<string | null>(null);
   // Monotonic token invalidating stale async Speak/Pause/Send continuations.
   const speakAttemptRef = useRef(0);
@@ -686,10 +693,10 @@ const SessionDetail = observer(function SessionDetail({
   useEffect(() => {
     if (!native) return;
     const hPartial = onSttPartial((text) => {
-      if (state.sttMode === "local") phoneActions.setPartial(state, text);
+      if (state.sttMode === "local" && state.listening) phoneActions.setPartial(state, text);
     });
     const hResult = onSttResult((text) => {
-      if (state.sttMode === "local") phoneActions.appendSttResult(state, text);
+      if (state.sttMode === "local" && state.listening) phoneActions.appendSttResult(state, text);
     });
     const hState = onSttState(({ listening, error }) => {
       if (state.sttMode === "local") {
@@ -1155,8 +1162,6 @@ const SessionDetail = observer(function SessionDetail({
           </div>
         )}
 
-        {state.partial && <div className="partial-pill">{state.partial}</div>}
-
         {pendingAttachments.length > 0 && (
           <div className="attach-strip">
             {pendingAttachments.map((att) => (
@@ -1231,7 +1236,7 @@ const SessionDetail = observer(function SessionDetail({
         )}
 
         {/* Unified pill composer */}
-        <div className="composer-pill">
+        <div className={`composer-pill ${state.listening ? "listening" : ""}`}>
           <button
             type="button"
             className={`composer-circle attach-toggle ${state.showAttachTray ? "open" : ""}`}
@@ -1257,13 +1262,17 @@ const SessionDetail = observer(function SessionDetail({
                       : "Listening…"
                     : "Message…"
             }
+            readOnly={state.listening}
             disabled={!session.can_prompt || state.transcribing || state.sending}
-            value={state.prompt}
+            value={composerText}
             onPaste={handlePasteImages}
             onFocus={() => {
               if (state.showAttachTray) phoneActions.setShowAttachTray(state, false);
             }}
-            onChange={(e) => phoneActions.setPrompt(state, e.target.value)}
+            onChange={(e) => {
+              if (state.listening) return;
+              phoneActions.setPrompt(state, e.target.value);
+            }}
           />
 
           {hasClearableDraft && (
