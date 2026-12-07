@@ -9,6 +9,9 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -19,6 +22,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.sivkit.webview.SivkitCall
 import com.sivkit.webview.SivkitHost
@@ -39,15 +43,69 @@ class ViiVoicePlugin : SivkitPlugin {
     @Volatile
     private var destroyed = false
     private var activityStarted = false
+    private var wasStopped = false
 
     private var proximity: PowerManager.WakeLock? = null
     private var audio: AudioManager? = null
+    private var connectivity: ConnectivityManager? = null
     private var voice: TextToSpeech? = null
     @Volatile
     private var voiceReady = false
 
     private var inSession = false
     private var sessionTitle = ""
+    private var holdCpuWakeLock = false
+
+    private var networkInitialized = false
+    private var activeNetworkHandle: Long? = null
+    private var activeLinkKey: String? = null
+    private val emitNetworkChangedRunnable = Runnable {
+        if (!destroyed) host?.emit(name, "networkChanged", emptyMap())
+    }
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            mainHandler.post {
+                if (destroyed) return@post
+                if (networkInitialized && activeNetworkHandle != network.networkHandle) {
+                    activeNetworkHandle = network.networkHandle
+                    activeLinkKey = null
+                    scheduleNetworkChanged()
+                }
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val addrs = linkProperties.linkAddresses
+                .mapNotNull { it.address?.hostAddress }
+                .sorted()
+                .joinToString(",")
+            val key = "${network.networkHandle}:${linkProperties.interfaceName.orEmpty()}:$addrs"
+            mainHandler.post {
+                if (destroyed) return@post
+                if (!networkInitialized) {
+                    networkInitialized = true
+                    activeNetworkHandle = network.networkHandle
+                    activeLinkKey = key
+                    return@post
+                }
+                if (key != activeLinkKey) {
+                    activeNetworkHandle = network.networkHandle
+                    activeLinkKey = key
+                    scheduleNetworkChanged()
+                }
+            }
+        }
+
+        override fun onLost(network: Network) {
+            mainHandler.post {
+                if (destroyed) return@post
+                if (activeNetworkHandle == network.networkHandle) {
+                    activeNetworkHandle = null
+                    activeLinkKey = null
+                }
+            }
+        }
+    }
 
     private var recognizer: SpeechRecognizer? = null
     private var wantListening = false
@@ -91,6 +149,18 @@ class ViiVoicePlugin : SivkitPlugin {
                 val listener = AudioManager.OnCommunicationDeviceChangedListener { audioDevicesChanged() }
                 deviceListener = listener
                 am.addOnCommunicationDeviceChangedListener(ctx.mainExecutor, listener)
+            }
+        }
+
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm != null) {
+            try {
+                // If launched offline, mark initialized immediately so the first network coming up emits networkChanged.
+                networkInitialized = cm.activeNetwork == null
+                cm.registerDefaultNetworkCallback(networkCallback)
+                connectivity = cm
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to register network callback: ${e.message}", e)
             }
         }
 
@@ -155,10 +225,18 @@ class ViiVoicePlugin : SivkitPlugin {
     override fun onStart() {
         activityStarted = true
         holdProximity(inSession)
+        if (inSession) {
+            startSessionService(sessionTitle, holdCpuWakeLock)
+        }
+        if (wasStopped) {
+            wasStopped = false
+            if (!destroyed) host?.emit(name, "appResumed", emptyMap())
+        }
     }
 
     override fun onStop() {
         activityStarted = false
+        wasStopped = true
         holdProximity(false)
     }
 
@@ -168,6 +246,13 @@ class ViiVoicePlugin : SivkitPlugin {
         wantListening = false
         mainHandler.removeCallbacks(restartRecognizer)
         mainHandler.removeCallbacks(unmuteBeepRunnable)
+        mainHandler.removeCallbacks(emitNetworkChangedRunnable)
+        connectivity?.let { cm ->
+            try {
+                cm.unregisterNetworkCallback(networkCallback)
+            } catch (_: Exception) {}
+        }
+        connectivity = null
         destroyRecognizer()
         unmuteBeepNow()
         abandonDictationFocusInternal()
@@ -175,6 +260,7 @@ class ViiVoicePlugin : SivkitPlugin {
         voice?.shutdown()
         voice = null
         holdProximity(false)
+        host?.setRendererKeepAlive(false)
         host?.context?.let { ctx ->
             ctx.stopService(Intent(ctx, ViiSessionService::class.java))
         }
@@ -186,6 +272,11 @@ class ViiVoicePlugin : SivkitPlugin {
             }
         }
         host = null
+    }
+
+    private fun scheduleNetworkChanged() {
+        mainHandler.removeCallbacks(emitNetworkChangedRunnable)
+        mainHandler.postDelayed(emitNetworkChangedRunnable, NETWORK_CHANGE_DEBOUNCE_MS)
     }
 
     private fun emitId(event: String, id: String) {
@@ -219,7 +310,7 @@ class ViiVoicePlugin : SivkitPlugin {
                     return@requestPermissions
                 }
                 if (grants[Manifest.permission.RECORD_AUDIO] == true) {
-                    if (inSession) startSessionService(sessionTitle)
+                    if (inSession) startSessionService(sessionTitle, holdCpuWakeLock)
                     beginListening(call)
                 } else {
                     call.reject("microphone permission denied")
@@ -530,28 +621,33 @@ class ViiVoicePlugin : SivkitPlugin {
         call.reject("could not select audio device")
     }
 
-    private fun startSessionService(title: String) {
+    private fun startSessionService(title: String, holdWakeLock: Boolean) {
         val currentHost = host ?: return
-        if (!currentHost.hasPermission(Manifest.permission.RECORD_AUDIO)) return
         val ctx = currentHost.context
         val serviceIntent = Intent(ctx, ViiSessionService::class.java).apply {
             putExtra(ViiSessionService.EXTRA_TITLE, title)
+            putExtra(ViiSessionService.EXTRA_HOLD_WAKE_LOCK, holdWakeLock)
         }
         try {
             ContextCompat.startForegroundService(ctx, serviceIntent)
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to start ViiSessionService: ${e.message}", e)
+        }
     }
 
     private fun setInSession(call: SivkitCall) {
         val active = call.getBoolean("active", false)
         val title = call.getString("title", "")
+        val holdWakeLock = active && call.getBoolean("holdWakeLock", false)
         inSession = active
         sessionTitle = if (active) title else ""
+        holdCpuWakeLock = holdWakeLock
+        host?.setRendererKeepAlive(active)
         holdProximity(active && activityStarted)
 
         val ctx = host?.context
         if (active) {
-            startSessionService(title)
+            startSessionService(title, holdWakeLock)
         } else {
             if (ctx != null) {
                 ctx.stopService(Intent(ctx, ViiSessionService::class.java))
@@ -573,6 +669,8 @@ class ViiVoicePlugin : SivkitPlugin {
     }
 
     companion object {
+        private const val TAG = "ViiVoicePlugin"
+        private const val NETWORK_CHANGE_DEBOUNCE_MS = 300L
         private const val ERROR_SERVER_DISCONNECTED = 11 // SpeechRecognizer.ERROR_SERVER_DISCONNECTED (API 31+)
 
         private val BEEP_STREAMS = intArrayOf(

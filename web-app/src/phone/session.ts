@@ -34,8 +34,10 @@ export type PhoneSessionCallbacks = {
 
 export type PhoneSessionHandle = {
   stop: () => void;
+  probe: (reason?: "resume" | "network") => void;
   openChatChannel: (sessionId: string) => void;
   closeChatChannel: (sessionId: string) => void;
+  reopenAgentSyncChannel: () => void;
   reopenRpcChannel: () => void;
   reopenBlobsChannel: () => void;
   enableMicrophone: () => Promise<void>;
@@ -49,6 +51,7 @@ export function startPhone(
   callbacks: PhoneSessionCallbacks,
 ): PhoneSessionHandle {
   let stopFn = () => {};
+  let probeFn: (reason?: "resume" | "network") => void = () => {};
   let link: DataLink | null = null;
   let pendingChatId: string | null = null;
   let micStream: MediaStream | null = null;
@@ -113,6 +116,7 @@ export function startPhone(
         return;
       }
       stopFn = connected.stop;
+      probeFn = connected.probe;
       link = connected.link;
       const track = liveAudioTrack();
       if (track) void link.setAudioTrack(track);
@@ -129,7 +133,12 @@ export function startPhone(
       pendingChatId = null;
       releaseMicrophone();
       link = null;
+      probeFn = () => {};
       stopFn();
+    },
+    probe: (reason = "resume") => {
+      if (stopped) return;
+      probeFn(reason);
     },
     openChatChannel: (sessionId: string) => {
       if (stopped) return;
@@ -139,6 +148,10 @@ export function startPhone(
     closeChatChannel: (sessionId: string) => {
       if (pendingChatId === sessionId) pendingChatId = null;
       link?.closeDataChannel(chatChannelLabel(sessionId));
+    },
+    reopenAgentSyncChannel: () => {
+      if (stopped) return;
+      link?.openDataChannel(AGENT_SYNC_CHANNEL);
     },
     reopenRpcChannel: () => {
       if (stopped) return;
@@ -167,7 +180,7 @@ export function startPhone(
 async function connect(
   pairingText: string,
   callbacks: PhoneSessionCallbacks,
-): Promise<{ stop: () => void; link: DataLink }> {
+): Promise<{ stop: () => void; probe: (reason?: "resume" | "network") => void; link: DataLink }> {
   const { log } = callbacks;
   const identity = await loadIdentity();
   const offer = pairingText.trim() ? (JSON.parse(pairingText) as PairingOffer) : null;
@@ -178,6 +191,7 @@ async function connect(
     : loadPairing()?.account;
   if (!account) throw new Error("scan the pairing QR code from vii");
   const fail = (error: unknown) => log(`error: ${error}`);
+  let forceNextRedial = false;
 
   // The phone keeps one paired desktop in the page storage. Only a new pairing adds it, so a late
   // message does not bring back a forgotten desktop.
@@ -201,7 +215,11 @@ async function connect(
   }
 
   function onDesktopOnline() {
-    if (loadPairing()) return link.start();
+    if (loadPairing()) {
+      const force = forceNextRedial;
+      forceNextRedial = false;
+      return link.start(force);
+    }
     if (!offer) return;
     pairingRequest(identity, offer, deviceName()).then((request) => {
       xmpp.sendEnvelope(request);
@@ -242,6 +260,17 @@ async function connect(
 
   return {
     link,
+    probe: (reason = "resume") => {
+      log(`connection probe (${reason})`);
+      if (reason === "network") {
+        forceNextRedial = true;
+      }
+      xmpp.probe();
+      if (xmpp.online && loadPairing() && !link.connected()) {
+        forceNextRedial = false;
+        link.start();
+      }
+    },
     stop: () => {
       link.close();
       xmpp.disconnect();

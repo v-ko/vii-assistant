@@ -50,8 +50,10 @@ import {
   hasNativePush,
   hasNativeVoice,
   type MusicMode,
+  onAppResumed,
   onAudioDevicesChanged,
   onBackButton,
+  onNetworkChanged,
   onPushOpened,
   onPushToken,
   onSttPartial,
@@ -614,12 +616,18 @@ const SessionDetail = observer(function SessionDetail({
   sessionHandleRef.current = sessionHandle;
   const prevStatusRef = useRef(session.status);
 
-  // Foreground service + proximity screen-off while inside a session on Android,
-  // and clean up any active desktop dictation + hardware mic when leaving the session.
+  const voiceActive =
+    state.autoSpeak || state.startingDictation || state.listening || state.transcribing;
+
+  // Keep Android foreground service + renderer priority + optional CPU wake lock (only in voice
+  // mode) synced while inside this session.
   useEffect(() => {
-    if (native) {
-      setInSession(true, session.title || "Agent session")?.catch(() => {});
-    }
+    if (!native) return;
+    setInSession(true, session.title || "Agent session", voiceActive)?.catch(() => {});
+  }, [native, session.id, session.title, voiceActive]);
+
+  // Clean up foreground service, active desktop dictation, and hardware mic when leaving the session.
+  useEffect(() => {
     return () => {
       speakAttemptRef.current++;
       const pendingDictation = dictationIdRef.current;
@@ -777,8 +785,8 @@ const SessionDetail = observer(function SessionDetail({
     try {
       await handle.enableMicrophone();
       if (speakAttemptRef.current !== attempt) return;
-      // Start Android foreground service now that RECORD_AUDIO may have just been granted.
-      if (native) setInSession(true, session.title || "Agent session")?.catch(() => {});
+      // Refresh Android foreground service so newly granted RECORD_AUDIO adds MICROPHONE type.
+      if (native) setInSession(true, session.title || "Agent session", true)?.catch(() => {});
       const { dictation_id } = await rpc.startDictation();
       if (speakAttemptRef.current !== attempt) {
         rpc.cancelDictation(dictation_id).catch(() => {});
@@ -1551,9 +1559,24 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   useEffect(() => {
     if (connectSeq === 0) return;
     let disposed = false;
-    let rpcRetryTimer: ReturnType<typeof setTimeout> | undefined;
-    let blobRetryTimer: ReturnType<typeof setTimeout> | undefined;
-    let chatRetryTimer: ReturnType<typeof setTimeout> | undefined;
+    const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    const clearChannelRetry = (key: string) => {
+      const timer = retryTimers.get(key);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        retryTimers.delete(key);
+      }
+    };
+    const scheduleChannelRetry = (key: string, reopen: () => void) => {
+      clearChannelRetry(key);
+      retryTimers.set(
+        key,
+        setTimeout(() => {
+          retryTimers.delete(key);
+          if (!disposed && state.linkStatus === "connected") reopen();
+        }, 1500),
+      );
+    };
     const log = (line: string) => phoneActions.appendLog(state, line);
     const handle = startPhone(pairingOffer, {
       log,
@@ -1562,23 +1585,27 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
       onDataChannel: (channel) => {
         if (disposed) return;
         if (channel.label === AGENT_SYNC_CHANNEL) {
+          clearChannelRetry(AGENT_SYNC_CHANNEL);
           controlRef.current?.close();
-          controlRef.current = new AgentControlLink(channel, state, log);
+          const control = new AgentControlLink(channel, state, log, () => {
+            if (disposed || controlRef.current !== control) return;
+            scheduleChannelRetry(AGENT_SYNC_CHANNEL, () =>
+              sessionHandleRef.current?.reopenAgentSyncChannel(),
+            );
+          });
+          controlRef.current = control;
           return;
         }
         if (channel.label === RPC_CHANNEL) {
-          clearTimeout(rpcRetryTimer);
+          clearChannelRetry(RPC_CHANNEL);
           rpcRef.current?.close();
           const transport = dataChannelRpcTransport(channel);
           const client = new AgentRpcClient(transport, () => {
             if (disposed || rpcRef.current !== client) return;
             phoneActions.setRpcReady(state, false);
-            // If the relay closed the RPC channel while WebRTC stayed up, reopen it.
-            rpcRetryTimer = setTimeout(() => {
-              if (!disposed && state.linkStatus === "connected") {
-                sessionHandleRef.current?.reopenRpcChannel();
-              }
-            }, 1500);
+            scheduleChannelRetry(RPC_CHANNEL, () =>
+              sessionHandleRef.current?.reopenRpcChannel(),
+            );
           });
           rpcRef.current = client;
           setRpcClient(client);
@@ -1592,7 +1619,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
           return;
         }
         if (channel.label === BLOBS_CHANNEL) {
-          clearTimeout(blobRetryTimer);
+          clearChannelRetry(BLOBS_CHANNEL);
           blobRemoteRef.current?.close();
           const transport = dataChannelBlobTransport(channel);
           const remote = new DataChannelFileStoreAdapter(transport);
@@ -1605,30 +1632,23 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
             prevOnClose?.();
             if (disposed || blobRemoteRef.current !== remote) return;
             setFileStore(null);
-            blobRetryTimer = setTimeout(() => {
-              if (!disposed && state.linkStatus === "connected") {
-                sessionHandleRef.current?.reopenBlobsChannel();
-              }
-            }, 1500);
+            scheduleChannelRetry(BLOBS_CHANNEL, () =>
+              sessionHandleRef.current?.reopenBlobsChannel(),
+            );
           };
           return;
         }
         const chatSessionId = parseChatChannelLabel(channel.label);
         if (chatSessionId && state.selectedSessionId === chatSessionId) {
-          clearTimeout(chatRetryTimer);
+          clearChannelRetry("chat");
           chatLinkRef.current?.close();
           const next = SessionChatLink.fromDataChannel(chatSessionId, channel, log, () => {
             if (disposed || chatLinkRef.current !== next) return;
-            // Self-heal if the desktop relay dropped this chat channel while still selected.
-            chatRetryTimer = setTimeout(() => {
-              if (
-                !disposed &&
-                state.selectedSessionId === chatSessionId &&
-                state.linkStatus === "connected"
-              ) {
+            scheduleChannelRetry("chat", () => {
+              if (state.selectedSessionId === chatSessionId) {
                 sessionHandleRef.current?.openChatChannel(chatSessionId);
               }
-            }, 1500);
+            });
           });
           chatLinkRef.current = next;
           setActiveChatLink(next);
@@ -1639,9 +1659,8 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
     setSessionHandle(handle);
     return () => {
       disposed = true;
-      clearTimeout(rpcRetryTimer);
-      clearTimeout(blobRetryTimer);
-      clearTimeout(chatRetryTimer);
+      for (const timer of retryTimers.values()) clearTimeout(timer);
+      retryTimers.clear();
       handle.stop();
       sessionHandleRef.current = null;
       setSessionHandle(null);
@@ -1666,16 +1685,34 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   const inSession = Boolean(selectedSession && !state.showSettings);
   const focusedSessionId = inSession ? selectedSessionId : null;
 
-  // Track document visibility so focus reporting and autoplay share the exact same foreground gate.
+  // Track document visibility and probe signaling/link health on foreground resume or network switch.
   useEffect(() => {
-    const onVisibility = () => setDocumentVisible(!document.hidden);
+    const onVisibility = () => {
+      const visible = !document.hidden;
+      setDocumentVisible(visible);
+      if (visible) sessionHandleRef.current?.probe("resume");
+    };
+    const onOnline = () => sessionHandleRef.current?.probe("network");
     document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+    const resumeHandle = onAppResumed(() => sessionHandleRef.current?.probe("resume"));
+    const networkHandle = onNetworkChanged(() => sessionHandleRef.current?.probe("network"));
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
+      void resumeHandle?.remove();
+      void networkHandle?.remove();
+    };
   }, []);
 
-  // Report live playback readiness + focused session to desktop; require both foreground visibility
-  // and an active synced blob channel before suppressing FCM notifications.
-  const canPlayLiveAudio = documentVisible && state.synced && Boolean(fileStore);
+  // Report live playback readiness + focused session to desktop. Allow locked-screen live playback
+  // only while inside a session with active Voice mode (autoSpeak or dictating); muted locked chats
+  // report foreground=false so desktop falls back to FCM notifications.
+  const voiceBackgroundLive =
+    inSession &&
+    (state.autoSpeak || state.startingDictation || state.listening || state.transcribing);
+  const canPlayLiveAudio =
+    (documentVisible || voiceBackgroundLive) && state.synced && Boolean(fileStore);
   useEffect(() => {
     if (!rpcClient || !state.rpcReady) return;
     rpcClient.setActiveSession(focusedSessionId, canPlayLiveAudio).catch(() => {});

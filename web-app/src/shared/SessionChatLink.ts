@@ -66,8 +66,13 @@ export class SessionChatLink {
   synced = false;
   error = "";
 
+  private readonly transport: SyncTransport;
   private readonly sync: WebSocketSyncedStore;
   private readonly log: Log;
+  private readonly onDisconnected?: () => void;
+  private cleanupWait: (() => void) | null = null;
+  private syncStarted = false;
+  private notifiedDisconnect = false;
   private closed = false;
 
   constructor(
@@ -75,9 +80,12 @@ export class SessionChatLink {
     transport: SyncTransport,
     log: Log = () => {},
     onDisconnected?: () => void,
+    waitChannel?: RTCDataChannel,
   ) {
     this.sessionId = sessionId;
+    this.transport = transport;
     this.log = log;
+    this.onDisconnected = onDisconnected;
     makeObservable(this, {
       messages: observable.ref,
       latestAssistantText: observable,
@@ -88,20 +96,54 @@ export class SessionChatLink {
     this.sync = new WebSocketSyncedStore({
       role: "receiver",
       transport: withTextAppendSupport(transport, this.store),
-      onDisconnected: () => {
-        if (this.closed) return;
-        runInAction(() => {
-          this.synced = false;
-        });
-        this.log(`chat store ${sessionId} disconnected`);
-        onDisconnected?.();
-      },
+      onDisconnected: () => this.handleDisconnected(`chat store ${sessionId} disconnected`),
     });
     this.sync.setStore(this.store);
     this.store.addOnChangesCallback(() => {
       if (!this.closed) this.reproject();
     });
 
+    if (!waitChannel || waitChannel.readyState === "open") {
+      this.startSync();
+    } else if (waitChannel.readyState === "connecting") {
+      const onOpen = () => {
+        this.clearWait();
+        this.startSync();
+      };
+      const onClose = () => {
+        this.clearWait();
+        this.handleDisconnected(`chat store ${sessionId} closed before opening`);
+      };
+      waitChannel.addEventListener("open", onOpen);
+      waitChannel.addEventListener("close", onClose);
+      this.cleanupWait = () => {
+        waitChannel.removeEventListener("open", onOpen);
+        waitChannel.removeEventListener("close", onClose);
+      };
+    } else {
+      queueMicrotask(() => this.handleDisconnected(`chat store ${sessionId} closed`));
+    }
+  }
+
+  private clearWait(): void {
+    this.cleanupWait?.();
+    this.cleanupWait = null;
+  }
+
+  private handleDisconnected(reason: string, errorText?: string): void {
+    if (this.closed || this.notifiedDisconnect) return;
+    this.notifiedDisconnect = true;
+    runInAction(() => {
+      this.synced = false;
+      if (errorText !== undefined) this.error = errorText;
+    });
+    this.log(reason);
+    this.onDisconnected?.();
+  }
+
+  private startSync(): void {
+    if (this.closed) return;
+    this.syncStarted = true;
     this.sync.initialize().then(
       () => {
         if (this.closed) return;
@@ -110,15 +152,10 @@ export class SessionChatLink {
           this.synced = true;
           this.error = "";
         });
-        this.log(`chat store ${sessionId} synced`);
+        this.log(`chat store ${this.sessionId} synced`);
       },
       (err) => {
-        if (this.closed) return;
-        runInAction(() => {
-          this.error = String(err);
-        });
-        this.log(`chat store ${sessionId} sync failed: ${err}`);
-        onDisconnected?.();
+        this.handleDisconnected(`chat store ${this.sessionId} sync failed: ${err}`, String(err));
       },
     );
   }
@@ -129,7 +166,7 @@ export class SessionChatLink {
     log?: Log,
     onDisconnected?: () => void,
   ): SessionChatLink {
-    return new SessionChatLink(sessionId, dataChannelTransport(channel), log, onDisconnected);
+    return new SessionChatLink(sessionId, dataChannelTransport(channel), log, onDisconnected, channel);
   }
 
   static fromWebSocket(
@@ -159,7 +196,9 @@ export class SessionChatLink {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.clearWait();
     this.sync.dispose();
+    if (!this.syncStarted) this.transport.close();
     runInAction(() => {
       this.synced = false;
     });

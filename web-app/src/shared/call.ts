@@ -16,7 +16,8 @@ export function parseChatChannelLabel(label: string): string | null {
 }
 
 export type DataLink = {
-  start: () => void;
+  start: (force?: boolean) => void;
+  connected: () => boolean;
   receive: (signal: Signal) => void;
   openDataChannel: (label: string) => RTCDataChannel | null;
   closeDataChannel: (label: string) => void;
@@ -73,9 +74,9 @@ export function createDataLink(options: DataLinkOptions): DataLink {
     onDataChannel: options.onDataChannel,
   });
 
-  async function start() {
+  async function start(force = false) {
     // XMPP can reconnect while the peer connection is still up.
-    if (link.connected) return;
+    if (!force && link.connected) return;
     const tracks = options.sendAudio
       ? [
           currentAudioTrack && currentAudioTrack.readyState === "live"
@@ -87,7 +88,8 @@ export function createDataLink(options: DataLinkOptions): DataLink {
   }
 
   return {
-    start: () => void start().catch(fail),
+    start: (force = false) => void start(force).catch(fail),
+    connected: () => link.connected,
     receive: (signal) => void link.receive(signal).catch(fail),
     openDataChannel: (label) => link.openDataChannel(label),
     closeDataChannel: (label) => link.closeDataChannel(label),

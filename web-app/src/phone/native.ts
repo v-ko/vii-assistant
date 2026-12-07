@@ -63,8 +63,8 @@ export const acquireDictationFocus = (mode: MusicMode) =>
 export const releaseDictationFocus = () => callVoice("releaseDictationFocus");
 export const audioDevices = () => callVoice<AudioDevices>("audioDevices");
 export const setAudioDevice = (id: number) => callVoice("setAudioDevice", { id });
-export const setInSession = (active: boolean, title?: string) =>
-  callVoice("setInSession", { active, title: title ?? "" });
+export const setInSession = (active: boolean, title?: string, holdWakeLock = false) =>
+  callVoice("setInSession", { active, title: title ?? "", holdWakeLock });
 
 export const onSttPartial = (cb: (text: string) => void): ListenerHandle | undefined =>
   sivkitBridge.addListener(VOICE, "sttPartial", (d: { text?: string }) => cb(d.text ?? ""));
@@ -96,6 +96,12 @@ export const onTtsError = (cb: (id: string) => void): ListenerHandle | undefined
 
 export const onAudioDevicesChanged = (cb: () => void): ListenerHandle | undefined =>
   sivkitBridge.addListener(VOICE, "audioDevicesChanged", cb);
+
+export const onAppResumed = (cb: () => void): ListenerHandle | undefined =>
+  sivkitBridge.addListener(VOICE, "appResumed", cb);
+
+export const onNetworkChanged = (cb: () => void): ListenerHandle | undefined =>
+  sivkitBridge.addListener(VOICE, "networkChanged", cb);
 
 export const getPushStatus = () => callPush<PushStatus>("getStatus");
 export const registerPush = () => callPush<PushStatus>("register", {}, 0);
