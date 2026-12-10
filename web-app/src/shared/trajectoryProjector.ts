@@ -1,5 +1,10 @@
 // Pure projector turning a per-session sivkit trajectory store into @misli/chat-ui messages.
-import type { ChatMessage, ChatPart, ChatVoiceReplyPart } from "@misli/chat-ui";
+import type {
+  ChatMessage,
+  ChatPart,
+  ChatVoicePromptMeta,
+  ChatVoiceReplyPart,
+} from "@misli/chat-ui";
 import type { InMemoryStore } from "sivkit/storage/domain-store/InMemoryStore";
 import {
   type MediaRef,
@@ -114,6 +119,64 @@ function resultKey(runId: string, callId: string): string {
 }
 
 const VOICE_REPLY_TOOL_RE = /(^|[/:._-])vii_voice_reply$/i;
+const FULL_VOICE_HEADER_RE = /^\[Vii voice call active \|[^\n]*\]/;
+const COMPACT_VOICE_HEADER_RE = /^\[Voice\](?=[ \t\n]|$)/;
+const INTERRUPTED_NOTE_RE = /^\[Voice playback stopped after:\s*"([^\n]*)"\]/;
+
+export interface ParsedUserVoicePrompt {
+  text: string;
+  voicePrompt?: ChatVoicePromptMeta;
+}
+
+/**
+ * Strip leading Vii voice-call protocol prefixes (`[Vii voice call active | ...]`,
+ * `[Voice]`, and `[Voice playback stopped after: "..."]`) from a user prompt and
+ * return structured badge metadata for soft UI rendering.
+ */
+export function parseUserVoicePrompt(rawText: string): ParsedUserVoicePrompt {
+  if (!rawText.startsWith("[")) return { text: rawText };
+  let rest = rawText;
+  let isVoice = false;
+  let isSessionStart = false;
+  let interruptedAfter: string | undefined;
+
+  const fullMatch = rest.match(FULL_VOICE_HEADER_RE);
+  if (fullMatch) {
+    isVoice = true;
+    isSessionStart = true;
+    rest = rest.slice(fullMatch[0].length).replace(/^[ \t]*\r?\n/, "");
+  } else {
+    const compactMatch = rest.match(COMPACT_VOICE_HEADER_RE);
+    if (compactMatch) {
+      isVoice = true;
+      rest = rest.slice(compactMatch[0].length);
+      if (rest.startsWith("\r\n") || rest.startsWith("\n")) {
+        rest = rest.replace(/^\r?\n/, "");
+      } else {
+        rest = rest.replace(/^[ \t]+/, "");
+      }
+    }
+  }
+
+  const interruptMatch = rest.match(INTERRUPTED_NOTE_RE);
+  if (interruptMatch) {
+    const snippet = interruptMatch[1].trim();
+    if (snippet) interruptedAfter = snippet;
+    rest = rest.slice(interruptMatch[0].length);
+  }
+
+  if (!isVoice && !interruptedAfter) {
+    return { text: rawText };
+  }
+
+  const text = rest.replace(/^(?:[ \t]*\r?\n)+/, "");
+  const voicePrompt: ChatVoicePromptMeta = {
+    isVoice,
+    ...(isSessionStart ? { isSessionStart: true } : {}),
+    ...(interruptedAfter ? { interruptedAfter } : {}),
+  };
+  return { text, voicePrompt };
+}
 
 export function isVoiceReplyToolName(name: string): boolean {
   return VOICE_REPLY_TOOL_RE.test((name || "").trim());
@@ -345,7 +408,9 @@ export function projectTrajectoryMessages(store: InMemoryStore): ChatMessage[] {
         if (msg.role === "user" || msg.role === "system") {
           flushAssistant();
           const parts: ChatPart[] = [];
-          if (msg.text) parts.push({ type: "text", text: msg.text });
+          const parsedVoice = msg.role === "user" ? parseUserVoicePrompt(msg.text) : null;
+          const displayText = parsedVoice ? parsedVoice.text : msg.text;
+          if (displayText) parts.push({ type: "text", text: displayText });
           pushMessageAttachments(parts, msg.attachments);
           if (parts.length === 0) parts.push({ type: "text", text: "" });
           out.push({
@@ -353,6 +418,7 @@ export function projectTrajectoryMessages(store: InMemoryStore): ChatMessage[] {
             role: msg.role,
             parts,
             createdAt: parseDate(msg.created_at),
+            ...(parsedVoice?.voicePrompt ? { voicePrompt: parsedVoice.voicePrompt } : {}),
           });
           continue;
         }

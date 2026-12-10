@@ -152,7 +152,7 @@ def init_app(facade) -> ViiQmlApp:
             sid, text, voice=voice, interrupted_tail=interrupted_tail
         )
         return outgoing, (
-            lambda: voice_replies.ack_interruption_consumed(sid, pending_tail)
+            lambda: voice_replies.ack_prompt_sent(sid, pending_tail, voice=voice)
         )
 
     agent_sessions.set_prompt_preprocessor(_prepare_voice_prompt)

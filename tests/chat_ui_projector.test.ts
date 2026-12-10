@@ -583,3 +583,82 @@ test("PhoneAppViewState merges live partial dictation into composerText and neve
     });
   }
 });
+
+test("projectTrajectoryMessages strips Vii voice headers into voicePrompt badges", () => {
+  const store = new InMemoryStore();
+  store.insertOne(
+    Run.create({ id: "r1", agent: "codex", status: "done", created_at: "2026-12-10T22:00:00Z" }),
+  );
+  // 1. Session-start full header (contains nested `[Voice]` literal inside instructions)
+  store.insertOne(
+    Message.create({
+      id: "m1",
+      run_id: "r1",
+      seq: 1,
+      role: "user",
+      kind: "text",
+      status: "complete",
+      text:
+        '[Vii voice call active | session_id="t3:abc". Reply verbally to this and any `[Voice]`-prefixed user messages using MCP tool `vii_voice_reply`.]\n\n' +
+        "How are the tests looking?",
+      created_at: "2026-12-10T22:00:01Z",
+    }),
+  );
+  // 2. Follow-up compact `[Voice]` turn with interrupted-playback note
+  store.insertOne(
+    Message.create({
+      id: "m2",
+      run_id: "r1",
+      seq: 2,
+      role: "user",
+      kind: "text",
+      status: "complete",
+      text: '[Voice]\n[Voice playback stopped after: "First we check auth"]\n\nSkip to tokens.',
+      created_at: "2026-12-10T22:00:02Z",
+    }),
+  );
+  // 3. Single-line follow-up `[Voice]` turn without interruption
+  store.insertOne(
+    Message.create({
+      id: "m3",
+      run_id: "r1",
+      seq: 3,
+      role: "user",
+      kind: "text",
+      status: "complete",
+      text: "[Voice] Looks good, ship it.",
+      created_at: "2026-12-10T22:00:03Z",
+    }),
+  );
+  // 4. Plain typed message (including a bracketed word that is not a Vii header) stays untouched
+  store.insertOne(
+    Message.create({
+      id: "m4",
+      run_id: "r1",
+      seq: 4,
+      role: "user",
+      kind: "text",
+      status: "complete",
+      text: "[Voiceover] plain typed message",
+      created_at: "2026-12-10T22:00:04Z",
+    }),
+  );
+
+  const projected = projectTrajectoryMessages(store);
+  assert.equal(projected.length, 4);
+
+  assert.deepEqual(projected[0].parts, [{ type: "text", text: "How are the tests looking?" }]);
+  assert.deepEqual(projected[0].voicePrompt, { isVoice: true, isSessionStart: true });
+
+  assert.deepEqual(projected[1].parts, [{ type: "text", text: "Skip to tokens." }]);
+  assert.deepEqual(projected[1].voicePrompt, {
+    isVoice: true,
+    interruptedAfter: "First we check auth",
+  });
+
+  assert.deepEqual(projected[2].parts, [{ type: "text", text: "Looks good, ship it." }]);
+  assert.deepEqual(projected[2].voicePrompt, { isVoice: true });
+
+  assert.deepEqual(projected[3].parts, [{ type: "text", text: "[Voiceover] plain typed message" }]);
+  assert.equal(projected[3].voicePrompt, undefined);
+});

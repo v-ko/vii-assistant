@@ -74,6 +74,7 @@ class _FakeBackend:
 
     def __init__(self) -> None:
         self.prompts: list[tuple[str, str]] = []
+        self.fail_next = False
 
     async def send_prompt(
         self,
@@ -83,6 +84,9 @@ class _FakeBackend:
         attachments: list[dict[str, Any]] | None = None,
     ) -> str:
         del attachments
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("transient send error")
         self.prompts.append((external_id, text))
         return "turn-1"
 
@@ -127,11 +131,16 @@ def _make_stack(
         fcm_push=fcm,
         max_cached_replies=max_cached_replies,
     )
-    service.set_prompt_preprocessor(
-        lambda sid, text, voice, interrupted_tail: voice_service.prepare_prompt(
+
+    def _prepare(sid: str, text: str, voice: bool, interrupted_tail: str | None):
+        outgoing, pending_tail = voice_service.prepare_prompt_with_ack(
             sid, text, voice=voice, interrupted_tail=interrupted_tail
         )
-    )
+        return outgoing, (
+            lambda: voice_service.ack_prompt_sent(sid, pending_tail, voice=voice)
+        )
+
+    service.set_prompt_preprocessor(_prepare)
     return service, backend, blobs, voice_service
 
 
@@ -192,7 +201,13 @@ async def test_voice_reply_live_vs_background_routing_and_caching(
 async def test_voice_prompt_header_and_interruption_context(tmp_path: Path) -> None:
     service, backend, _blobs, voice_service = _make_stack(tmp_path)
 
-    # 1. Normal voice turn attaches session_id header
+    # 1. Failed first voice send does NOT consume the full-header introduction; retry sends it
+    backend.fail_next = True
+    with pytest.raises(RuntimeError, match="transient send error"):
+        await service.send_prompt(
+            "t3:thread-a", "How are the tests looking?", voice=True
+        )
+
     res = await service.handle_rpc(
         {
             "id": 1,
@@ -207,11 +222,11 @@ async def test_voice_prompt_header_and_interruption_context(tmp_path: Path) -> N
     assert res["result"] == {"turn_id": "turn-1"}
     ext_id, sent_text = backend.prompts[-1]
     assert ext_id == "thread-a"
-    assert 'session_id="t3:thread-a"' in sent_text
+    assert '[Vii voice call active | session_id="t3:thread-a"' in sent_text
     assert "vii_voice_reply" in sent_text
-    assert sent_text.endswith("How are the tests looking?")
+    assert sent_text.endswith("\n\nHow are the tests looking?")
 
-    # 2. User interrupts playback mid-reply -> next prompt receives one-shot interrupt note
+    # 2. User interrupts playback mid-reply -> follow-up voice turn uses compact [Voice] + interrupt note
     created = await voice_service.create_voice_reply(
         session_id="t3:thread-a",
         summary="Long explanation.",
@@ -239,13 +254,28 @@ async def test_voice_prompt_header_and_interruption_context(tmp_path: Path) -> N
 
     await service.send_prompt("t3:thread-a", "Skip to tokens.", voice=True)
     _, interrupted_prompt = backend.prompts[-1]
-    assert '[Voice playback stopped after: "First we check auth"]' in interrupted_prompt
-    assert interrupted_prompt.endswith("Skip to tokens.")
+    assert interrupted_prompt == (
+        "[Voice]\n"
+        '[Voice playback stopped after: "First we check auth"]\n\n'
+        "Skip to tokens."
+    )
 
-    # 3. Subsequent turn does not repeat the consumed interruption note
+    # 3. Subsequent voice turn without interruption uses a single-line [Voice] prefix
+    await service.send_prompt("t3:thread-a", "Looks good.", voice=True)
+    _, compact_voice_prompt = backend.prompts[-1]
+    assert compact_voice_prompt == "[Voice] Looks good."
+
+    # 4. Subsequent non-voice turn has no prefix and does not repeat consumed interruption note
     await service.send_prompt("t3:thread-a", "Thanks.", voice=False)
     _, plain_prompt = backend.prompts[-1]
     assert plain_prompt == "Thanks."
+
+    # 5. Another session still receives its own full first-turn voice header
+    await service.send_prompt("t3:thread-b", "Check build.", voice=True)
+    ext_b, prompt_b = backend.prompts[-1]
+    assert ext_b == "thread-b"
+    assert '[Vii voice call active | session_id="t3:thread-b"' in prompt_b
+    assert prompt_b.endswith("\n\nCheck build.")
 
 
 @pytest.mark.asyncio

@@ -118,13 +118,19 @@ class InferenceServerTtsSynthesizer:
         )
 
 
+VOICE_TURN_PREFIX = "[Voice]"
+
+
 def format_voice_call_header(session_id: str) -> str:
     return (
         f'[Vii voice call active | session_id="{session_id}". '
-        "Reply verbally using the `vii_voice_reply` MCP tool with this exact "
-        "session_id, a concise 1-sentence summary, and plain spoken text "
-        "(no markdown/code). Put visual details like code, tables, or diagrams "
-        "in normal chat.]"
+        "Reply verbally to this and any `[Voice]`-prefixed user messages using MCP tool "
+        "`vii_voice_reply` (server `vii`) with JSON args "
+        '`{"session_id": "<above>", "summary": "<1-sentence summary>", '
+        '"speech": "<plain spoken text, no markdown/code>"}` '
+        "(skip reading its schema file if already callable). "
+        "Stay silent on plain non-`[Voice]` messages. "
+        "Put visual details like code, tables, or diagrams in normal chat.]"
     )
 
 
@@ -162,6 +168,8 @@ class VoiceReplyService:
         self._phone_focus: dict[str, tuple[str | None, bool]] = {}
         # session_id -> last interrupted heard tail pending injection into next prompt
         self._pending_interrupts: dict[str, str] = {}
+        # session_ids that already received the full voice-call instruction header
+        self._voice_header_sent: set[str] = set()
         # FIFO of reply_ids for bounded blob cache eviction (seeded from persisted store)
         existing_replies = sorted(
             (
@@ -230,6 +238,18 @@ class VoiceReplyService:
         if self._pending_interrupts.get(session_id) == expected_tail:
             self._pending_interrupts.pop(session_id, None)
 
+    def ack_prompt_sent(
+        self,
+        session_id: str,
+        expected_tail: str | None,
+        *,
+        voice: bool = False,
+    ) -> None:
+        """Commit prompt-delivery state after backend.send_prompt succeeds."""
+        self.ack_interruption_consumed(session_id, expected_tail)
+        if voice:
+            self._voice_header_sent.add(session_id)
+
     def prepare_prompt(
         self,
         session_id: str,
@@ -244,7 +264,7 @@ class VoiceReplyService:
             session_id, text, voice=voice, interrupted_tail=interrupted_tail
         )
         if consume:
-            self.ack_interruption_consumed(session_id, consumed_tail)
+            self.ack_prompt_sent(session_id, consumed_tail, voice=voice)
         return outgoing
 
     def prepare_prompt_with_ack(
@@ -255,7 +275,7 @@ class VoiceReplyService:
         voice: bool = False,
         interrupted_tail: str | None = None,
     ) -> tuple[str, str | None]:
-        """Build outgoing prompt without clearing pending interruption until send succeeds."""
+        """Build outgoing prompt without mutating session state until send succeeds."""
         pending_tail = self._pending_interrupts.get(session_id)
         explicit_tail = (
             " ".join(interrupted_tail.split())
@@ -265,11 +285,16 @@ class VoiceReplyService:
         tail = explicit_tail or pending_tail
         prefix_parts: list[str] = []
         if voice:
-            prefix_parts.append(format_voice_call_header(session_id))
+            if session_id not in self._voice_header_sent:
+                prefix_parts.append(format_voice_call_header(session_id))
+            else:
+                prefix_parts.append(VOICE_TURN_PREFIX)
         if tail:
             prefix_parts.append(format_interrupted_note(tail))
         if not prefix_parts:
             return text, pending_tail
+        if prefix_parts == [VOICE_TURN_PREFIX] and text:
+            return f"{VOICE_TURN_PREFIX} {text}", pending_tail
         header = "\n".join(prefix_parts)
         return (f"{header}\n\n{text}" if text else header), pending_tail
 
