@@ -43,7 +43,6 @@ inference = [
   "torch",
   "torchvision",
   "onnxruntime-gpu",
-  "sherpa-onnx",
   "sentencepiece",
   "safetensors",
 ]

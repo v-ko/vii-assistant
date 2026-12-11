@@ -1,4 +1,4 @@
-"""Workflow tests for ASR model registry, Sherpa transducer, and /models REST API."""
+"""Workflow tests for ASR model registry, split-ONNX TDT transcriber, and /models REST API."""
 
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ from assistant.inference.model_registry import (
 )
 from assistant.inference.server import app as inference_app
 from assistant.inference.transcription import (
-    SherpaTransducerTranscriber,
-    _validate_sherpa_tokens_file,
+    SplitParakeetTranscriber,
+    load_nemo_tokens_table,
     tokens_and_timestamps_to_words,
 )
 from assistant.inference.transcription_service import TranscriptionService
@@ -34,9 +34,11 @@ def _make_stub_downloader(
     block_on_file: str | None = None,
     started_evt: threading.Event | None = None,
     release_evt: threading.Event | None = None,
+    recorded_sources: dict[str, str] | None = None,
 ):
     def _download(repo_id, filename, dest_path: Path, cancel_event, on_bytes):
-        del repo_id
+        if recorded_sources is not None:
+            recorded_sources[filename] = repo_id
         payload = f"weights:{filename}".encode("utf-8") * 64
         on_bytes(0, len(payload))
         if block_on_file == filename:
@@ -121,13 +123,19 @@ def test_asr_registry_download_cancel_checksum_fallback_and_symlink_safety(
     assert not (models_dir / "parakeet-tdt-0.6b-v3-int8").exists()
     assert (external_target / "vocab.txt").is_file()
 
-    # 6. Full download succeeds, persists active selection across restarts, blocks non-force delete
-    reg._file_downloader = _make_stub_downloader()
+    # 6. Full download fetches nemo128.onnx from its override repo, persists active, blocks delete
+    recorded_sources: dict[str, str] = {}
+    reg._file_downloader = _make_stub_downloader(recorded_sources=recorded_sources)
     reg.start_download("transcribepsy2-0.6b-int8")
     asyncio.run(reg.wait_for_download("transcribepsy2-0.6b-int8", timeout=5.0))
     status = reg.get_model_status("transcribepsy2-0.6b-int8")
     assert status["download_state"] == "downloaded"
     assert status["disk_size_bytes"] > 0
+    assert recorded_sources["nemo128.onnx"] == "istupakov/parakeet-tdt-0.6b-v3-onnx"
+    assert (
+        recorded_sources["encoder.int8.onnx"]
+        == "mujoosmanovic/sherpa-onnx-transcribepsy2-0.6b-int8"
+    )
 
     reg.set_active_model("asr", "transcribepsy2-0.6b-int8")
     reloaded = ModelRegistryService(
@@ -144,18 +152,18 @@ def test_asr_registry_download_cancel_checksum_fallback_and_symlink_safety(
     assert reloaded.get_active_model("asr") is None
 
 
-def test_sherpa_transducer_validation_clamping_and_text_preservation(
+def test_split_parakeet_onnx_tdt_decode_clamping_and_tokens_validation(
     tmp_path: Path,
 ) -> None:
-    # 1. Pre-validation catches malformed tokens.txt before sherpa-onnx C++ can _Exit
+    # 1. Malformed tokens.txt raises ValueError cleanly
     bad_tokens = tmp_path / "tokens.txt"
     bad_tokens.write_text("not_a_valid_line\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Malformed tokens.txt"):
-        _validate_sherpa_tokens_file(bad_tokens)
+        load_nemo_tokens_table(bad_tokens)
 
     # 2. Endpoints straddling prepended silence or trailing pad clamp cleanly to [0, max_duration]
     words = tokens_and_timestamps_to_words(
-        tokens=["<|startoftranscript|>", " Здра", "вей", "▁svyat", "<blk>", " pad"],
+        tokens=["<|startoftranscript|>", "▁Здра", "вей", "▁svyat", "<blk>", "▁pad"],
         timestamps=[0.5, 0.90, 1.15, 1.30, 1.45, 1.80],
         durations=[0.0, 0.20, 0.10, 0.40, 0.0, 0.10],
         offset_s=1.0,
@@ -167,43 +175,136 @@ def test_sherpa_transducer_validation_clamping_and_text_preservation(
     assert words[1].start == pytest.approx(0.30)
     assert words[1].end == pytest.approx(0.50)
 
-    # 3. SherpaTransducerTranscriber resamples, pads, and preserves full recognizer text even
-    # when timestamp coverage is incomplete
-    captured: dict = {}
+    # 3. SplitParakeetTranscriber runs pure-ORT preprocessor -> encoder -> split decoder+joiner TDT
+    vocab = ["<unk>", "▁Здра", "вей", "▁свят", "<blk>"]
+    blank_id = 4
+    vocab_size = len(vocab)
+    num_durations = 5
 
-    class _FakeStream:
-        def __init__(self) -> None:
-            self.result = SimpleNamespace(
-                text="Здравей свят untimed",
-                tokens=[" Здра", "вей", " свят", " untimed"],
-                timestamps=[1.10, 1.30],  # partial timestamps
-                durations=[0.10, 0.10],
+    captured: dict = {"decoder_tokens": [], "joiner_calls": 0}
+
+    class _FakePreprocessor:
+        def run(self, _out, inputs):
+            wav = inputs["waveforms"]
+            captured["padded_samples"] = wav.shape[1]
+            # 25 encoder frames after 8x subsampling
+            return (
+                np.zeros((1, 128, 200), dtype=np.float32),
+                np.array([200], dtype=np.int64),
             )
 
-        def accept_waveform(self, sr: int, samples: np.ndarray) -> None:
-            captured["sr"] = sr
-            captured["len"] = len(samples)
+    class _FakeEncoder:
+        def get_inputs(self):
+            return [
+                SimpleNamespace(name="audio_signal"),
+                SimpleNamespace(name="length"),
+            ]
 
-    class _FakeRecognizer:
-        def create_stream(self) -> _FakeStream:
-            return _FakeStream()
+        def get_outputs(self):
+            return [
+                SimpleNamespace(name="outputs"),
+                SimpleNamespace(name="encoded_lengths"),
+            ]
 
-        def decode_stream(self, stream: _FakeStream) -> None:
-            captured["decoded"] = True
+        def get_modelmeta(self):
+            return SimpleNamespace(
+                custom_metadata_map={
+                    "subsampling_factor": "8",
+                    "pred_rnn_layers": "2",
+                    "pred_hidden": "4",
+                }
+            )
 
-    transcriber = SherpaTransducerTranscriber(
-        model_dir=Path("/nonexistent"),
+        def run(self, _out, _inputs):
+            # Encode frame index into slot [0, 0, f] so the stub joiner knows which frame it sees.
+            enc = np.zeros((1, 16, 25), dtype=np.float32)
+            for f in range(25):
+                enc[0, 0, f] = float(f)
+            return enc, np.array([25], dtype=np.int64)
+
+    class _FakeDecoder:
+        def get_inputs(self):
+            return [
+                SimpleNamespace(name="targets"),
+                SimpleNamespace(name="target_length"),
+                SimpleNamespace(name="states.1"),
+                SimpleNamespace(name="onnx::Slice_3"),
+            ]
+
+        def get_outputs(self):
+            return [
+                SimpleNamespace(name="outputs"),
+                SimpleNamespace(name="prednet_lengths"),
+                SimpleNamespace(name="states"),
+                SimpleNamespace(name="162"),
+            ]
+
+        def run(self, _out, inputs):
+            tok = int(inputs["targets"][0, 0])
+            captured["decoder_tokens"].append(tok)
+            dec_out = np.full((1, 4, 1), float(tok), dtype=np.float32)
+            return (
+                dec_out,
+                np.array([1], dtype=np.int32),
+                inputs["states.1"],
+                inputs["onnx::Slice_3"],
+            )
+
+    # Frame step = 8 * 160 / 16000 = 0.08s; prepended silence = 1.0s (frame 12.5).
+    # At frame 14 (1.12s -> 0.12s): emit "▁Здра" with dur=0, then same frame emit "вей" with dur=2 -> frame 16
+    # At frame 16 (1.28s -> 0.28s): emit "▁свят" with dur=2 -> frame 18; rest blanks.
+    class _FakeJoiner:
+        def get_inputs(self):
+            return [
+                SimpleNamespace(name="encoder_outputs"),
+                SimpleNamespace(name="decoder_outputs"),
+            ]
+
+        def get_outputs(self):
+            return [SimpleNamespace(name="outputs")]
+
+        def run(self, _out, inputs):
+            captured["joiner_calls"] += 1
+            frame = int(round(float(inputs["encoder_outputs"][0, 0, 0])))
+            last_tok = int(round(float(inputs["decoder_outputs"][0, 0, 0])))
+            logits = np.full(
+                (1, 1, 1, vocab_size + num_durations), -10.0, dtype=np.float32
+            )
+            if frame == 14 and last_tok == blank_id:
+                logits[0, 0, 0, 1] = 10.0  # "▁Здра"
+                logits[0, 0, 0, vocab_size + 0] = 10.0  # duration 0 (stay on frame 14)
+            elif frame == 14 and last_tok == 1:
+                logits[0, 0, 0, 2] = 10.0  # "вей"
+                logits[0, 0, 0, vocab_size + 2] = 10.0  # advance 2 frames -> 16
+            elif frame == 16 and last_tok == 2:
+                logits[0, 0, 0, 3] = 10.0  # "▁свят"
+                logits[0, 0, 0, vocab_size + 2] = 10.0  # advance 2 frames -> 18
+            else:
+                logits[0, 0, 0, blank_id] = 10.0
+                logits[0, 0, 0, vocab_size + 1] = 10.0
+            return (logits,)
+
+    transcriber = SplitParakeetTranscriber(
+        model_dir=tmp_path,
         device="cpu",
-        recognizer=_FakeRecognizer(),
+        preprocessor=_FakePreprocessor(),
+        encoder=_FakeEncoder(),
+        decoder=_FakeDecoder(),
+        joiner=_FakeJoiner(),
+        vocab=vocab,
+        blank_id=blank_id,
     )
     # 0.5s clip at 8kHz -> resamples to 16kHz, prepends 1.0s + pads to 3.0s = 4.0s (64000 samples)
     result = transcriber.transcribe(np.zeros(4000, dtype=np.float32), sample_rate=8000)
-    assert captured["sr"] == 16000
-    assert captured["len"] == 64000
-    assert captured["decoded"] is True
-    assert result.text == "Здравей свят untimed"
-    assert [w.word for w in result.words] == ["Здравей"]
-    assert result.words[0].start == pytest.approx(0.10)
+    assert captured["padded_samples"] == 64000
+    # Decoder only ran once on init (<blk>) + 3 times on emitted tokens (never on blank frames!)
+    assert captured["decoder_tokens"] == [blank_id, 1, 2, 3]
+    assert result.text == "Здравей свят"
+    assert [w.word for w in result.words] == ["Здравей", "свят"]
+    assert result.words[0].start == pytest.approx(0.12)
+    assert result.words[0].end == pytest.approx(0.28)
+    assert result.words[1].start == pytest.approx(0.28)
+    assert result.words[1].end == pytest.approx(0.44)
 
 
 def test_inference_server_asr_models_lifecycle_and_active_routing(

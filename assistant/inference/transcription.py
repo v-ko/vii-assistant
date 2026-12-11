@@ -1,9 +1,8 @@
-"""Speech-to-text transcribers for Parakeet TDT (ONNX Runtime) and sherpa-onnx NeMo transducers."""
+"""Speech-to-text transcribers for NeMo Parakeet / TranscribePsy2 TDT via ONNX Runtime."""
 
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -48,6 +47,21 @@ def _pad_audio(
     )
 
 
+def _create_ort_session(path: Path, providers: list[str]) -> ort.InferenceSession:
+    """Create an ONNX Runtime session, falling back to CPU if CUDA provider fails."""
+    try:
+        return ort.InferenceSession(str(path), providers=providers)
+    except Exception as exc:  # noqa: BLE001
+        if "CUDAExecutionProvider" not in providers:
+            raise
+        log.warning(
+            "ONNX CUDAExecutionProvider failed for %s (%s); falling back to CPU",
+            path.name,
+            exc,
+        )
+        return ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+
+
 def tokens_and_timestamps_to_words(
     tokens: Sequence[str],
     timestamps: Sequence[float],
@@ -58,10 +72,9 @@ def tokens_and_timestamps_to_words(
 ) -> list[WordTimestamp]:
     """Group subword pieces with per-token timestamps into WordTimestamps.
 
-    Handles both SentencePiece ``▁`` markers and leading ASCII spaces (which
-    ``sherpa-onnx`` emits in ``result.tokens``), skips special ``<...>`` tokens,
-    subtracts prepended silence *offset_s*, and clamps endpoints to
-    ``[0.0, max_duration_s]``.
+    Handles SentencePiece ``▁`` markers and leading ASCII spaces, skips special
+    ``<...>`` tokens, subtracts prepended silence *offset_s*, and clamps
+    endpoints to ``[0.0, max_duration_s]``.
     """
     if not tokens or not timestamps:
         return []
@@ -131,18 +144,17 @@ def tokens_and_timestamps_to_words(
     return words
 
 
-def _validate_sherpa_tokens_file(tokens_path: Path) -> None:
-    """Pre-validate tokens.txt so malformed files fail as ValueError instead of C++ _Exit."""
+def load_nemo_tokens_table(tokens_path: Path) -> tuple[list[str], int]:
+    """Parse a NeMo/sherpa ``tokens.txt`` (``<token> <id>``) into ``(id2token, blank_id)``."""
     if not tokens_path.is_file():
-        raise FileNotFoundError(f"Missing sherpa-onnx tokens file: {tokens_path}")
+        raise FileNotFoundError(f"Missing tokens file: {tokens_path}")
     try:
         text = tokens_path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
-        raise ValueError(
-            f"Invalid UTF-8 in sherpa-onnx tokens file: {tokens_path}"
-        ) from exc
-    seen_ids: set[int] = set()
-    has_blk = False
+        raise ValueError(f"Invalid UTF-8 in tokens file: {tokens_path}") from exc
+
+    mapping: dict[int, str] = {}
+    blank_id: int | None = None
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
@@ -159,21 +171,27 @@ def _validate_sherpa_tokens_file(tokens_path: Path) -> None:
             raise ValueError(
                 f"Non-integer token id at line {line_no} in {tokens_path}: {id_str!r}"
             ) from exc
-        if tok_id < 0 or tok_id in seen_ids:
+        if tok_id < 0 or tok_id in mapping:
             raise ValueError(
                 f"Invalid or duplicate token id {tok_id} at line {line_no} in {tokens_path}"
             )
-        seen_ids.add(tok_id)
+        mapping[tok_id] = tok
         if tok == "<blk>":
-            has_blk = True
-    if not seen_ids or not has_blk:
+            blank_id = tok_id
+
+    if not mapping or blank_id is None:
         raise ValueError(
-            f"Invalid sherpa-onnx NeMo tokens table in {tokens_path} (missing entries or <blk>)"
+            f"Invalid NeMo tokens table in {tokens_path} (missing entries or <blk>)"
         )
+
+    max_id = max(mapping)
+    if len(mapping) != max_id + 1:
+        raise ValueError(f"Non-contiguous token IDs in {tokens_path}")
+    return [mapping[i] for i in range(max_id + 1)], blank_id
 
 
 class ParakeetTranscriber:
-    """Runs Parakeet TDT inference via ONNX Runtime on GPU or CPU."""
+    """Runs Parakeet TDT inference via ONNX Runtime on GPU or CPU (fused decoder_joint)."""
 
     VOCAB_SIZE = 8193
     NUM_DURATIONS = 5  # TDT durations 0-4
@@ -190,14 +208,12 @@ class ParakeetTranscriber:
 
         providers = self._get_providers(device)
 
-        self.preprocessor = ort.InferenceSession(
-            str(model_dir / "nemo128.onnx"), providers=providers
+        self.preprocessor = _create_ort_session(model_dir / "nemo128.onnx", providers)
+        self.encoder = _create_ort_session(
+            model_dir / "encoder-model.int8.onnx", providers
         )
-        self.encoder = ort.InferenceSession(
-            str(model_dir / "encoder-model.int8.onnx"), providers=providers
-        )
-        self.decoder_joint = ort.InferenceSession(
-            str(model_dir / "decoder_joint-model.int8.onnx"), providers=providers
+        self.decoder_joint = _create_ort_session(
+            model_dir / "decoder_joint-model.int8.onnx", providers
         )
 
         self.vocab = self._load_vocab(model_dir / "vocab.txt")
@@ -387,10 +403,19 @@ class ParakeetTranscriber:
         return max(0.0, time_s)
 
 
-class SherpaTransducerTranscriber:
-    """Runs NeMo TDT/Transducer ONNX models (e.g. TranscribePsy2-0.6B) via sherpa-onnx."""
+class SplitParakeetTranscriber:
+    """Runs split-graph NeMo TDT ONNX models (e.g. TranscribePsy2-0.6B) via ONNX Runtime.
+
+    Uses ``nemo128.onnx``, ``encoder.int8.onnx``, ``decoder.int8.onnx``,
+    ``joiner.int8.onnx``, and ``tokens.txt`` directly on ``onnxruntime`` (CUDA
+    with CPU fallback) with zero external ASR runtime dependencies.
+    """
 
     SAMPLE_RATE = 16000
+    HOP_LENGTH = 160  # 10ms at 16kHz
+    DEFAULT_SUBSAMPLING_FACTOR = 8
+    DEFAULT_PRED_RNN_LAYERS = 2
+    DEFAULT_PRED_HIDDEN = 640
     PREPEND_SILENCE_S = 1.0
     MIN_AUDIO_DURATION_S = 3.0
 
@@ -399,53 +424,137 @@ class SherpaTransducerTranscriber:
         model_dir: str | Path,
         device: str = "cuda",
         *,
-        recognizer: Any | None = None,
+        preprocessor: Any | None = None,
+        encoder: Any | None = None,
+        decoder: Any | None = None,
+        joiner: Any | None = None,
+        vocab: list[str] | None = None,
+        blank_id: int | None = None,
     ) -> None:
-        self._model_dir = Path(model_dir)
-        self._recognizer = recognizer or self._build_recognizer(self._model_dir, device)
+        model_dir = Path(model_dir)
+        providers = (
+            ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            if device == "cuda"
+            else ["CPUExecutionProvider"]
+        )
 
-    @staticmethod
-    def _build_recognizer(model_dir: Path, device: str) -> Any:
-        try:
-            import sherpa_onnx
-        except ImportError as exc:
-            raise RuntimeError(
-                "sherpa-onnx is required for this ASR model (install `sherpa-onnx`)"
-            ) from exc
+        if vocab is not None and blank_id is not None:
+            self.vocab = list(vocab)
+            self.blank_id = int(blank_id)
+        else:
+            self.vocab, self.blank_id = load_nemo_tokens_table(model_dir / "tokens.txt")
+        self.vocab_size = len(self.vocab)
 
-        tokens_path = model_dir / "tokens.txt"
-        _validate_sherpa_tokens_file(tokens_path)
-        for name in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx"):
-            fp = model_dir / name
-            if not fp.is_file() or fp.stat().st_size <= 0:
-                raise FileNotFoundError(f"Missing sherpa-onnx model file: {fp}")
+        self.preprocessor = preprocessor or _create_ort_session(
+            model_dir / "nemo128.onnx", providers
+        )
+        self.encoder = encoder or _create_ort_session(
+            model_dir / "encoder.int8.onnx", providers
+        )
+        self.decoder = decoder or _create_ort_session(
+            model_dir / "decoder.int8.onnx", providers
+        )
+        self.joiner = joiner or _create_ort_session(
+            model_dir / "joiner.int8.onnx", providers
+        )
 
-        kwargs = {
-            "encoder": str(model_dir / "encoder.int8.onnx"),
-            "decoder": str(model_dir / "decoder.int8.onnx"),
-            "joiner": str(model_dir / "joiner.int8.onnx"),
-            "tokens": str(tokens_path),
-            "num_threads": min(os.cpu_count() or 4, 4),
-            "sample_rate": SherpaTransducerTranscriber.SAMPLE_RATE,
-            "decoding_method": "greedy_search",
-            "model_type": "nemo_transducer",
-        }
+        # Read architectural metadata from encoder when present.
+        meta: dict[str, str] = {}
+        get_meta = getattr(self.encoder, "get_modelmeta", None)
+        if callable(get_meta):
+            meta = dict(getattr(get_meta(), "custom_metadata_map", {}) or {})
+        self.subsampling_factor = int(
+            meta.get("subsampling_factor", self.DEFAULT_SUBSAMPLING_FACTOR)
+        )
+        self.pred_rnn_layers = int(
+            meta.get("pred_rnn_layers", self.DEFAULT_PRED_RNN_LAYERS)
+        )
+        self.pred_hidden = int(meta.get("pred_hidden", self.DEFAULT_PRED_HIDDEN))
 
-        if device == "cuda":
-            try:
-                log.info(
-                    "Loading sherpa-onnx NeMo transducer from %s (cuda)", model_dir
+        self._enc_in = [i.name for i in self.encoder.get_inputs()]
+        self._enc_out = [o.name for o in self.encoder.get_outputs()]
+        self._dec_in = [i.name for i in self.decoder.get_inputs()]
+        self._dec_out = [o.name for o in self.decoder.get_outputs()]
+        self._join_in = [i.name for i in self.joiner.get_inputs()]
+        self._join_out = [o.name for o in self.joiner.get_outputs()]
+
+    def _run_decoder(
+        self, token_id: int, state0: np.ndarray, state1: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        target = np.array([[token_id]], dtype=np.int32)
+        target_len = np.array([1], dtype=np.int32)
+        decoder_out, _pred_len, next_s0, next_s1 = self.decoder.run(
+            self._dec_out,
+            {
+                self._dec_in[0]: target,
+                self._dec_in[1]: target_len,
+                self._dec_in[2]: state0,
+                self._dec_in[3]: state1,
+            },
+        )
+        return decoder_out, next_s0, next_s1
+
+    def _run_joiner(self, enc_frame: np.ndarray, decoder_out: np.ndarray) -> np.ndarray:
+        (logits,) = self.joiner.run(
+            self._join_out[:1],
+            {
+                self._join_in[0]: enc_frame,
+                self._join_in[1]: decoder_out,
+            },
+        )
+        return np.asarray(logits).reshape(-1)
+
+    def _tdt_greedy_decode(
+        self, encoder_out: np.ndarray, encoded_lengths: np.ndarray
+    ) -> tuple[list[int], list[int], list[int]]:
+        """Greedy TDT decoding with split decoder and joiner networks."""
+        if encoder_out.shape[0] != 1:
+            raise ValueError(f"Only batch_size=1 supported, got {encoder_out.shape[0]}")
+
+        num_frames = int(encoded_lengths[0])
+        state0 = np.zeros((self.pred_rnn_layers, 1, self.pred_hidden), dtype=np.float32)
+        state1 = np.zeros((self.pred_rnn_layers, 1, self.pred_hidden), dtype=np.float32)
+        decoder_out, state0_next, state1_next = self._run_decoder(
+            self.blank_id, state0, state1
+        )
+
+        tokens: list[int] = []
+        frame_indices: list[int] = []
+        frame_durations: list[int] = []
+        frame_idx = 0
+        max_tokens_per_frame = 10
+
+        while frame_idx < num_frames:
+            tokens_this_frame = 0
+            while tokens_this_frame < max_tokens_per_frame:
+                enc_frame = encoder_out[:, :, frame_idx : frame_idx + 1]
+                logits = self._run_joiner(enc_frame, decoder_out)
+                token_logits = logits[: self.vocab_size]
+                duration_logits = logits[self.vocab_size :]
+
+                token_id = int(np.argmax(token_logits))
+                duration = (
+                    int(np.argmax(duration_logits)) if duration_logits.size > 0 else 1
                 )
-                return sherpa_onnx.OfflineRecognizer.from_transducer(
-                    **kwargs, provider="cuda"
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.warning(
-                    "sherpa-onnx CUDA init failed (%s); falling back to CPU", exc
-                )
 
-        log.info("Loading sherpa-onnx NeMo transducer from %s (cpu)", model_dir)
-        return sherpa_onnx.OfflineRecognizer.from_transducer(**kwargs, provider="cpu")
+                if token_id == self.blank_id:
+                    frame_idx += max(1, duration)
+                    break
+
+                tokens.append(token_id)
+                frame_indices.append(frame_idx)
+                frame_durations.append(duration)
+                tokens_this_frame += 1
+
+                state0, state1 = state0_next, state1_next
+                decoder_out, state0_next, state1_next = self._run_decoder(
+                    token_id, state0, state1
+                )
+                if duration > 0:
+                    frame_idx += duration
+                    break
+
+        return tokens, frame_indices, frame_durations
 
     def transcribe(
         self, audio: np.ndarray, sample_rate: int = 16000
@@ -453,28 +562,44 @@ class SherpaTransducerTranscriber:
         """Transcribe audio samples to text with word timestamps."""
         audio = _resample_if_needed(audio, sample_rate, self.SAMPLE_RATE)
         clip_duration_s = len(audio) / float(self.SAMPLE_RATE)
-        audio = _pad_audio(
+        padded = _pad_audio(
             audio,
             sample_rate=self.SAMPLE_RATE,
             prepend_silence_s=self.PREPEND_SILENCE_S,
             min_duration_s=self.MIN_AUDIO_DURATION_S,
         )
 
-        stream = self._recognizer.create_stream()
-        stream.accept_waveform(self.SAMPLE_RATE, audio)
-        self._recognizer.decode_stream(stream)
-        res = stream.result
+        waveforms = padded.reshape(1, -1).astype(np.float32)
+        waveforms_lens = np.array([padded.shape[0]], dtype=np.int64)
+        features, features_lens = self.preprocessor.run(
+            None, {"waveforms": waveforms, "waveforms_lens": waveforms_lens}
+        )
 
-        tokens = list(getattr(res, "tokens", []) or [])
-        timestamps = list(getattr(res, "timestamps", []) or [])
-        durations = getattr(res, "durations", None)
+        encoder_out, encoded_lengths = self.encoder.run(
+            self._enc_out[:2],
+            {
+                self._enc_in[0]: features,
+                self._enc_in[1]: features_lens,
+            },
+        )
+
+        token_ids, frame_indices, frame_durations = self._tdt_greedy_decode(
+            encoder_out, encoded_lengths
+        )
+
+        frame_step_s = (self.subsampling_factor * self.HOP_LENGTH) / float(
+            self.SAMPLE_RATE
+        )
+        pieces = [self.vocab[tid] for tid in token_ids]
+        timestamps = [fi * frame_step_s for fi in frame_indices]
+        durations = [max(1, fd) * frame_step_s for fd in frame_durations]
+
         words = tokens_and_timestamps_to_words(
-            tokens,
+            pieces,
             timestamps,
-            list(durations) if durations is not None else None,
+            durations,
             offset_s=self.PREPEND_SILENCE_S,
             max_duration_s=clip_duration_s,
         )
-        raw_text = str(getattr(res, "text", "") or "").strip()
-        text = raw_text or " ".join(w.word for w in words)
+        text = " ".join(w.word for w in words)
         return TranscriptionResult(text=text, words=words)

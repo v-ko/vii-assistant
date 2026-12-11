@@ -340,6 +340,7 @@ class ModelRegistryService:
     ) -> None:
         repo_id = str(spec["repo_id"])
         files = list(spec.get("files") or [])
+        file_repos: dict[str, str] = dict(spec.get("file_repos") or {})
         expected_hashes: dict[str, str] = (
             dict(spec.get("sha256") or {}) if self._verify_checksums else {}
         )
@@ -353,13 +354,21 @@ class ModelRegistryService:
                 tempfile.mkdtemp(dir=self._models_dir, prefix=f".{model_key}.dl.")
             )
 
-            known_sizes = self._file_sizes_fetcher(repo_id, files)
+            files_by_repo: dict[str, list[str]] = {}
+            for filename in files:
+                src_repo = file_repos.get(filename, repo_id)
+                files_by_repo.setdefault(src_repo, []).append(filename)
+
+            known_sizes: dict[str, int] = {}
+            for src_repo, repo_files in files_by_repo.items():
+                known_sizes.update(self._file_sizes_fetcher(src_repo, repo_files))
             with self._lock:
                 job.total_bytes = sum(known_sizes.values())
 
             for filename in files:
                 if job.cancel_event.is_set():
                     raise _DownloadCancelled()
+                src_repo = file_repos.get(filename, repo_id)
                 with self._lock:
                     job.current_file = filename
                 file_known_size = known_sizes.get(filename)
@@ -376,7 +385,7 @@ class ModelRegistryService:
 
                 dest_file = staging_dir / filename
                 self._file_downloader(
-                    repo_id,
+                    src_repo,
                     filename,
                     dest_file,
                     job.cancel_event,

@@ -238,15 +238,20 @@ ASR_MODEL_SPECS: dict[str, dict] = {
     "transcribepsy2-0.6b-int8": {
         "task": "asr",
         "display_name": "TranscribePsy2 0.6B (INT8)",
-        "backend": "sherpa_transducer",
+        "backend": "nemo_tdt_split_onnx",
         "repo_id": "mujoosmanovic/sherpa-onnx-transcribepsy2-0.6b-int8",
         "files": [
+            "nemo128.onnx",
             "encoder.int8.onnx",
             "decoder.int8.onnx",
             "joiner.int8.onnx",
             "tokens.txt",
         ],
+        "file_repos": {
+            "nemo128.onnx": "istupakov/parakeet-tdt-0.6b-v3-onnx",
+        },
         "sha256": {
+            "nemo128.onnx": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f",
             "encoder.int8.onnx": "9c151ac1f44186614aa364ecaabe2f17c8a0990768b45e19c14d9927cb9f1b42",
             "decoder.int8.onnx": "88e64520b7532c838bddc4e16a988e802fe4f26fa010c33ed8e221c6f25eb576",
             "joiner.int8.onnx": "caad1696d3048085b9d4fcd731204f7bd3fa9200b1d6c687629f4df266e39ada",
@@ -254,7 +259,7 @@ ASR_MODEL_SPECS: dict[str, dict] = {
         },
         "approx_size_mb": 671,
         "languages": "25 EU (BG, EN) · auto-LID",
-        "description": "QVAC Parakeet-v3 fine-tune with improved BG/EN accuracy (sherpa-onnx INT8).",
+        "description": "QVAC Parakeet-v3 fine-tune with improved BG/EN accuracy (ONNX Runtime INT8).",
     },
 }
 

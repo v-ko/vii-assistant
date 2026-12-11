@@ -21,7 +21,7 @@ from assistant.inference.model_registry import (
 )
 from assistant.inference.transcription import (
     ParakeetTranscriber,
-    SherpaTransducerTranscriber,
+    SplitParakeetTranscriber,
     TranscriptionResult,
 )
 from assistant.model_configs import ASR_MODEL_SPECS, DEFAULT_ASR_MODEL_KEY
@@ -33,7 +33,7 @@ MODELS_CACHE_DIR = DEFAULT_MODELS_CACHE_DIR
 
 _BACKEND_CLASSES: dict[str, type] = {
     "parakeet_onnx": ParakeetTranscriber,
-    "sherpa_transducer": SherpaTransducerTranscriber,
+    "nemo_tdt_split_onnx": SplitParakeetTranscriber,
 }
 
 # Model registry - maps model type string to config (kept for backward compatibility)
