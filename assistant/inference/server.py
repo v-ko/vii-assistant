@@ -35,6 +35,13 @@ from assistant.inference.context import ContextManager
 from assistant.inference.context_store import ContextStore
 from assistant.inference.llama_model_proxy import LlamaModelProxy
 from assistant.inference.model_manager import ModelManager
+from assistant.inference.model_registry import (
+    ModelConflictError,
+    ModelNotDownloadedError,
+    ModelNotFoundError,
+    ModelRegistryError,
+    ModelRegistryService,
+)
 from assistant.inference.openai_api import router as openai_router
 from assistant.inference.service import InferenceService, generate_oneshot
 from assistant.inference.transcription_service import (
@@ -61,7 +68,10 @@ async def lifespan(app: FastAPI):
     configure_logging()
     set_main_loop(AsyncioMainLoop())
     app.state.backend = ModelManager()
-    app.state.transcription_service = TranscriptionService()
+    app.state.model_registry = ModelRegistryService()
+    app.state.transcription_service = TranscriptionService(
+        registry=app.state.model_registry
+    )
     app.state.tts_service = TtsService()
     app.state.active_service = None
     try:
@@ -78,14 +88,133 @@ class LoadModelRequest(BaseModel):
     model_key: str | None = None
 
 
+class SetActiveTaskModelRequest(BaseModel):
+    model_key: str | None = None
+
+
 @app.get("/status")
 async def status() -> dict[str, Any]:
     backend: InferenceBackend = app.state.backend
+    transcription_svc: TranscriptionService = app.state.transcription_service
     return {
         "status": "ok",
         "service": "inference",
         "model": backend.get_state_dict(),
+        "asr": transcription_svc.get_state_dict(),
     }
+
+
+@app.get("/models")
+async def list_managed_models(task: str | None = None) -> dict[str, Any]:
+    registry: ModelRegistryService = app.state.model_registry
+    transcription_svc: TranscriptionService = app.state.transcription_service
+    return registry.list_models(
+        task=task,
+        runtime_by_model=transcription_svc.get_runtime_states(),
+    )
+
+
+@app.post("/models/{model_key}/download")
+async def start_model_download(model_key: str) -> Response:
+    registry: ModelRegistryService = app.state.model_registry
+    try:
+        entry = registry.start_download(model_key)
+    except ModelNotFoundError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=404
+        )
+    status_code = 200 if entry.get("download_state") == "downloaded" else 202
+    return JSONResponse({"status": "ok", "model": entry}, status_code=status_code)
+
+
+@app.delete("/models/{model_key}/download")
+async def cancel_model_download(model_key: str) -> Response:
+    registry: ModelRegistryService = app.state.model_registry
+    try:
+        entry = registry.cancel_download(model_key)
+    except ModelNotFoundError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=404
+        )
+    return JSONResponse({"status": "ok", "model": entry})
+
+
+@app.delete("/models/{model_key}")
+async def delete_managed_model(model_key: str, force: bool = False) -> Response:
+    registry: ModelRegistryService = app.state.model_registry
+    transcription_svc: TranscriptionService = app.state.transcription_service
+    try:
+        spec = registry.get_spec(model_key)
+    except ModelNotFoundError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=404
+        )
+
+    try:
+        if spec.get("task") == "asr":
+            entry = await asyncio.to_thread(
+                transcription_svc.delete_model, model_key, force=force
+            )
+        else:
+            entry = registry.delete_model(model_key, force=force)
+    except ModelConflictError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=409
+        )
+    return JSONResponse({"status": "ok", "model": entry})
+
+
+@app.post("/tasks/{task}/active")
+async def set_active_task_model(task: str, body: SetActiveTaskModelRequest) -> Response:
+    if task != "asr":
+        return JSONResponse(
+            {
+                "status": "error",
+                "error_message": f"Unsupported task: {task!r} (supported: 'asr')",
+            },
+            status_code=400,
+        )
+
+    registry: ModelRegistryService = app.state.model_registry
+    transcription_svc: TranscriptionService = app.state.transcription_service
+    raw_key = (body.model_key or "").strip()
+    model_key = None if raw_key in ("", "none") else raw_key
+
+    try:
+        asr_state = await asyncio.to_thread(transcription_svc.activate_model, model_key)
+    except ModelNotFoundError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=404
+        )
+    except ModelNotDownloadedError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=409
+        )
+    except ModelRegistryError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=400
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.error("Failed to activate ASR model %r: %s", model_key, exc, exc_info=True)
+        return JSONResponse(
+            {
+                "status": "error",
+                "error_message": str(exc),
+                "asr": transcription_svc.get_state_dict(),
+            },
+            status_code=500,
+        )
+
+    return JSONResponse(
+        {
+            "status": "ok",
+            "task": task,
+            "asr": asr_state,
+            "models": registry.list_models(
+                task="asr", runtime_by_model=transcription_svc.get_runtime_states()
+            ),
+        }
+    )
 
 
 @app.post("/model")
@@ -269,8 +398,7 @@ def _enrich_image_metadata(messages: list[dict], images: list[Any]) -> list[dict
 
 
 class TranscribeRequest(BaseModel):
-    model_type: str = "parakeet-tdt-0.6b-v3-int8"
-    model_dir: str | None = None
+    model_type: str | None = None
     sample_rate: int = 16000
     audio_b64: str  # base64-encoded float32 PCM audio
 
@@ -288,7 +416,7 @@ async def transcribe_audio(body: TranscribeRequest) -> dict[str, Any]:
 
     svc: TranscriptionService = app.state.transcription_service
 
-    if body.model_type not in TRANSCRIPTION_MODELS:
+    if body.model_type is not None and body.model_type not in TRANSCRIPTION_MODELS:
         return {
             "status": "error",
             "error_message": f"Unknown model type: {body.model_type}. "
@@ -308,7 +436,6 @@ async def transcribe_audio(body: TranscribeRequest) -> dict[str, Any]:
             audio,
             body.sample_rate,
             body.model_type,
-            body.model_dir,
         )
     except Exception as exc:
         log.error("Transcription failed: %s", exc, exc_info=True)

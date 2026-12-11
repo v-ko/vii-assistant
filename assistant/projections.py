@@ -112,6 +112,40 @@ def project_inference_status(
     status_vs.model_key = client.model_key
 
 
+@action("models.project_asr_models", issuer="service")
+def project_asr_models(payload: dict, asr_vs, *, clear_error: bool = True) -> None:
+    """Project /models?task=asr response onto AsrModelsSectionViewState."""
+    models = payload.get("models")
+    if isinstance(models, list):
+        asr_vs.models = [dict(m) for m in models if isinstance(m, dict)]
+    active_map = payload.get("active")
+    if isinstance(active_map, dict):
+        asr_vs.active_model = str(active_map.get("asr") or "")
+    asr_vs.downloading_count = int(payload.get("downloading_count") or 0)
+    if clear_error:
+        asr_vs.error_message = ""
+
+
+@action("models.reset_asr_models", issuer="service")
+def reset_asr_models(asr_vs) -> None:
+    """Clear stale ASR model state (e.g. after switching inference server URL)."""
+    asr_vs.models = []
+    asr_vs.active_model = ""
+    asr_vs.activating_model = ""
+    asr_vs.downloading_count = 0
+    asr_vs.error_message = ""
+
+
+@action("models.set_asr_activating", issuer="service")
+def set_asr_activating_model(asr_vs, model_key: str) -> None:
+    asr_vs.activating_model = model_key
+
+
+@action("models.set_asr_error", issuer="service")
+def set_asr_models_error(asr_vs, message: str) -> None:
+    asr_vs.error_message = message
+
+
 # ── Context store → view state projector ─────────────────────────────────────
 
 

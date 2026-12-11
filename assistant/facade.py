@@ -12,7 +12,11 @@ from assistant.constants import AGENTS_DIR, EXPERIMENTS_DIR
 from assistant.inference_client import InferenceServerClient
 from assistant.model.app_config import ViiConfig
 from assistant.model.experiment_config import ExperimentConfig
-from assistant.projections import project_config, project_context_delta_to_view
+from assistant.projections import (
+    project_config,
+    project_context_delta_to_view,
+    reset_asr_models,
+)
 from assistant.services.config_file_adapter import CONFIG_FILE, ConfigFileAdapter
 from assistant.utils.misc import get_screen_by_name
 
@@ -293,8 +297,11 @@ class Facade:
 
         def _on_config_changed(delta: Delta, origin: Origin | None = None) -> None:
             cfg = self.get_config()
-            if cfg.inference_server_url:
+            if cfg.inference_server_url and (
+                cfg.inference_server_url != self.inference_client.base_url
+            ):
                 self.inference_client.base_url = cfg.inference_server_url
+                reset_asr_models(settings_modal_vs.asr_models_section_vs)
             project_config(cfg, settings_state, ts_vs, phone_vs, server_vs)
 
         self._config_store.add_on_changes_callback(_on_config_changed)

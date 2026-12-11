@@ -210,6 +210,67 @@ class InferenceServerClient:
         self._last_inference_at = time.monotonic()
         return result
 
+    # ── Managed models (download + active per task) ──────────────
+
+    @staticmethod
+    def _raise_for_json_error(resp: httpx.Response) -> dict[str, Any]:
+        """Parse JSON body and raise RuntimeError with server's error_message on HTTP error."""
+        try:
+            data = resp.json()
+        except Exception:  # noqa: BLE001
+            data = None
+        if resp.status_code >= 400:
+            msg = (
+                data.get("error_message")
+                if isinstance(data, dict) and data.get("error_message")
+                else resp.text or resp.reason_phrase
+            )
+            raise RuntimeError(f"Inference server error ({resp.status_code}): {msg}")
+        if not isinstance(data, dict):
+            raise RuntimeError("Invalid JSON response from inference server")
+        return data
+
+    async def fetch_models(self, *, task: str | None = None) -> dict[str, Any]:
+        """GET /models (optionally filtered by *task*)."""
+        params = {"task": task} if task else None
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(f"{self.base_url}/models", params=params)
+        return self._raise_for_json_error(resp)
+
+    async def download_model(self, model_key: str) -> dict[str, Any]:
+        """POST /models/{model_key}/download to begin an asynchronous download."""
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(f"{self.base_url}/models/{model_key}/download")
+        return self._raise_for_json_error(resp)
+
+    async def cancel_model_download(self, model_key: str) -> dict[str, Any]:
+        """DELETE /models/{model_key}/download to cancel an in-progress download."""
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.delete(f"{self.base_url}/models/{model_key}/download")
+        return self._raise_for_json_error(resp)
+
+    async def delete_model(
+        self, model_key: str, *, force: bool = False
+    ) -> dict[str, Any]:
+        """DELETE /models/{model_key} to remove cached model files."""
+        params = {"force": "true"} if force else None
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.delete(
+                f"{self.base_url}/models/{model_key}", params=params
+            )
+        return self._raise_for_json_error(resp)
+
+    async def set_active_task_model(
+        self, task: str, model_key: str | None
+    ) -> dict[str, Any]:
+        """POST /tasks/{task}/active to activate/load (or unload) a downloaded model."""
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            resp = await client.post(
+                f"{self.base_url}/tasks/{task}/active",
+                json={"model_key": model_key},
+            )
+        return self._raise_for_json_error(resp)
+
     # ── Transcription ────────────────────────────────────────────
 
     @property
@@ -220,24 +281,26 @@ class InferenceServerClient:
         self,
         audio_b64: str,
         sample_rate: int = 16000,
-        model_type: str = "parakeet-tdt-0.6b-v3-int8",
+        model_type: str | None = None,
         *,
         timeout: float = 120.0,
         client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
         """POST to /transcribe with base64-encoded audio.
 
+        When *model_type* is omitted, the inference server uses its active ASR model.
         If *client* is provided it is reused (useful for batch/streaming
         scenarios); otherwise a fresh client is created per call.
 
         Returns the parsed JSON response dict.
         Raises on HTTP errors or server-reported errors.
         """
-        payload = {
-            "model_type": model_type,
+        payload: dict[str, Any] = {
             "sample_rate": sample_rate,
             "audio_b64": audio_b64,
         }
+        if model_type is not None:
+            payload["model_type"] = model_type
 
         if client is not None:
             resp = await client.post(self.transcribe_url, json=payload)

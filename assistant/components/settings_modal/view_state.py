@@ -90,6 +90,79 @@ class ServerSectionViewState(QObject):
         self.inference_server_url_changed.emit()
 
 
+class AsrModelsSectionViewState(QObject):
+    """State for ASR model downloads and active selection in the settings modal."""
+
+    models_changed = Signal()
+    active_model_changed = Signal()
+    activating_model_changed = Signal()
+    error_message_changed = Signal()
+    downloading_count_changed = Signal()
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._models: list[dict] = []
+        self._active_model: str = ""
+        self._activating_model: str = ""
+        self._error_message: str = ""
+        self._downloading_count: int = 0
+
+    @property
+    def models(self) -> list[dict]:
+        return self._models
+
+    @models.setter
+    def models(self, value: list[dict]) -> None:
+        if self._models == value:
+            return
+        self._models = value
+        self.models_changed.emit()
+
+    @property
+    def active_model(self) -> str:
+        return self._active_model
+
+    @active_model.setter
+    def active_model(self, value: str) -> None:
+        if self._active_model == value:
+            return
+        self._active_model = value
+        self.active_model_changed.emit()
+
+    @property
+    def activating_model(self) -> str:
+        return self._activating_model
+
+    @activating_model.setter
+    def activating_model(self, value: str) -> None:
+        if self._activating_model == value:
+            return
+        self._activating_model = value
+        self.activating_model_changed.emit()
+
+    @property
+    def error_message(self) -> str:
+        return self._error_message
+
+    @error_message.setter
+    def error_message(self, value: str) -> None:
+        if self._error_message == value:
+            return
+        self._error_message = value
+        self.error_message_changed.emit()
+
+    @property
+    def downloading_count(self) -> int:
+        return self._downloading_count
+
+    @downloading_count.setter
+    def downloading_count(self, value: int) -> None:
+        if self._downloading_count == value:
+            return
+        self._downloading_count = value
+        self.downloading_count_changed.emit()
+
+
 class SettingsModalViewState(QObject):
     """Top-level view state for the settings modal."""
 
@@ -100,6 +173,7 @@ class SettingsModalViewState(QObject):
         self.transcription_section_vs = TranscriptionSectionViewState(parent=self)
         self.phone_section_vs = PhoneSectionViewState(parent=self)
         self.server_section_vs = ServerSectionViewState(parent=self)
+        self.asr_models_section_vs = AsrModelsSectionViewState(parent=self)
         self._visible: bool = False
 
     @property

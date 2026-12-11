@@ -1,15 +1,175 @@
-"""Parakeet TDT speech-to-text via ONNX Runtime.
+"""Speech-to-text transcribers for Parakeet TDT (ONNX Runtime) and sherpa-onnx NeMo transducers."""
 
-Uses the pre-exported ONNX model files (encoder, decoder_joint, preprocessor)
-from the Parakeet TDT 0.6B v3 model.
-"""
+from __future__ import annotations
 
+import logging
+import os
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import onnxruntime as ort
 
 from assistant.inference.transcription_types import TranscriptionResult, WordTimestamp
+
+log = logging.getLogger(__name__)
+
+
+def _resample_if_needed(
+    audio: np.ndarray, sample_rate: int, target_rate: int
+) -> np.ndarray:
+    """Linearly resample mono float32 audio when *sample_rate* differs from *target_rate*."""
+    if sample_rate == target_rate:
+        return audio.astype(np.float32, copy=False)
+    ratio = target_rate / sample_rate
+    new_len = int(len(audio) * ratio)
+    indices = np.arange(new_len) / ratio
+    return np.interp(indices, np.arange(len(audio)), audio).astype(np.float32)
+
+
+def _pad_audio(
+    audio: np.ndarray,
+    *,
+    sample_rate: int,
+    prepend_silence_s: float,
+    min_duration_s: float,
+) -> np.ndarray:
+    """Prepend left-context silence and pad short clips up to *min_duration_s*."""
+    pre_pad = int(prepend_silence_s * sample_rate)
+    min_samples = int(min_duration_s * sample_rate)
+    post_pad = max(0, min_samples - len(audio))
+    return np.concatenate(
+        [
+            np.zeros(pre_pad, dtype=np.float32),
+            audio,
+            np.zeros(post_pad, dtype=np.float32),
+        ]
+    )
+
+
+def tokens_and_timestamps_to_words(
+    tokens: Sequence[str],
+    timestamps: Sequence[float],
+    durations: Sequence[float] | None = None,
+    *,
+    offset_s: float = 0.0,
+    max_duration_s: float | None = None,
+) -> list[WordTimestamp]:
+    """Group subword pieces with per-token timestamps into WordTimestamps.
+
+    Handles both SentencePiece ``▁`` markers and leading ASCII spaces (which
+    ``sherpa-onnx`` emits in ``result.tokens``), skips special ``<...>`` tokens,
+    subtracts prepended silence *offset_s*, and clamps endpoints to
+    ``[0.0, max_duration_s]``.
+    """
+    if not tokens or not timestamps:
+        return []
+
+    filtered: list[tuple[str, float, float]] = []
+    n = min(len(tokens), len(timestamps))
+    for i in range(n):
+        raw = str(tokens[i])
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("<") and stripped.endswith(">"):
+            continue
+        raw_start = float(timestamps[i]) - offset_s
+        dur = 0.0
+        if durations is not None and i < len(durations):
+            dur = max(0.0, float(durations[i]))
+        raw_end = raw_start + dur
+        if max_duration_s is not None and raw_start >= max_duration_s:
+            continue
+        start = max(0.0, raw_start)
+        end = max(start, raw_end)
+        if max_duration_s is not None:
+            start = min(start, max_duration_s)
+            end = min(end, max_duration_s)
+        filtered.append((raw, start, end))
+
+    if not filtered:
+        return []
+
+    words: list[WordTimestamp] = []
+    current_word = ""
+    word_start = filtered[0][1]
+    word_end = filtered[0][2]
+
+    for raw, start, tok_end in filtered:
+        starts_new_word = raw.startswith("▁") or raw.startswith(" ")
+        piece = raw.lstrip("▁ ")
+        if not piece:
+            continue
+        if starts_new_word and current_word:
+            words.append(
+                WordTimestamp(
+                    word=current_word,
+                    start=word_start,
+                    end=max(word_start, word_end),
+                )
+            )
+            current_word = piece
+            word_start = start
+            word_end = tok_end
+        else:
+            if not current_word:
+                word_start = start
+            current_word += piece
+            word_end = max(word_end, tok_end)
+
+    if current_word:
+        words.append(
+            WordTimestamp(
+                word=current_word,
+                start=word_start,
+                end=max(word_start, word_end),
+            )
+        )
+
+    return words
+
+
+def _validate_sherpa_tokens_file(tokens_path: Path) -> None:
+    """Pre-validate tokens.txt so malformed files fail as ValueError instead of C++ _Exit."""
+    if not tokens_path.is_file():
+        raise FileNotFoundError(f"Missing sherpa-onnx tokens file: {tokens_path}")
+    try:
+        text = tokens_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"Invalid UTF-8 in sherpa-onnx tokens file: {tokens_path}"
+        ) from exc
+    seen_ids: set[int] = set()
+    has_blk = False
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.rsplit(None, 1)
+        if len(parts) != 2:
+            raise ValueError(
+                f"Malformed tokens.txt line {line_no} in {tokens_path}: {raw_line!r}"
+            )
+        tok, id_str = parts
+        try:
+            tok_id = int(id_str)
+        except ValueError as exc:
+            raise ValueError(
+                f"Non-integer token id at line {line_no} in {tokens_path}: {id_str!r}"
+            ) from exc
+        if tok_id < 0 or tok_id in seen_ids:
+            raise ValueError(
+                f"Invalid or duplicate token id {tok_id} at line {line_no} in {tokens_path}"
+            )
+        seen_ids.add(tok_id)
+        if tok == "<blk>":
+            has_blk = True
+    if not seen_ids or not has_blk:
+        raise ValueError(
+            f"Invalid sherpa-onnx NeMo tokens table in {tokens_path} (missing entries or <blk>)"
+        )
 
 
 class ParakeetTranscriber:
@@ -64,24 +224,12 @@ class ParakeetTranscriber:
             audio: float32 array of audio samples, normalized to [-1, 1].
             sample_rate: Sample rate of audio (will resample if != 16000).
         """
-        if sample_rate != self.SAMPLE_RATE:
-            # Simple resample via linear interpolation
-            ratio = self.SAMPLE_RATE / sample_rate
-            new_len = int(len(audio) * ratio)
-            indices = np.arange(new_len) / ratio
-            audio = np.interp(indices, np.arange(len(audio)), audio).astype(np.float32)
-
-        # Prepend silence to give conv subsampling layers left-side context
-        pre_pad_samples = int(self.PREPEND_SILENCE_S * self.SAMPLE_RATE)
-        # Append silence to pad short recordings up to MIN_AUDIO_DURATION_S
-        min_samples = int(self.MIN_AUDIO_DURATION_S * self.SAMPLE_RATE)
-        post_pad_samples = max(0, min_samples - len(audio))
-        audio = np.concatenate(
-            [
-                np.zeros(pre_pad_samples, dtype=np.float32),
-                audio,
-                np.zeros(post_pad_samples, dtype=np.float32),
-            ]
+        audio = _resample_if_needed(audio, sample_rate, self.SAMPLE_RATE)
+        audio = _pad_audio(
+            audio,
+            sample_rate=self.SAMPLE_RATE,
+            prepend_silence_s=self.PREPEND_SILENCE_S,
+            min_duration_s=self.MIN_AUDIO_DURATION_S,
         )
 
         # Run preprocessor
@@ -237,3 +385,96 @@ class ParakeetTranscriber:
         sample_idx = frame_idx * self.SUBSAMPLING_FACTOR * self.HOP_LENGTH
         time_s = sample_idx / self.SAMPLE_RATE - self.PREPEND_SILENCE_S
         return max(0.0, time_s)
+
+
+class SherpaTransducerTranscriber:
+    """Runs NeMo TDT/Transducer ONNX models (e.g. TranscribePsy2-0.6B) via sherpa-onnx."""
+
+    SAMPLE_RATE = 16000
+    PREPEND_SILENCE_S = 1.0
+    MIN_AUDIO_DURATION_S = 3.0
+
+    def __init__(
+        self,
+        model_dir: str | Path,
+        device: str = "cuda",
+        *,
+        recognizer: Any | None = None,
+    ) -> None:
+        self._model_dir = Path(model_dir)
+        self._recognizer = recognizer or self._build_recognizer(self._model_dir, device)
+
+    @staticmethod
+    def _build_recognizer(model_dir: Path, device: str) -> Any:
+        try:
+            import sherpa_onnx
+        except ImportError as exc:
+            raise RuntimeError(
+                "sherpa-onnx is required for this ASR model (install `sherpa-onnx`)"
+            ) from exc
+
+        tokens_path = model_dir / "tokens.txt"
+        _validate_sherpa_tokens_file(tokens_path)
+        for name in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx"):
+            fp = model_dir / name
+            if not fp.is_file() or fp.stat().st_size <= 0:
+                raise FileNotFoundError(f"Missing sherpa-onnx model file: {fp}")
+
+        kwargs = {
+            "encoder": str(model_dir / "encoder.int8.onnx"),
+            "decoder": str(model_dir / "decoder.int8.onnx"),
+            "joiner": str(model_dir / "joiner.int8.onnx"),
+            "tokens": str(tokens_path),
+            "num_threads": min(os.cpu_count() or 4, 4),
+            "sample_rate": SherpaTransducerTranscriber.SAMPLE_RATE,
+            "decoding_method": "greedy_search",
+            "model_type": "nemo_transducer",
+        }
+
+        if device == "cuda":
+            try:
+                log.info(
+                    "Loading sherpa-onnx NeMo transducer from %s (cuda)", model_dir
+                )
+                return sherpa_onnx.OfflineRecognizer.from_transducer(
+                    **kwargs, provider="cuda"
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "sherpa-onnx CUDA init failed (%s); falling back to CPU", exc
+                )
+
+        log.info("Loading sherpa-onnx NeMo transducer from %s (cpu)", model_dir)
+        return sherpa_onnx.OfflineRecognizer.from_transducer(**kwargs, provider="cpu")
+
+    def transcribe(
+        self, audio: np.ndarray, sample_rate: int = 16000
+    ) -> TranscriptionResult:
+        """Transcribe audio samples to text with word timestamps."""
+        audio = _resample_if_needed(audio, sample_rate, self.SAMPLE_RATE)
+        clip_duration_s = len(audio) / float(self.SAMPLE_RATE)
+        audio = _pad_audio(
+            audio,
+            sample_rate=self.SAMPLE_RATE,
+            prepend_silence_s=self.PREPEND_SILENCE_S,
+            min_duration_s=self.MIN_AUDIO_DURATION_S,
+        )
+
+        stream = self._recognizer.create_stream()
+        stream.accept_waveform(self.SAMPLE_RATE, audio)
+        self._recognizer.decode_stream(stream)
+        res = stream.result
+
+        tokens = list(getattr(res, "tokens", []) or [])
+        timestamps = list(getattr(res, "timestamps", []) or [])
+        durations = getattr(res, "durations", None)
+        words = tokens_and_timestamps_to_words(
+            tokens,
+            timestamps,
+            list(durations) if durations is not None else None,
+            offset_s=self.PREPEND_SILENCE_S,
+            max_duration_s=clip_duration_s,
+        )
+        raw_text = str(getattr(res, "text", "") or "").strip()
+        text = raw_text or " ".join(w.word for w in words)
+        return TranscriptionResult(text=text, words=words)

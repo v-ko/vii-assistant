@@ -213,6 +213,62 @@ DEFAULT_MODEL_KEY = "qwen3_vl_4b"
 AVAILABLE_MODELS: dict[str, str] = {"none": "No model"}
 AVAILABLE_MODELS.update({k: v["display_name"] for k, v in MODEL_SPECS.items()})
 
+# ── ASR model catalog ────────────────────────────────────────────────────────
+# Both models perform native automatic language detection across 25 European
+# languages (including Bulgarian and English) and produce word timestamps.
+
+DEFAULT_ASR_MODEL_KEY = "parakeet-tdt-0.6b-v3-int8"
+
+ASR_MODEL_SPECS: dict[str, dict] = {
+    "parakeet-tdt-0.6b-v3-int8": {
+        "task": "asr",
+        "display_name": "Parakeet TDT 0.6B v3 (INT8)",
+        "backend": "parakeet_onnx",
+        "repo_id": "istupakov/parakeet-tdt-0.6b-v3-onnx",
+        "files": [
+            "nemo128.onnx",
+            "encoder-model.int8.onnx",
+            "decoder_joint-model.int8.onnx",
+            "vocab.txt",
+        ],
+        "approx_size_mb": 671,
+        "languages": "25 EU (BG, EN) · auto-LID",
+        "description": "NVIDIA Parakeet TDT 0.6B v3 quantized to INT8 (ONNX Runtime).",
+    },
+    "transcribepsy2-0.6b-int8": {
+        "task": "asr",
+        "display_name": "TranscribePsy2 0.6B (INT8)",
+        "backend": "sherpa_transducer",
+        "repo_id": "mujoosmanovic/sherpa-onnx-transcribepsy2-0.6b-int8",
+        "files": [
+            "encoder.int8.onnx",
+            "decoder.int8.onnx",
+            "joiner.int8.onnx",
+            "tokens.txt",
+        ],
+        "sha256": {
+            "encoder.int8.onnx": "9c151ac1f44186614aa364ecaabe2f17c8a0990768b45e19c14d9927cb9f1b42",
+            "decoder.int8.onnx": "88e64520b7532c838bddc4e16a988e802fe4f26fa010c33ed8e221c6f25eb576",
+            "joiner.int8.onnx": "caad1696d3048085b9d4fcd731204f7bd3fa9200b1d6c687629f4df266e39ada",
+            "tokens.txt": "7950792005582ef269b6aeead5753899b6f87d40b006abdc7729141325fe9927",
+        },
+        "approx_size_mb": 671,
+        "languages": "25 EU (BG, EN) · auto-LID",
+        "description": "QVAC Parakeet-v3 fine-tune with improved BG/EN accuracy (sherpa-onnx INT8).",
+    },
+}
+
+MANAGED_MODEL_SPECS: dict[str, dict] = {
+    **ASR_MODEL_SPECS,
+}
+
+
+def get_managed_model_specs(task: str | None = None) -> dict[str, dict]:
+    """Return catalog specs for downloadable/selectable models, optionally filtered by task."""
+    if task is None:
+        return dict(MANAGED_MODEL_SPECS)
+    return {k: v for k, v in MANAGED_MODEL_SPECS.items() if v.get("task") == task}
+
 
 def get_resolution_for_model(
     model_key: str,

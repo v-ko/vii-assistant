@@ -112,100 +112,339 @@ Popup {
             }
 
             // ── Models section ──
-            ColumnLayout {
-                spacing: 16
+            ScrollView {
+                id: modelsScroll
+                contentWidth: availableWidth
 
-                Label {
-                    text: "Models"
-                    font.pixelSize: 18
-                    font.bold: true
-                    color: palette.text
-                }
+                ColumnLayout {
+                    width: modelsScroll.availableWidth
+                    spacing: 16
 
-                Label {
-                    text: "Select and load the active inference model on the configured server."
-                    wrapMode: Text.WordWrap
-                    Layout.fillWidth: true
-                    color: palette.text
-                }
-
-                Label {
-                    property bool connected: inferenceStatusVS ? inferenceStatusVS.connected : false
-                    text: connected
-                          ? "Server " + appVM.serverHost + " Connected"
-                          : "Server " + appVM.serverHost + " Disconnected"
-                    color: connected ? "#4CAF50" : "#f44336"
-                    font.bold: true
-                }
-
-                Label {
-                    text: {
-                        if (!inferenceStatusVS) return "Model: unknown"
-                        let state = inferenceStatusVS.model_state
-                        let key = inferenceStatusVS.model_key
-                        if (state === "loaded" && key) return "Model: " + key
-                        if (state === "loading") return "Model: loading..."
-                        if (state === "unloaded") return "Model: unloaded"
-                        return "Model: unknown"
-                    }
-                    color: {
-                        if (!inferenceStatusVS) return "#888"
-                        let state = inferenceStatusVS.model_state
-                        if (state === "loaded") return "#4CAF50"
-                        if (state === "loading") return "#FFA726"
-                        return "#888"
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 10
-
-                    ComboBox {
-                        id: settingsModelCombo
+                    RowLayout {
                         Layout.fillWidth: true
-                        model: ListModel { id: settingsModelList }
-                        textRole: "displayName"
-                        valueRole: "key"
+                        spacing: 10
 
-                        function syncSelectedModel() {
-                            if (!settingsState) return
-                            for (let j = 0; j < settingsModelList.count; j++) {
-                                if (settingsModelList.get(j).key === settingsState.selected_model) {
-                                    settingsModelCombo.currentIndex = j
-                                    return
+                        Label {
+                            text: "Models"
+                            font.pixelSize: 18
+                            font.bold: true
+                            color: palette.text
+                            Layout.fillWidth: true
+                        }
+
+                        Button {
+                            text: "Refresh"
+                            onClicked: if (settingsModalVM) settingsModalVM.refreshAsrModels()
+                        }
+                    }
+
+                    Label {
+                        property bool connected: inferenceStatusVS ? inferenceStatusVS.connected : false
+                        text: connected
+                              ? "Server " + appVM.serverHost + " Connected"
+                              : "Server " + appVM.serverHost + " Disconnected"
+                        color: connected ? "#4CAF50" : "#f44336"
+                        font.bold: true
+                    }
+
+                    // ── General VLM / Chat ──
+                    Label {
+                        text: "General VLM / Chat"
+                        font.pixelSize: 15
+                        font.bold: true
+                        color: palette.text
+                    }
+
+                    Label {
+                        text: {
+                            if (!inferenceStatusVS) return "Model: unknown"
+                            let state = inferenceStatusVS.model_state
+                            let key = inferenceStatusVS.model_key
+                            if (state === "loaded" && key) return "Model: " + key
+                            if (state === "loading") return "Model: loading..."
+                            if (state === "unloaded") return "Model: unloaded"
+                            return "Model: unknown"
+                        }
+                        color: {
+                            if (!inferenceStatusVS) return "#888"
+                            let state = inferenceStatusVS.model_state
+                            if (state === "loaded") return "#4CAF50"
+                            if (state === "loading") return "#FFA726"
+                            return "#888"
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        ComboBox {
+                            id: settingsModelCombo
+                            Layout.fillWidth: true
+                            model: ListModel { id: settingsModelList }
+                            textRole: "displayName"
+                            valueRole: "key"
+
+                            function syncSelectedModel() {
+                                if (!settingsState) return
+                                for (let j = 0; j < settingsModelList.count; j++) {
+                                    if (settingsModelList.get(j).key === settingsState.selected_model) {
+                                        settingsModelCombo.currentIndex = j
+                                        return
+                                    }
+                                }
+                            }
+
+                            Component.onCompleted: {
+                                let models = appVM.getAvailableModels()
+                                settingsModelList.clear()
+                                for (let i = 0; i < models.length; i++) {
+                                    settingsModelList.append(models[i])
+                                }
+                                syncSelectedModel()
+                            }
+
+                            Connections {
+                                target: settingsState
+                                function onSelected_model_changed() {
+                                    settingsModelCombo.syncSelectedModel()
                                 }
                             }
                         }
 
-                        Component.onCompleted: {
-                            let models = appVM.getAvailableModels()
-                            settingsModelList.clear()
-                            for (let i = 0; i < models.length; i++) {
-                                settingsModelList.append(models[i])
-                            }
-                            syncSelectedModel()
-                        }
-
-                        Connections {
-                            target: settingsState
-                            function onSelected_model_changed() {
-                                settingsModelCombo.syncSelectedModel()
+                        Button {
+                            text: "Load model"
+                            enabled: settingsModelList.count > 0 && settingsModelCombo.currentIndex >= 0
+                            onClicked: {
+                                let item = settingsModelList.get(settingsModelCombo.currentIndex)
+                                if (item) appVM.setModel(item.key)
                             }
                         }
                     }
 
-                    Button {
-                        text: "Load model"
-                        enabled: settingsModelList.count > 0 && settingsModelCombo.currentIndex >= 0
-                        onClicked: {
-                            let item = settingsModelList.get(settingsModelCombo.currentIndex)
-                            if (item) appVM.setModel(item.key)
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 1
+                        color: palette.mid
+                        opacity: 0.6
+                    }
+
+                    // ── Speech-to-Text (ASR) ──
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Label {
+                            text: "Speech-to-Text (ASR)"
+                            font.pixelSize: 15
+                            font.bold: true
+                            color: palette.text
+                            Layout.fillWidth: true
+                        }
+
+                        Label {
+                            text: settingsModalVM && settingsModalVM.asrActiveModel
+                                  ? "Active: " + settingsModalVM.asrActiveModel
+                                  : "Active: none"
+                            color: settingsModalVM && settingsModalVM.asrActiveModel ? "#4CAF50" : "#888"
+                            font.pixelSize: 12
                         }
                     }
+
+                    Label {
+                        text: "Download models onto the inference server first, then set one active for desktop dictation, phone calls, and file transcription."
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                        color: palette.text
+                        opacity: 0.8
+                    }
+
+                    Label {
+                        visible: settingsModalVM && settingsModalVM.asrErrorMessage !== ""
+                        text: settingsModalVM ? settingsModalVM.asrErrorMessage : ""
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                        color: "#f44336"
+                    }
+
+                    Label {
+                        visible: !settingsModalVM || settingsModalVM.asrModels.length === 0
+                        text: "No ASR models reported yet. Check that the inference server is reachable and click Refresh."
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                        color: palette.text
+                        opacity: 0.65
+                    }
+
+                    Repeater {
+                        model: settingsModalVM ? settingsModalVM.asrModels : []
+
+                        delegate: Rectangle {
+                            required property var modelData
+                            readonly property string dlState: modelData.download_state || "not_downloaded"
+                            readonly property bool isActive: !!modelData.active
+                            readonly property bool isActivating: settingsModalVM && settingsModalVM.asrActivatingModel === modelData.key
+                            readonly property bool busyActivating: settingsModalVM && settingsModalVM.asrActivatingModel !== ""
+                            readonly property string itemError: modelData.download_error || modelData.runtime_error || ""
+
+                            Layout.fillWidth: true
+                            implicitHeight: asrCardCol.implicitHeight + 20
+                            radius: 6
+                            color: palette.alternateBase
+                            border.color: isActive ? "#4CAF50" : palette.mid
+                            border.width: isActive ? 2 : 1
+
+                            ColumnLayout {
+                                id: asrCardCol
+                                anchors.fill: parent
+                                anchors.margins: 10
+                                spacing: 6
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Label {
+                                        text: modelData.display_name || modelData.key
+                                        font.bold: true
+                                        color: palette.text
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Label {
+                                        text: {
+                                            if (isActivating) return "Loading..."
+                                            if (isActive && modelData.runtime_state === "loaded") return "Active · Loaded"
+                                            if (isActive) return "Active"
+                                            if (dlState === "downloading") {
+                                                let pct = Math.round((modelData.download_progress || 0) * 100)
+                                                return "Downloading " + pct + "%"
+                                            }
+                                            if (dlState === "downloaded") return "Downloaded"
+                                            if (dlState === "error") return "Error"
+                                            return "Not downloaded"
+                                        }
+                                        font.pixelSize: 12
+                                        font.bold: isActive || isActivating || dlState === "downloading"
+                                        color: {
+                                            if (isActivating || dlState === "downloading") return "#FFA726"
+                                            if (isActive) return "#4CAF50"
+                                            if (dlState === "error") return "#f44336"
+                                            return palette.text
+                                        }
+                                    }
+                                }
+
+                                Label {
+                                    text: {
+                                        let sizeLabel = modelData.disk_size_bytes > 0
+                                            ? Math.round(modelData.disk_size_bytes / 1048576) + " MiB on disk"
+                                            : "~" + (modelData.approx_size_mb || 0) + " MB"
+                                        let langs = modelData.languages || ""
+                                        return langs ? (langs + " · " + sizeLabel) : sizeLabel
+                                    }
+                                    font.pixelSize: 11
+                                    color: palette.text
+                                    opacity: 0.75
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+
+                                Label {
+                                    visible: !!modelData.description
+                                    text: modelData.description || ""
+                                    font.pixelSize: 11
+                                    color: palette.text
+                                    opacity: 0.7
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+
+                                ColumnLayout {
+                                    visible: dlState === "downloading"
+                                    Layout.fillWidth: true
+                                    spacing: 4
+
+                                    ProgressBar {
+                                        Layout.fillWidth: true
+                                        from: 0.0
+                                        to: 1.0
+                                        value: modelData.download_progress || 0.0
+                                        indeterminate: (modelData.total_bytes || 0) <= 0
+                                    }
+
+                                    Label {
+                                        text: {
+                                            let cur = modelData.current_file || ""
+                                            let dlMb = ((modelData.downloaded_bytes || 0) / 1048576).toFixed(1)
+                                            let totMb = ((modelData.total_bytes || 0) / 1048576).toFixed(1)
+                                            if ((modelData.total_bytes || 0) > 0)
+                                                return cur + " (" + dlMb + " / " + totMb + " MiB)"
+                                            return cur ? ("Downloading " + cur + "...") : "Starting download..."
+                                        }
+                                        font.pixelSize: 11
+                                        color: palette.text
+                                        opacity: 0.75
+                                        elide: Text.ElideMiddle
+                                        Layout.fillWidth: true
+                                    }
+                                }
+
+                                Label {
+                                    visible: itemError !== ""
+                                    text: itemError
+                                    font.pixelSize: 11
+                                    color: "#f44336"
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Button {
+                                        text: dlState === "error" ? "Retry Download" : "Download"
+                                        visible: dlState === "not_downloaded" || dlState === "error"
+                                        onClicked: settingsModalVM.downloadAsrModel(modelData.key)
+                                    }
+
+                                    Button {
+                                        text: "Cancel"
+                                        visible: dlState === "downloading"
+                                        onClicked: settingsModalVM.cancelAsrDownload(modelData.key)
+                                    }
+
+                                    Button {
+                                        text: isActivating ? "Loading..." : "Set Active"
+                                        visible: dlState === "downloaded" && !isActive
+                                        enabled: !busyActivating
+                                        onClicked: settingsModalVM.activateAsrModel(modelData.key)
+                                    }
+
+                                    Button {
+                                        text: "Unload"
+                                        visible: isActive
+                                        enabled: !busyActivating
+                                        onClicked: settingsModalVM.unloadAsrModel()
+                                    }
+
+                                    Button {
+                                        text: "Delete"
+                                        visible: dlState === "downloaded" && !isActive
+                                        enabled: !busyActivating
+                                        onClicked: settingsModalVM.deleteAsrModel(modelData.key)
+                                    }
+
+                                    Item { Layout.fillWidth: true }
+                                }
+                            }
+                        }
+                    }
+
+                    Item { Layout.fillHeight: true }
                 }
-
-                Item { Layout.fillHeight: true }
             }
 
             // ── Transcription section ──

@@ -28,6 +28,14 @@ from assistant.actions.terminal import (
 )
 from assistant.constants import RECORDINGS_DIR
 from assistant.facade import vii
+from assistant.procedures.models import (
+    activate_asr_model,
+    cancel_asr_model_download,
+    delete_asr_model,
+    download_asr_model,
+    ensure_asr_models_polling,
+    refresh_asr_models,
+)
 from assistant.procedures.transcription import transcribe_file
 from assistant.services.audio_recording import AudioRecordingService
 
@@ -48,6 +56,10 @@ class SettingsModalViewModel(QObject):
     pairing_qr_changed = Signal()
     inference_server_url_changed = Signal()
     push_test_status_changed = Signal()
+    asr_models_changed = Signal()
+    asr_active_model_changed = Signal()
+    asr_activating_model_changed = Signal()
+    asr_error_changed = Signal()
 
     def __init__(self, app_state: AppViewState, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -58,6 +70,14 @@ class SettingsModalViewModel(QObject):
         vs.server_section_vs.inference_server_url_changed.connect(
             self.inference_server_url_changed
         )
+        vs.asr_models_section_vs.models_changed.connect(self.asr_models_changed)
+        vs.asr_models_section_vs.active_model_changed.connect(
+            self.asr_active_model_changed
+        )
+        vs.asr_models_section_vs.activating_model_changed.connect(
+            self.asr_activating_model_changed
+        )
+        vs.asr_models_section_vs.error_message_changed.connect(self.asr_error_changed)
         app_state.phone_VS.pairing_text_changed.connect(self.pairing_qr_changed)
         vs.transcription_section_vs.sample_file_progress_changed.connect(
             self.sample_file_progress_changed
@@ -73,6 +93,10 @@ class SettingsModalViewModel(QObject):
     def _on_visible_changed(self, visible: bool) -> None:
         if visible:
             self._refresh_input_devices()
+            refresh_asr_models(check_server_status=True).catch(
+                lambda exc: log.warning("refresh_asr_models failed: %s", exc)
+            )
+            ensure_asr_models_polling()
 
     def _on_selected_device_changed(self) -> None:
         self.selected_input_device_index_changed.emit()
@@ -144,6 +168,24 @@ class SettingsModalViewModel(QObject):
     @Property(str, notify=push_test_status_changed)
     def pushTestStatus(self) -> str:
         return self._push_test_status
+
+    @Property("QVariantList", notify=asr_models_changed)
+    def asrModels(self) -> list[dict]:
+        return vii.app.view_state.settings_modal_VS.asr_models_section_vs.models
+
+    @Property(str, notify=asr_active_model_changed)
+    def asrActiveModel(self) -> str:
+        return vii.app.view_state.settings_modal_VS.asr_models_section_vs.active_model
+
+    @Property(str, notify=asr_activating_model_changed)
+    def asrActivatingModel(self) -> str:
+        return (
+            vii.app.view_state.settings_modal_VS.asr_models_section_vs.activating_model
+        )
+
+    @Property(str, notify=asr_error_changed)
+    def asrErrorMessage(self) -> str:
+        return vii.app.view_state.settings_modal_VS.asr_models_section_vs.error_message
 
     def _set_push_test_status(self, message: str) -> None:
         if self._push_test_status != message:
@@ -240,3 +282,39 @@ class SettingsModalViewModel(QObject):
         """Open the recordings folder in the system file manager."""
         RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(RECORDINGS_DIR)))
+
+    @Slot()
+    def refreshAsrModels(self) -> None:
+        refresh_asr_models(check_server_status=True).catch(
+            lambda exc: log.warning("refreshAsrModels failed: %s", exc)
+        )
+
+    @Slot(str)
+    def downloadAsrModel(self, model_key: str) -> None:
+        download_asr_model(model_key).catch(
+            lambda exc: log.warning("downloadAsrModel failed: %s", exc)
+        )
+
+    @Slot(str)
+    def cancelAsrDownload(self, model_key: str) -> None:
+        cancel_asr_model_download(model_key).catch(
+            lambda exc: log.warning("cancelAsrDownload failed: %s", exc)
+        )
+
+    @Slot(str)
+    def deleteAsrModel(self, model_key: str) -> None:
+        delete_asr_model(model_key).catch(
+            lambda exc: log.warning("deleteAsrModel failed: %s", exc)
+        )
+
+    @Slot(str)
+    def activateAsrModel(self, model_key: str) -> None:
+        activate_asr_model(model_key).catch(
+            lambda exc: log.warning("activateAsrModel failed: %s", exc)
+        )
+
+    @Slot()
+    def unloadAsrModel(self) -> None:
+        activate_asr_model(None).catch(
+            lambda exc: log.warning("unloadAsrModel failed: %s", exc)
+        )
