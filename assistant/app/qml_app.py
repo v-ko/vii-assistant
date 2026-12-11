@@ -14,7 +14,6 @@ from assistant.app.screen_info import ScreenInfoData
 from assistant.app.view_model import AppViewModel
 from assistant.app.view_state import AppViewState
 from assistant.components.context_viewer.list_model import ContextListModel
-from assistant.components.correction_window.view_model import CorrectionViewModel
 from assistant.components.recording_overlay.view_model import RecordingOverlayViewModel
 from assistant.components.settings_modal.view_model import SettingsModalViewModel
 from assistant.components.snippet_overlay.view_model import SnippetViewModel
@@ -43,7 +42,6 @@ class ViiQmlApp(QApplication):
         # View models (only need app_state, no QML engine)
         self.app_view_model = AppViewModel(parent=self)
         self.context_model = ContextListModel(self.view_state.context_VS, parent=self)
-        self.correction_view_model = CorrectionViewModel(view_state, parent=self)
         self.recording_overlay_view_model = RecordingOverlayViewModel(view_state)
         self.settings_modal_view_model = SettingsModalViewModel(view_state)
         self.snippet_view_model = SnippetViewModel(view_state)
@@ -71,10 +69,11 @@ class ViiQmlApp(QApplication):
         ctx.setContextProperty("contextModel", self.context_model)
         ctx.setContextProperty("terminalState", self.terminal_state)
         ctx.setContextProperty("appVM", self.app_view_model)
-        ctx.setContextProperty("correctionVM", self.correction_view_model)
         ctx.setContextProperty("recordingOverlayVM", self.recording_overlay_view_model)
         ctx.setContextProperty("settingsModalVM", self.settings_modal_view_model)
         ctx.setContextProperty("snippetVM", self.snippet_view_model)
+
+        self.app_view_model.bind_screen_share()
 
         # Add QML import path for local components
         self.engine.addImportPath(str(QML_DIR))
@@ -90,10 +89,6 @@ class ViiQmlApp(QApplication):
 
         # Load recording overlay QML (one window per screen)
         self._create_recording_overlays()
-
-        # Load correction window QML (supervised mode)
-        correction_qml = QML_DIR / "correction_window" / "CorrectionWindow.qml"
-        self.engine.load(QUrl.fromLocalFile(str(correction_qml)))
 
         # Screen debug widget (lazy, shown via view state signal)
         self.view_state.screen_debug_visible_changed.connect(

@@ -361,7 +361,7 @@ async def test_mcp_rpc_and_http_security(
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, voice_service
     )
     names = {t["name"] for t in listed["result"]["tools"]}
-    assert names == {"vii_voice_reply", "vii_list_sessions"}
+    assert names == {"vii_voice_reply", "vii_list_sessions", "vii_get_screenshot"}
 
     sessions_call = await handle_mcp_rpc(
         {

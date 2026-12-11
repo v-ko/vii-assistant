@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from assistant.services.experiments_manager import ExperimentsManager
     from assistant.services.fcm_push import FcmPushService
     from assistant.services.project_manager import SessionManager, ViiProjectManager
+    from assistant.services.screen_share import ScreenShareService
     from assistant.services.transcription_orchestrator import TranscriptionOrchestrator
 
 import logging
@@ -46,6 +47,7 @@ class Facade:
     _agent_sync_endpoint: StarletteSyncEndpoint | None = None
     _phone_dictation: PhoneDictationService | None = None
     _voice_replies: VoiceReplyService | None = None
+    _screen_share: ScreenShareService | None = None
     _fcm_push: FcmPushService | None = None
     _chat_blobs: BlobStore | None = None
 
@@ -232,6 +234,16 @@ class Facade:
                 "Voice replies service not initialized; call init_app() first"
             )
         return self._voice_replies
+
+    @property
+    def screen_share(self) -> ScreenShareService:
+        if self._screen_share is None:
+            from assistant.services.screen_share import ScreenShareService
+
+            self._screen_share = ScreenShareService(
+                initial_screen=self.get_config().capture_screen
+            )
+        return self._screen_share
 
     @property
     def fcm_push(self) -> FcmPushService:

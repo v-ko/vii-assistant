@@ -7,9 +7,11 @@ terminal_actions.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtGui import QGuiApplication
 
 from assistant.actions.phone import toggle_phone_listening
 from assistant.actions.terminal import (
@@ -28,6 +30,7 @@ from assistant.actions.terminal import (
     set_max_new_tokens,
     set_model,
     set_screen,
+    set_terminal_visible,
     step_experiment,
     stop_experiment,
     submit_message,
@@ -47,6 +50,8 @@ class AppViewModel(QObject):
     primary_screen_changed = Signal()
     experiment_progress = Signal(int, int)  # current_step, total
     active_agent_changed = Signal(str)
+    screen_share_changed = Signal()
+    screen_share_status_changed = Signal()
 
     # Display-friendly server label (schema stripped)
     @Property(str, constant=True)
@@ -55,6 +60,21 @@ class AppViewModel(QObject):
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
+        self._screen_share_status = ""
+        self._screen_share_unsubscribe = None
+
+    def bind_screen_share(self) -> None:
+        if self._screen_share_unsubscribe is not None:
+            return
+        self._screen_share_unsubscribe = vii.screen_share.add_state_listener(
+            lambda _state: self.screen_share_changed.emit()
+        )
+        self.screen_share_changed.emit()
+
+    def _set_screen_share_status(self, message: str) -> None:
+        if self._screen_share_status != message:
+            self._screen_share_status = message
+            self.screen_share_status_changed.emit()
 
     def bind_screens(self) -> None:
         """Connect to app_state.screens_changed to track primary screen."""
@@ -69,6 +89,10 @@ class AppViewModel(QObject):
         return vii.app.view_state.primary_screen_info
 
     # ── Session / message slots ──────────────────────────────────
+
+    @Slot()
+    def hideTerminal(self):
+        set_terminal_visible(False)
 
     @Slot()
     def newSession(self):
@@ -218,6 +242,83 @@ class AppViewModel(QObject):
             display = f"Screen {i + 1}: {s.width}x{s.height}"
             result.append({"name": s.name, "displayName": display})
         return result
+
+    # ── Screen Share properties & slots ─────────────────────────
+
+    @Property(bool, notify=screen_share_changed)
+    def screenShareActive(self) -> bool:
+        return vii.screen_share.state.enabled
+
+    @Property(str, notify=screen_share_changed)
+    def screenShareCode(self) -> str:
+        return vii.screen_share.state.access_code
+
+    @Property(str, notify=screen_share_changed)
+    def screenShareScreen(self) -> str:
+        return vii.screen_share.state.screen_name
+
+    @Property(str, notify=screen_share_changed)
+    def screenSharePromptSnippet(self) -> str:
+        return vii.screen_share.agent_prompt_snippet()
+
+    @Property(str, notify=screen_share_status_changed)
+    def screenShareStatus(self) -> str:
+        return self._screen_share_status
+
+    @Slot(str)
+    def attachScreenToChat(self, screen_name: str):
+        """Capture the selected screen and stage it as an attachment in desktop chat."""
+        target = screen_name or vii.get_config().capture_screen
+        if target:
+            set_screen(target)
+        self._set_screen_share_status("Capturing screenshot…")
+
+        async def _run() -> None:
+            try:
+                res = await vii.screen_share.capture_for_chat(
+                    vii.chat_blobs, screen_name=target
+                )
+                if res["delivered"] > 0:
+                    self._set_screen_share_status(
+                        f"Attached screenshot ({res['screen']}) to chat."
+                    )
+                else:
+                    self._set_screen_share_status(
+                        "Captured screenshot, but no desktop chat is connected."
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("attachScreenToChat failed: %s", exc)
+                self._set_screen_share_status(f"Capture failed: {exc}")
+
+        try:
+            asyncio.get_running_loop().create_task(_run())
+        except RuntimeError:
+            self._set_screen_share_status("Capture failed: event loop is not running")
+
+    @Slot(str)
+    def startScreenShare(self, screen_name: str):
+        target = screen_name or vii.get_config().capture_screen
+        if target:
+            set_screen(target)
+        vii.screen_share.enable(target)
+        self._set_screen_share_status("")
+
+    @Slot()
+    def rotateScreenShareCode(self):
+        vii.screen_share.rotate_code()
+        self._set_screen_share_status("Access code rotated; old key revoked.")
+
+    @Slot()
+    def revokeScreenShare(self):
+        vii.screen_share.revoke()
+        self._set_screen_share_status("Screen access revoked.")
+
+    @Slot(str)
+    def copyToClipboard(self, text: str):
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None and text:
+            clipboard.setText(text)
+            self._set_screen_share_status("Copied to clipboard.")
 
     # ── Debug ────────────────────────────────────────────────────
 

@@ -18,6 +18,7 @@ from assistant.procedures.snippet import handle_snippet_result
 from assistant.projections import project_inference_status
 from assistant.services.audio_recording import AudioRecordingService
 from assistant.services.experiments_manager import ExperimentsManager
+from assistant.services.screen_share import ScreenShareService
 from assistant.services.spectrum_meter import SpectrumMeter
 from assistant.services.transcription_chunking import (
     CHUNK_DURATION_S,
@@ -144,6 +145,9 @@ def init_app(facade) -> ViiQmlApp:
         fcm_push=facade.fcm_push,
     )
     facade._voice_replies = voice_replies
+    screen_share = ScreenShareService(initial_screen=cfg.capture_screen)
+    facade._screen_share = screen_share
+    app_state.settings_VS.capture_screen_changed.connect(screen_share.set_screen)
 
     def _prepare_voice_prompt(
         sid: str, text: str, voice: bool, interrupted_tail: str | None

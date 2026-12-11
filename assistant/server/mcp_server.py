@@ -1,12 +1,15 @@
-"""Streamable HTTP MCP server exposing Vii voice reply tools on loopback `/mcp`."""
+"""Streamable HTTP MCP server exposing Vii voice reply and screen share tools on loopback `/mcp`."""
 
 from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from assistant.agents.voice_replies import VoiceReplyService
+
+if TYPE_CHECKING:
+    from assistant.services.screen_share import ScreenShareService
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +66,28 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {},
         },
     },
+    {
+        "name": "vii_get_screenshot",
+        "description": (
+            "Capture a live screenshot of the screen the user explicitly shared via Vii. "
+            "Requires the active `access_code` provided by the user from Vii's Share Screen menu. "
+            "Returns an image content block plus screen metadata. Access fails immediately once revoked or rotated."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "access_code": {
+                    "type": "string",
+                    "description": "Active screen-share access code provided by the user.",
+                },
+                "max_width": {
+                    "type": "integer",
+                    "description": "Optional max image width in pixels (320-3840, default 1920).",
+                },
+            },
+            "required": ["access_code"],
+        },
+    },
 ]
 
 
@@ -88,7 +113,11 @@ def _tool_text_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]
 
 
 async def _call_tool(
-    service: VoiceReplyService, name: str, args: dict[str, Any]
+    service: VoiceReplyService,
+    name: str,
+    args: dict[str, Any],
+    *,
+    screen_share: ScreenShareService | None = None,
 ) -> dict[str, Any]:
     if name == "vii_list_sessions":
         return _tool_text_result({"sessions": service.list_sessions()})
@@ -114,11 +143,53 @@ async def _call_tool(
         )
         return _tool_text_result(result)
 
+    if name == "vii_get_screenshot":
+        if screen_share is None:
+            return _tool_text_result(
+                "Screen share service is not available.", is_error=True
+            )
+        access_code = args.get("access_code")
+        if not isinstance(access_code, str) or not access_code.strip():
+            return _tool_text_result(
+                "access_code must be a non-empty string", is_error=True
+            )
+        raw_max_width = args.get("max_width", 1920)
+        if isinstance(raw_max_width, bool) or not isinstance(raw_max_width, int):
+            return _tool_text_result("max_width must be an integer", is_error=True)
+        try:
+            shot = await screen_share.capture_for_mcp(
+                access_code, max_width=raw_max_width
+            )
+        except PermissionError as exc:
+            return _tool_text_result(str(exc), is_error=True)
+        meta = {
+            "screen": shot["screen"],
+            "width": shot["width"],
+            "height": shot["height"],
+            "mime": shot["mime"],
+        }
+        return {
+            "content": [
+                {
+                    "type": "image",
+                    "data": shot["data_b64"],
+                    "mimeType": shot["mime"],
+                },
+                {
+                    "type": "text",
+                    "text": json.dumps(meta),
+                },
+            ]
+        }
+
     raise KeyError(f"Unknown tool: {name}")
 
 
 async def handle_mcp_rpc(
-    body: Any, service: VoiceReplyService
+    body: Any,
+    service: VoiceReplyService,
+    *,
+    screen_share: ScreenShareService | None = None,
 ) -> dict[str, Any] | None:
     """Process one JSON-RPC 2.0 MCP request; returns None for notifications."""
     if not isinstance(body, dict):
@@ -187,7 +258,9 @@ async def handle_mcp_rpc(
                 "Invalid params: expected tool name and arguments object",
             )
         try:
-            result = await _call_tool(service, tool_name, arguments)
+            result = await _call_tool(
+                service, tool_name, arguments, screen_share=screen_share
+            )
             return _jsonrpc_result(req_id, result)
         except KeyError as exc:
             msg = str(exc.args[0] if exc.args else exc)

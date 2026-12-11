@@ -38,7 +38,7 @@ Window {
                 anchors.margins: 10
                 spacing: 10
 
-                // Left panel: shared @assistant-ui/react desktop sessions view
+                // Left pane: shared desktop chat interface
                 WebEngineView {
                     id: sessionsView
                     Layout.fillWidth: true
@@ -62,18 +62,48 @@ Window {
                     }
                 }
 
-                // Right panel: settings
+                // Middle sliver: compact vertical action rail
                 SettingsPanel {
+                    Layout.fillHeight: true
+                    Layout.preferredWidth: 132
+                    Layout.minimumWidth: 120
+                    Layout.maximumWidth: 148
+                    onOpenShareScreen: shareScreenPopup.open()
+                    onOpenDebug: debugPopup.open()
+                }
+
+                // Right pane: reserved Agent Vision panel (empty placeholder for now)
+                Rectangle {
+                    id: agentVisionPlaceholder
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     Layout.preferredWidth: 1
                     Layout.minimumWidth: 0
+                    radius: 4
+                    color: "#111318"
+                    border.color: palette.mid
+                    border.width: 1
+
+                    Label {
+                        anchors.centerIn: parent
+                        text: "Agent Vision"
+                        color: "#555b66"
+                        font.pixelSize: 13
+                    }
                 }
             }
 
-            // Settings modal overlay
+            // Modals / Popups
             SettingsModal {
                 id: settingsModalPopup
+            }
+
+            ShareScreenPopup {
+                id: shareScreenPopup
+            }
+
+            DebugPopup {
+                id: debugPopup
             }
         }
     }
@@ -103,21 +133,9 @@ Window {
     // ── Keyboard handling ───────────────────────────────────────
     Shortcut {
         sequence: "Escape"
-        // Let the settings modal handle Escape (CloseOnEscape) when open
-        enabled: !settingsModalPopup.visible
+        // Let popups handle Escape (CloseOnEscape) when open
+        enabled: !settingsModalPopup.visible && !shareScreenPopup.visible && !debugPopup.visible
         onActivated: appVM.hideTerminal()
-    }
-
-    // Supervised mode shortcuts (redundant with CorrectionWindow + system globals)
-    Shortcut {
-        sequence: "Alt+C"
-        enabled: correctionVM ? correctionVM.visible : false
-        onActivated: correctionVM.submitCorrect()
-    }
-    Shortcut {
-        sequence: "Alt+P"
-        enabled: correctionVM ? correctionVM.visible : false
-        onActivated: correctionVM.submitPass()
     }
 
     // ── React to view state visibility changes ──────────────────

@@ -107,7 +107,9 @@ async def mcp_post(request: Request) -> Response:
             },
             status_code=503,
         )
-    result = await handle_mcp_rpc(body, vii.voice_replies)
+    result = await handle_mcp_rpc(
+        body, vii.voice_replies, screen_share=vii._screen_share
+    )
     if result is None:
         return Response(status_code=202)
     return JSONResponse(result)
@@ -385,6 +387,9 @@ async def agent_rpc_ws(websocket: WebSocket) -> None:
     async def send_event(event: str, params: dict[str, Any]) -> None:
         await send_json_safe({"event": event, "params": params})
 
+    if vii._screen_share is not None:
+        vii._screen_share.register_desktop_sender(conn_id, send_event)
+
     async def handle_one(payload: Any) -> None:
         method = payload.get("method") if isinstance(payload, dict) else None
         if isinstance(method, str) and method.startswith("dictation."):
@@ -460,6 +465,8 @@ async def agent_rpc_ws(websocket: WebSocket) -> None:
             vii.phone_dictation.on_connection_closed(conn_id)
         if vii._voice_replies is not None:
             vii.voice_replies.on_connection_closed(conn_id)
+        if vii._screen_share is not None:
+            vii._screen_share.unregister_desktop_sender(conn_id)
 
 
 @router.websocket("/ws/call-audio")

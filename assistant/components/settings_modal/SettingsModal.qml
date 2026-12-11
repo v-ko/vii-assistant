@@ -57,7 +57,7 @@ Popup {
                 anchors.margins: 8
                 anchors.topMargin: 16
                 boundsBehavior: Flickable.StopAtBounds
-                model: ["Transcription", "Phone", "Server"]
+                model: ["General", "Models", "Transcription", "Phone", "Server"]
                 currentIndex: 0
 
                 delegate: ItemDelegate {
@@ -75,6 +75,138 @@ Popup {
             Layout.fillHeight: true
             Layout.margins: 20
             currentIndex: sectionList.currentIndex
+
+            // ── General section ──
+            ColumnLayout {
+                spacing: 16
+
+                Label {
+                    text: "General"
+                    font.pixelSize: 18
+                    font.bold: true
+                    color: palette.text
+                }
+
+                Label {
+                    text: "Application configuration and local session storage."
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                    color: palette.text
+                }
+
+                RowLayout {
+                    spacing: 10
+
+                    Button {
+                        text: "Open sessions folder"
+                        onClicked: appVM.openSessionsFolder()
+                    }
+
+                    Button {
+                        text: "Open app config"
+                        onClicked: appVM.openAppConfig()
+                    }
+                }
+
+                Item { Layout.fillHeight: true }
+            }
+
+            // ── Models section ──
+            ColumnLayout {
+                spacing: 16
+
+                Label {
+                    text: "Models"
+                    font.pixelSize: 18
+                    font.bold: true
+                    color: palette.text
+                }
+
+                Label {
+                    text: "Select and load the active inference model on the configured server."
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                    color: palette.text
+                }
+
+                Label {
+                    property bool connected: inferenceStatusVS ? inferenceStatusVS.connected : false
+                    text: connected
+                          ? "Server " + appVM.serverHost + " Connected"
+                          : "Server " + appVM.serverHost + " Disconnected"
+                    color: connected ? "#4CAF50" : "#f44336"
+                    font.bold: true
+                }
+
+                Label {
+                    text: {
+                        if (!inferenceStatusVS) return "Model: unknown"
+                        let state = inferenceStatusVS.model_state
+                        let key = inferenceStatusVS.model_key
+                        if (state === "loaded" && key) return "Model: " + key
+                        if (state === "loading") return "Model: loading..."
+                        if (state === "unloaded") return "Model: unloaded"
+                        return "Model: unknown"
+                    }
+                    color: {
+                        if (!inferenceStatusVS) return "#888"
+                        let state = inferenceStatusVS.model_state
+                        if (state === "loaded") return "#4CAF50"
+                        if (state === "loading") return "#FFA726"
+                        return "#888"
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    ComboBox {
+                        id: settingsModelCombo
+                        Layout.fillWidth: true
+                        model: ListModel { id: settingsModelList }
+                        textRole: "displayName"
+                        valueRole: "key"
+
+                        function syncSelectedModel() {
+                            if (!settingsState) return
+                            for (let j = 0; j < settingsModelList.count; j++) {
+                                if (settingsModelList.get(j).key === settingsState.selected_model) {
+                                    settingsModelCombo.currentIndex = j
+                                    return
+                                }
+                            }
+                        }
+
+                        Component.onCompleted: {
+                            let models = appVM.getAvailableModels()
+                            settingsModelList.clear()
+                            for (let i = 0; i < models.length; i++) {
+                                settingsModelList.append(models[i])
+                            }
+                            syncSelectedModel()
+                        }
+
+                        Connections {
+                            target: settingsState
+                            function onSelected_model_changed() {
+                                settingsModelCombo.syncSelectedModel()
+                            }
+                        }
+                    }
+
+                    Button {
+                        text: "Load model"
+                        enabled: settingsModelList.count > 0 && settingsModelCombo.currentIndex >= 0
+                        onClicked: {
+                            let item = settingsModelList.get(settingsModelCombo.currentIndex)
+                            if (item) appVM.setModel(item.key)
+                        }
+                    }
+                }
+
+                Item { Layout.fillHeight: true }
+            }
 
             // ── Transcription section ──
             ColumnLayout {
