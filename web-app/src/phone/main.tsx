@@ -75,7 +75,14 @@ import {
   type PhoneSessionHandle,
   startPhone,
 } from "./session";
-import { type AgentSessionVS, PhoneAppViewState } from "./viewState";
+import {
+  type AgentSessionVS,
+  DEFAULT_VOICE_SPEED,
+  MAX_VOICE_SPEED,
+  MIN_VOICE_SPEED,
+  PhoneAppViewState,
+  VOICE_SPEED_STEP,
+} from "./viewState";
 import { VoicePlaybackController, WebAudioPlayer } from "./voicePlayback";
 
 const appState = new PhoneAppViewState(hasNativeVoice(), Boolean(loadPairing()));
@@ -233,50 +240,85 @@ const SettingsView = observer(function SettingsView({
         </div>
       </section>
 
-      {hasNativeVoice() && (
-        <section className="card">
-          <div className="workspace-title" style={{ marginTop: 0 }}>
-            Voice &amp; audio
-          </div>
-          <div className="row between" style={{ marginBottom: 10 }}>
-            <span className="muted">Speech-to-text</span>
-            <div className="row">
-              <button
-                className={`chip ${state.sttMode === "desktop" ? "chosen" : ""}`}
-                onClick={() => phoneActions.setSttMode(state, "desktop")}
-              >
-                Desktop (Parakeet)
-              </button>
-              <button
-                className={`chip ${state.sttMode === "local" ? "chosen" : ""}`}
-                onClick={() => phoneActions.setSttMode(state, "local")}
-              >
-                On-device
-              </button>
-            </div>
-          </div>
-          <div className="row between">
-            <span className="muted">Music while speaking</span>
-            <div className="row">
-              {(
-                [
-                  ["pause", "Pause"],
-                  ["duck", "Duck"],
-                  ["off", "Off"],
-                ] as [MusicMode, string][]
-              ).map(([mode, label]) => (
+      <section className="card">
+        <div className="workspace-title" style={{ marginTop: 0 }}>
+          Voice &amp; audio
+        </div>
+        <div className="speed-control" style={{ marginBottom: hasNativeVoice() ? 12 : 0 }}>
+          <div className="row between" style={{ marginBottom: 6 }}>
+            <span className="muted">Voice speed</span>
+            <div className="row" style={{ gap: 6 }}>
+              <strong style={{ fontSize: 14, fontVariantNumeric: "tabular-nums" }}>
+                {state.voiceSpeed.toFixed(2).replace(/\.00$/, ".0")}×
+              </strong>
+              {state.voiceSpeed !== DEFAULT_VOICE_SPEED && (
                 <button
-                  key={mode}
-                  className={`chip ${state.musicMode === mode ? "chosen" : ""}`}
-                  onClick={() => phoneActions.setMusicMode(state, mode)}
+                  className="chip"
+                  onClick={() => phoneActions.setVoiceSpeed(state, DEFAULT_VOICE_SPEED)}
                 >
-                  {label}
+                  Reset
                 </button>
-              ))}
+              )}
             </div>
           </div>
-        </section>
-      )}
+          <input
+            type="range"
+            className="speed-slider"
+            aria-label="Voice speed"
+            min={MIN_VOICE_SPEED}
+            max={MAX_VOICE_SPEED}
+            step={VOICE_SPEED_STEP}
+            value={state.voiceSpeed}
+            onChange={(e) => phoneActions.setVoiceSpeed(state, Number(e.target.value))}
+          />
+          <div className="row between muted" style={{ fontSize: 11, marginTop: 2 }}>
+            <span>{MIN_VOICE_SPEED}×</span>
+            <span>1.0×</span>
+            <span>{MAX_VOICE_SPEED.toFixed(1)}×</span>
+          </div>
+        </div>
+        {hasNativeVoice() && (
+          <>
+            <div className="row between" style={{ marginBottom: 10 }}>
+              <span className="muted">Speech-to-text</span>
+              <div className="row">
+                <button
+                  className={`chip ${state.sttMode === "desktop" ? "chosen" : ""}`}
+                  onClick={() => phoneActions.setSttMode(state, "desktop")}
+                >
+                  Desktop (Parakeet)
+                </button>
+                <button
+                  className={`chip ${state.sttMode === "local" ? "chosen" : ""}`}
+                  onClick={() => phoneActions.setSttMode(state, "local")}
+                >
+                  On-device
+                </button>
+              </div>
+            </div>
+            <div className="row between">
+              <span className="muted">Music while speaking</span>
+              <div className="row">
+                {(
+                  [
+                    ["pause", "Pause"],
+                    ["duck", "Duck"],
+                    ["off", "Off"],
+                  ] as [MusicMode, string][]
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    className={`chip ${state.musicMode === mode ? "chosen" : ""}`}
+                    onClick={() => phoneActions.setMusicMode(state, mode)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </>
+        )}
+      </section>
 
       {hasNativePush() && (
         <section className="card">
@@ -1434,6 +1476,10 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
   const playback = playbackRef.current;
 
   useEffect(() => {
+    playback.setPlaybackRate(state.voiceSpeed);
+  }, [playback, state.voiceSpeed]);
+
+  useEffect(() => {
     const unlock = () => playback.unlock();
     window.addEventListener("pointerdown", unlock, { passive: true });
     window.addEventListener("keydown", unlock, { passive: true });
@@ -1753,9 +1799,10 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
     return () => window.clearTimeout(timer);
   }, [pendingPlayReply, pendingPushReply, fileStore, focusedSessionId, state, state.synced, playback]);
 
-  // Auto-play newly arrived unplayed voice replies for the active foreground session.
+  // Auto-play newly arrived unplayed voice replies for the active foreground session
+  // and forward newly streamed chunks to an active playback session.
   const voiceRepliesSignature = Array.from(state.voiceRepliesById.values())
-    .map((r) => `${r.id}:${r.status}:${r.played ? 1 : 0}`)
+    .map((r) => `${r.id}:${r.status}:${r.played ? 1 : 0}:${r.chunks.length}`)
     .join("|");
   useEffect(() => {
     if (!focusedSessionId || !canPlayLiveAudio) return;

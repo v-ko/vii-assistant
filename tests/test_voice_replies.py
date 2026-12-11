@@ -16,6 +16,7 @@ from assistant.actions.agents import sync_sessions
 from assistant.agents.backend import SessionInfo
 from assistant.agents.service import AgentSessionService
 from assistant.agents.voice_replies import (
+    SynthesizedChunk,
     SynthesizedSpeech,
     VoiceReplyService,
     WordTiming,
@@ -447,3 +448,92 @@ async def test_mcp_rpc_and_http_security(
         json={"jsonrpc": "2.0", "id": 13, "method": "ping"},
     )
     assert bad_hdr.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_streaming_voice_reply_publishes_chunks_live_and_evicts_chunk_blobs(
+    tmp_path: Path,
+) -> None:
+    observed_states: list[tuple[str, int]] = []
+
+    class _StreamingSynth:
+        async def synthesize(
+            self, text: str, *, voice: str | None = None
+        ) -> SynthesizedSpeech:
+            del text, voice
+            raise AssertionError("Should use synthesize_stream when available")
+
+        async def synthesize_stream(self, text: str, *, voice: str | None = None):
+            del text, voice
+            for idx, (word, seed) in enumerate(
+                [("Hello", b"\x01\x00"), ("world", b"\x02\x00")]
+            ):
+                pcm = seed * 2400  # 100ms at 24kHz
+                yield SynthesizedChunk(
+                    index=idx,
+                    pcm16=pcm,
+                    audio_bytes=pcm16_to_wav(pcm, sample_rate=24000),
+                    mime="audio/wav",
+                    sample_rate=24000,
+                    duration_ms=100,
+                    offset_ms=idx * 100,
+                    words=[
+                        WordTiming(
+                            word=word,
+                            start_ms=idx * 100,
+                            end_ms=idx * 100 + 90,
+                        )
+                    ],
+                )
+
+    service, _backend, blobs, voice_service = _make_stack(
+        tmp_path, synth=_StreamingSynth(), max_cached_replies=1  # type: ignore[arg-type]
+    )
+    voice_service.set_phone_focus("conn-1", "t3:thread-a", foreground=True)
+
+    def _on_delta(delta, _origin=None):
+        for ch in delta.changes():
+            ent = service.store.find_one(id=ch.entity_id)
+            if isinstance(ent, VoiceReply):
+                chunks = json.loads(ent.chunks_json)
+                observed_states.append((ent.status, len(chunks)))
+
+    service.store.add_on_changes_callback(_on_delta)
+
+    # 1. Streaming reply publishes incremental `streaming` deltas before finalizing as `ready`
+    res = await voice_service.create_voice_reply(
+        session_id="t3:thread-a",
+        summary="Streaming check.",
+        speech="Hello world.",
+    )
+    assert res["cached_audio"] is True
+    assert res["duration_ms"] == 200
+    assert observed_states == [("streaming", 1), ("streaming", 2), ("ready", 2)]
+
+    reply = service.store.find_one(id=res["reply_id"])
+    assert isinstance(reply, VoiceReply)
+    chunk_paths = [c["audio_path"] for c in json.loads(reply.chunks_json)]
+    combined_path = reply.audio_path
+    assert len(chunk_paths) == 2
+    assert combined_path not in chunk_paths
+    for p in [*chunk_paths, combined_path]:
+        assert blobs.get_path(p) is not None
+
+    # 2. Evicting the reply removes both the combined WAV and per-chunk blobs
+    res2 = await voice_service.create_voice_reply(
+        session_id="t3:thread-b",
+        summary="Second reply.",
+        speech="Next message.",
+    )
+    assert res2["reply_id"] != res["reply_id"]
+    assert service.store.find_one(id=res["reply_id"]) is None
+    # Same chunk bytes are referenced by res2, so verify eviction removes blobs when unreferenced
+    # by creating a non-overlapping single-shot reply with max_cached_replies=1
+    voice_service._synthesizer = _FakeSynthesizer()
+    await voice_service.create_voice_reply(
+        session_id="t3:thread-a",
+        summary="Third reply.",
+        speech="Unique third reply text.",
+    )
+    for p in [*chunk_paths, combined_path]:
+        assert blobs.get_path(p) is None

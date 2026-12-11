@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import threading
+from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,8 +31,9 @@ KOKORO_DEFAULT_MODEL_FILE = "onnx/model.onnx"
 KOKORO_DEFAULT_CACHE_DIR = (
     Path.home() / ".cache" / "vii-assistant" / "models" / "kokoro-82m-v1.0-onnx"
 )
-DEFAULT_VOICE = "af_heart"
+DEFAULT_VOICE = "alba"
 DEFAULT_LANG_CODE = "a"
+DEFAULT_TTS_BACKEND = "pocket"
 MAX_TTS_CHARS = 4000
 MAX_PENDING_TTS_JOBS = 4
 MAX_PHONEME_TOKENS = 450  # Kokoro hard ceiling is 510 phoneme tokens per pass
@@ -47,9 +49,9 @@ ESPEAK_LANG_MAP: dict[str, str] = {
     "z": "cmn",
 }
 VALID_LANG_CODES = frozenset(ESPEAK_LANG_MAP.keys())
-# Strictly allow only catalog-style voice IDs (e.g. `af_heart`, `bm_george`)
+# Strictly allow only safe catalog-style voice IDs (e.g. `alba`, `af_heart`, `bm_george`)
 # so user input can never escape the voices directory or fetch arbitrary paths.
-VOICE_ID_RE = re.compile(r"^[a-z]{2}_[a-z0-9_]{1,40}$")
+VOICE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 
 # Misaki's exact espeak-ng IPA -> Kokoro phoneme symbol substitutions.
 _EN_ESPEAK_TO_KOKORO: tuple[tuple[str, str], ...] = tuple(
@@ -114,6 +116,17 @@ class TtsWordTiming:
     word: str
     start_ms: int
     end_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class TtsChunk:
+    index: int
+    text: str
+    pcm16: bytes
+    sample_rate: int
+    duration_ms: int
+    offset_ms: int
+    words: list[TtsWordTiming]
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,23 +428,22 @@ class KokoroOnnxTtsBackend:
             return np.zeros(0, dtype=np.float32)
         return np.concatenate(audio_parts) if len(audio_parts) > 1 else audio_parts[0]
 
-    def synthesize(
+    def synthesize_stream(
         self,
         text: str,
         *,
-        voice: str = DEFAULT_VOICE,
+        voice: str = "af_heart",
         speed: float = 1.0,
         lang_code: str = DEFAULT_LANG_CODE,
-    ) -> TtsResult:
+    ) -> Iterator[TtsChunk]:
         with self._lock:
             session, vocab = self._ensure_loaded()
-            voice_table = self._load_voice(voice)
+            voice_id = voice if "_" in voice else "af_heart"
+            voice_table = self._load_voice(voice_id)
             chunks = split_text_chunks(text)
 
-            pcm_parts: list[bytes] = []
-            words: list[TtsWordTiming] = []
             total_samples = 0
-
+            chunk_index = 0
             for chunk_text in chunks:
                 phonemes = phonemize_for_kokoro(
                     chunk_text,
@@ -448,30 +460,58 @@ class KokoroOnnxTtsBackend:
                 chunk_dur_ms = int(
                     round((int(samples.size) / float(KOKORO_SAMPLE_RATE)) * 1000)
                 )
-                words.extend(
-                    estimate_chunk_word_timings(
-                        chunk_text, offset_ms=offset_ms, duration_ms=chunk_dur_ms
-                    )
+                words = estimate_chunk_word_timings(
+                    chunk_text, offset_ms=offset_ms, duration_ms=chunk_dur_ms
                 )
-
                 clipped = np.clip(samples, -1.0, 1.0)
-                pcm_parts.append((clipped * 32767.0).astype("<i2").tobytes())
+                pcm16 = (clipped * 32767.0).astype("<i2").tobytes()
                 total_samples += int(samples.size)
+                yield TtsChunk(
+                    index=chunk_index,
+                    text=chunk_text,
+                    pcm16=pcm16,
+                    sample_rate=KOKORO_SAMPLE_RATE,
+                    duration_ms=chunk_dur_ms,
+                    offset_ms=offset_ms,
+                    words=words,
+                )
+                chunk_index += 1
 
-            duration_ms = (
-                int(round((total_samples / float(KOKORO_SAMPLE_RATE)) * 1000))
-                if total_samples
-                else 0
-            )
-            return TtsResult(
-                pcm16=b"".join(pcm_parts),
-                sample_rate=KOKORO_SAMPLE_RATE,
-                duration_ms=duration_ms,
-                words=words,
-            )
+    def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str = "af_heart",
+        speed: float = 1.0,
+        lang_code: str = DEFAULT_LANG_CODE,
+    ) -> TtsResult:
+        pcm_parts: list[bytes] = []
+        words: list[TtsWordTiming] = []
+        duration_ms = 0
+        for chunk in self.synthesize_stream(
+            text, voice=voice, speed=speed, lang_code=lang_code
+        ):
+            pcm_parts.append(chunk.pcm16)
+            words.extend(chunk.words)
+            duration_ms = chunk.offset_ms + chunk.duration_ms
+        return TtsResult(
+            pcm16=b"".join(pcm_parts),
+            sample_rate=KOKORO_SAMPLE_RATE,
+            duration_ms=duration_ms,
+            words=words,
+        )
 
 
 KokoroTtsBackend = KokoroOnnxTtsBackend
+
+
+def _create_default_tts_backend() -> TtsBackend:
+    choice = (os.environ.get("VII_TTS_BACKEND") or DEFAULT_TTS_BACKEND).strip().lower()
+    if choice == "kokoro":
+        return KokoroOnnxTtsBackend()
+    from assistant.inference.pocket_tts import PocketTtsOnnxBackend
+
+    return PocketTtsOnnxBackend()
 
 
 class TtsService:
@@ -483,10 +523,8 @@ class TtsService:
         *,
         max_pending: int = MAX_PENDING_TTS_JOBS,
     ) -> None:
-        self._backend: TtsBackend = backend or KokoroTtsBackend()
-        self._executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="kokoro-tts"
-        )
+        self._backend: TtsBackend = backend or _create_default_tts_backend()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vii-tts")
         self._max_pending = max(1, int(max_pending))
         self._pending = 0
         self._pending_lock = threading.Lock()
@@ -511,7 +549,7 @@ class TtsService:
         clean_voice = voice.strip() or DEFAULT_VOICE
         if not VOICE_ID_RE.match(clean_voice):
             raise ValueError(
-                f"Invalid voice ID {clean_voice!r}; expected a catalog ID like 'af_heart'"
+                f"Invalid voice ID {clean_voice!r}; expected a catalog ID like 'alba' or 'af_heart'"
             )
         clean_lang = lang_code.strip() or DEFAULT_LANG_CODE
         if clean_lang not in VALID_LANG_CODES:
@@ -564,3 +602,83 @@ class TtsService:
         finally:
             with self._pending_lock:
                 self._pending -= 1
+
+    def _iter_backend_chunks(
+        self,
+        text: str,
+        *,
+        voice: str,
+        speed: float,
+        lang_code: str,
+    ) -> Iterator[TtsChunk]:
+        stream_fn = getattr(self._backend, "synthesize_stream", None)
+        if callable(stream_fn):
+            yield from stream_fn(text, voice=voice, speed=speed, lang_code=lang_code)
+            return
+        res = self._backend.synthesize(
+            text, voice=voice, speed=speed, lang_code=lang_code
+        )
+        if res.pcm16:
+            yield TtsChunk(
+                index=0,
+                text=text,
+                pcm16=res.pcm16,
+                sample_rate=res.sample_rate,
+                duration_ms=res.duration_ms,
+                offset_ms=0,
+                words=res.words,
+            )
+
+    async def synthesize_stream_async(
+        self,
+        text: str,
+        *,
+        voice: str = DEFAULT_VOICE,
+        speed: float = 1.0,
+        lang_code: str = DEFAULT_LANG_CODE,
+    ) -> AsyncIterator[TtsChunk]:
+        """Validate params, claim a queue slot, and yield `TtsChunk`s as they finish."""
+        clean_text, clean_voice, clean_speed, clean_lang = self.validate_params(
+            text, voice=voice, speed=speed, lang_code=lang_code
+        )
+        with self._pending_lock:
+            if self._pending >= self._max_pending:
+                raise TtsBusyError("TTS synthesis queue is full; retry shortly")
+            self._pending += 1
+
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        cancel_event = threading.Event()
+
+        def _worker() -> None:
+            try:
+                for chunk in self._iter_backend_chunks(
+                    clean_text,
+                    voice=clean_voice,
+                    speed=clean_speed,
+                    lang_code=clean_lang,
+                ):
+                    if cancel_event.is_set():
+                        break
+                    loop.call_soon_threadsafe(q.put_nowait, ("chunk", chunk))
+                loop.call_soon_threadsafe(q.put_nowait, ("done", None))
+            except BaseException as exc:  # noqa: BLE001
+                loop.call_soon_threadsafe(q.put_nowait, ("error", exc))
+
+        fut = loop.run_in_executor(self._executor, _worker)
+        try:
+            while True:
+                kind, payload = await q.get()
+                if kind == "chunk":
+                    yield payload
+                elif kind == "error":
+                    raise payload
+                else:
+                    break
+        finally:
+            cancel_event.set()
+            try:
+                await fut
+            finally:
+                with self._pending_lock:
+                    self._pending -= 1

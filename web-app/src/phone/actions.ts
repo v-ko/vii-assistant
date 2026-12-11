@@ -3,6 +3,7 @@ import type { SignalingStatus } from "sivkit/peers/xmppSignaling";
 import { action } from "sivkit/registries/Action";
 import type { AudioDevices, MusicMode } from "./native";
 import {
+  clampVoiceSpeed,
   joinDraftText,
   type LightboxImage,
   type PhoneAppViewState,
@@ -239,6 +240,13 @@ class PhoneActions {
   setAutoSpeak(state: PhoneAppViewState, enabled: boolean): void {
     state.autoSpeak = enabled;
     localStorage.setItem("autoSpeak", String(enabled));
+  }
+
+  @action
+  setVoiceSpeed(state: PhoneAppViewState, speed: number): void {
+    const next = clampVoiceSpeed(speed);
+    state.voiceSpeed = next;
+    localStorage.setItem("voiceSpeed", String(next));
   }
 
   @action

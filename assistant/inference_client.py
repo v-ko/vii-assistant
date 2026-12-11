@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
+from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Callable
 
 import httpx
@@ -258,11 +260,15 @@ class InferenceServerClient:
     def tts_url(self) -> str:
         return f"{self.base_url}/tts"
 
+    @property
+    def tts_stream_url(self) -> str:
+        return f"{self.base_url}/tts/stream"
+
     async def synthesize_speech(
         self,
         text: str,
         *,
-        voice: str = "af_heart",
+        voice: str = "alba",
         speed: float = 1.0,
         lang_code: str = "a",
         timeout: float = 60.0,
@@ -287,3 +293,60 @@ class InferenceServerClient:
             error_msg = data.get("error_message", "Unknown TTS server error")
             raise RuntimeError(f"TTS server error: {error_msg}")
         return data
+
+    async def synthesize_speech_stream(
+        self,
+        text: str,
+        *,
+        voice: str = "alba",
+        speed: float = 1.0,
+        lang_code: str = "a",
+        timeout: float = 120.0,
+        client: httpx.AsyncClient | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """POST to /tts/stream and yield NDJSON chunk dicts as they arrive."""
+        payload = {
+            "text": text,
+            "voice": voice,
+            "speed": speed,
+            "lang_code": lang_code,
+        }
+
+        async def _read_stream(
+            http_client: httpx.AsyncClient,
+        ) -> AsyncIterator[dict[str, Any]]:
+            async with http_client.stream(
+                "POST", self.tts_stream_url, json=payload, timeout=timeout
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = await resp.aread()
+                    try:
+                        err = json.loads(body.decode("utf-8"))
+                        msg = err.get("error_message") or resp.reason_phrase
+                    except Exception:  # noqa: BLE001
+                        msg = (
+                            body.decode("utf-8", errors="replace") or resp.reason_phrase
+                        )
+                    raise RuntimeError(f"TTS stream error ({resp.status_code}): {msg}")
+                async for line in resp.aiter_lines():
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    event = json.loads(stripped)
+                    ev_type = event.get("type")
+                    if ev_type == "error":
+                        raise RuntimeError(
+                            f"TTS stream error: {event.get('error_message', 'Unknown error')}"
+                        )
+                    if ev_type == "chunk":
+                        yield event
+                    elif ev_type == "done":
+                        break
+
+        if client is not None:
+            async for chunk in _read_stream(client):
+                yield chunk
+        else:
+            async with httpx.AsyncClient(timeout=timeout) as c:
+                async for chunk in _read_stream(c):
+                    yield chunk

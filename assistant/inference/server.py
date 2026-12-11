@@ -20,7 +20,7 @@ os.environ.setdefault("LOGLEVEL", "INFO")
 import logging
 
 from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from sivkit.libs.model import load_from_dict
 from sivkit.loop import AsyncioMainLoop, set_main_loop
@@ -332,7 +332,7 @@ class TtsRequest(BaseModel):
 
 @app.post("/tts")
 async def synthesize_tts(body: TtsRequest) -> Response:
-    """Synthesize speech with Kokoro-82M and return base64 int16 PCM + word timings."""
+    """Synthesize speech and return base64 int16 PCM + word timings."""
     import base64
 
     from assistant.inference.tts_service import TtsBusyError
@@ -371,6 +371,99 @@ async def synthesize_tts(body: TtsRequest) -> Response:
             ],
         }
     )
+
+
+@app.post("/tts/stream")
+async def synthesize_tts_stream(body: TtsRequest) -> Response:
+    """Stream synthesized speech chunks as NDJSON (`application/x-ndjson`)."""
+    import base64
+    import json
+
+    from assistant.inference.tts_service import TtsBusyError
+
+    svc: TtsService = app.state.tts_service
+    try:
+        svc.validate_params(
+            body.text,
+            voice=body.voice,
+            speed=body.speed,
+            lang_code=body.lang_code,
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=400
+        )
+
+    # Start the async generator before returning StreamingResponse so a full
+    # synthesis queue fails cleanly with HTTP 503 instead of mid-stream.
+    stream_iter = svc.synthesize_stream_async(
+        body.text,
+        voice=body.voice,
+        speed=body.speed,
+        lang_code=body.lang_code,
+    )
+    try:
+        first_chunk = await anext(stream_iter, None)
+    except ValueError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=400
+        )
+    except TtsBusyError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=503
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.error("TTS stream failed before first chunk: %s", exc, exc_info=True)
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=500
+        )
+
+    def _chunk_line(chunk: Any) -> bytes:
+        payload = {
+            "type": "chunk",
+            "index": chunk.index,
+            "text": chunk.text,
+            "audio_pcm16_b64": base64.b64encode(chunk.pcm16).decode("ascii"),
+            "sample_rate": chunk.sample_rate,
+            "duration_ms": chunk.duration_ms,
+            "offset_ms": chunk.offset_ms,
+            "words": [
+                {"word": w.word, "start_ms": w.start_ms, "end_ms": w.end_ms}
+                for w in chunk.words
+            ],
+        }
+        return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+
+    async def _ndjson_body():
+        total_duration_ms = 0
+        sample_rate = 24000
+        chunk_count = 0
+        try:
+            if first_chunk is not None:
+                total_duration_ms = first_chunk.offset_ms + first_chunk.duration_ms
+                sample_rate = first_chunk.sample_rate
+                chunk_count += 1
+                yield _chunk_line(first_chunk)
+            async for chunk in stream_iter:
+                total_duration_ms = chunk.offset_ms + chunk.duration_ms
+                sample_rate = chunk.sample_rate
+                chunk_count += 1
+                yield _chunk_line(chunk)
+            done = {
+                "type": "done",
+                "sample_rate": sample_rate,
+                "duration_ms": total_duration_ms,
+                "chunk_count": chunk_count,
+            }
+            yield (json.dumps(done, separators=(",", ":")) + "\n").encode("utf-8")
+        except Exception as exc:  # noqa: BLE001
+            log.error("TTS stream failed mid-stream: %s", exc, exc_info=True)
+            err = {"type": "error", "error_message": str(exc)}
+            yield (json.dumps(err, separators=(",", ":")) + "\n").encode("utf-8")
+        finally:
+            await stream_iter.aclose()
+
+    return StreamingResponse(_ndjson_body(), media_type="application/x-ndjson")
 
 
 @app.websocket("/ws/context")

@@ -30,9 +30,26 @@ export function joinDraftText(base: string, addition: string): string {
   return /\s$/.test(base) ? `${base}${trimmedAddition}` : `${base} ${trimmedAddition}`;
 }
 
+export const MIN_VOICE_SPEED = 0.75;
+export const MAX_VOICE_SPEED = 2.0;
+export const DEFAULT_VOICE_SPEED = 1.0;
+export const VOICE_SPEED_STEP = 0.05;
+
+export function clampVoiceSpeed(raw: number): number {
+  if (!Number.isFinite(raw)) return DEFAULT_VOICE_SPEED;
+  const stepped = Math.round(raw / VOICE_SPEED_STEP) * VOICE_SPEED_STEP;
+  return Math.min(MAX_VOICE_SPEED, Math.max(MIN_VOICE_SPEED, Math.round(stepped * 100) / 100));
+}
+
 function loadMusicMode(): MusicMode {
   const raw = localStorage.getItem("musicMode");
   return raw === "pause" || raw === "duck" || raw === "off" ? raw : "duck";
+}
+
+function loadVoiceSpeed(): number {
+  const raw = localStorage.getItem("voiceSpeed");
+  if (!raw) return DEFAULT_VOICE_SPEED;
+  return clampVoiceSpeed(Number(raw));
 }
 
 export class PhoneAppViewState {
@@ -70,6 +87,7 @@ export class PhoneAppViewState {
   voiceError = "";
   interruptedTail = "";
   autoSpeak: boolean;
+  voiceSpeed: number;
   sttMode: SttMode;
   musicMode: MusicMode;
   audioDevices: AudioDevices | null = null;
@@ -78,6 +96,7 @@ export class PhoneAppViewState {
     this.paired = paired;
     this.showSettings = !this.paired;
     this.autoSpeak = localStorage.getItem("autoSpeak") !== "false";
+    this.voiceSpeed = loadVoiceSpeed();
     this.sttMode =
       hasNativeVoice && localStorage.getItem("sttMode") === "local" ? "local" : "desktop";
     this.musicMode = loadMusicMode();
@@ -111,6 +130,7 @@ export class PhoneAppViewState {
       voiceError: observable,
       interruptedTail: observable,
       autoSpeak: observable,
+      voiceSpeed: observable,
       sttMode: observable,
       musicMode: observable,
       audioDevices: observable,

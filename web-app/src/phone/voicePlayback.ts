@@ -1,6 +1,7 @@
-// App-level voice reply playback controller with Web Audio WAV playback,
-// word-level interruption tracking, subtle reply chimes, and clean session switching.
-import type { VoiceWordTiming } from "../shared/entities";
+// App-level voice reply playback controller with pitch-preserving HTMLAudio playback,
+// incremental chunk streaming, word-level interruption tracking, subtle reply chimes,
+// and clean session switching.
+import type { VoiceAudioChunk, VoiceWordTiming } from "../shared/entities";
 
 export interface VoiceReplyLike {
   id: string;
@@ -10,6 +11,7 @@ export interface VoiceReplyLike {
   audio_path: string;
   duration_ms: number;
   wordTimings: VoiceWordTiming[];
+  chunks?: VoiceAudioChunk[];
   status: string;
   played: boolean;
   created_at: string;
@@ -30,6 +32,7 @@ export interface InterruptionReport {
 
 export interface AudioPlayer {
   playWav(audioBytes: ArrayBuffer, onEnded: () => void): Promise<void>;
+  setPlaybackRate?(rate: number): void;
   stop(): number;
   currentPositionMs(): number;
   playClick(kind: "reply" | "other"): void;
@@ -38,6 +41,11 @@ export interface AudioPlayer {
 }
 
 const HEARD_TAIL_WORDS = 8;
+
+export function clampPlaybackRate(rate: number): number {
+  if (!Number.isFinite(rate)) return 1.0;
+  return Math.min(2.0, Math.max(0.5, Math.round(rate * 100) / 100));
+}
 
 /** Compute the heard tail snippet and character offset for an interruption at `positionMs`. */
 export function computeHeardPosition(
@@ -93,10 +101,29 @@ export function computeHeardPosition(
   return { heardTail: "", heardCharOffset: 0 };
 }
 
-/** Browser / Android WebView audio player using Web Audio API. */
+function applyPreservesPitch(audio: HTMLAudioElement): void {
+  const el = audio as HTMLAudioElement & {
+    preservesPitch?: boolean;
+    webkitPreservesPitch?: boolean;
+    mozPreservesPitch?: boolean;
+  };
+  el.preservesPitch = true;
+  el.webkitPreservesPitch = true;
+  el.mozPreservesPitch = true;
+}
+
+/**
+ * Browser / Android WebView audio player.
+ * Uses a single reusable `HTMLAudioElement` with `preservesPitch = true` so the
+ * voice speed slider adjusts cadence without chipmunk pitch distortion and
+ * `currentTime` stays aligned with source-audio word timings.
+ */
 export class WebAudioPlayer implements AudioPlayer {
   private ctx: AudioContext | null = null;
   private source: AudioBufferSourceNode | null = null;
+  private audioEl: HTMLAudioElement | null = null;
+  private activeObjectUrl: string | null = null;
+  private playbackRate = 1.0;
   private startedAtSec = 0;
   private active = false;
   private generation = 0;
@@ -117,14 +144,83 @@ export class WebAudioPlayer implements AudioPlayer {
     return this.ctx;
   }
 
+  private ensureAudioElement(): HTMLAudioElement | null {
+    if (this.disposed || typeof Audio === "undefined") return null;
+    if (!this.audioEl) {
+      this.audioEl = new Audio();
+      this.audioEl.preload = "auto";
+      applyPreservesPitch(this.audioEl);
+      this.audioEl.playbackRate = this.playbackRate;
+    }
+    return this.audioEl;
+  }
+
+  private revokeObjectUrl(): void {
+    if (this.activeObjectUrl) {
+      URL.revokeObjectURL(this.activeObjectUrl);
+      this.activeObjectUrl = null;
+    }
+  }
+
+  setPlaybackRate(rate: number): void {
+    this.playbackRate = clampPlaybackRate(rate);
+    if (this.audioEl) {
+      applyPreservesPitch(this.audioEl);
+      this.audioEl.playbackRate = this.playbackRate;
+    }
+    if (this.source) {
+      this.source.playbackRate.value = this.playbackRate;
+    }
+  }
+
   unlock(): void {
     this.ensureContext();
+    this.ensureAudioElement();
   }
 
   async playWav(audioBytes: ArrayBuffer, onEnded: () => void): Promise<void> {
+    const audio = this.ensureAudioElement();
+    if (audio && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      this.stop();
+      const gen = ++this.generation;
+      const blob = new Blob([audioBytes], { type: "audio/wav" });
+      const url = URL.createObjectURL(blob);
+      this.activeObjectUrl = url;
+      applyPreservesPitch(audio);
+      audio.src = url;
+      audio.currentTime = 0;
+      audio.playbackRate = this.playbackRate;
+      this.active = true;
+      audio.onended = () => {
+        if (gen !== this.generation) return;
+        this.active = false;
+        audio.onended = null;
+        this.revokeObjectUrl();
+        onEnded();
+      };
+      try {
+        await audio.play();
+        if (this.disposed || gen !== this.generation) {
+          audio.pause();
+          return;
+        }
+        // Re-apply after play() because some WebView builds reset playbackRate on load.
+        applyPreservesPitch(audio);
+        audio.playbackRate = this.playbackRate;
+        return;
+      } catch (err) {
+        if (gen !== this.generation) return;
+        this.active = false;
+        audio.onended = null;
+        this.revokeObjectUrl();
+        throw err;
+      }
+    }
+
+    // Fallback to Web Audio API when HTMLAudioElement is unavailable.
     const ctx = this.ensureContext();
     if (!ctx) {
-      throw new Error("Web Audio API unavailable");
+      throw new Error("Audio playback API unavailable");
     }
     this.stop();
     const gen = ++this.generation;
@@ -132,11 +228,11 @@ export class WebAudioPlayer implements AudioPlayer {
       await ctx.resume();
     }
     if (this.disposed || gen !== this.generation || this.ctx !== ctx) return;
-    // Copy buffer because decodeAudioData detaches the supplied ArrayBuffer.
     const buffer = await ctx.decodeAudioData(audioBytes.slice(0));
     if (this.disposed || gen !== this.generation || this.ctx !== ctx) return;
     const source = ctx.createBufferSource();
     source.buffer = buffer;
+    source.playbackRate.value = this.playbackRate;
     source.connect(ctx.destination);
     this.source = source;
     this.startedAtSec = ctx.currentTime;
@@ -151,16 +247,39 @@ export class WebAudioPlayer implements AudioPlayer {
   }
 
   currentPositionMs(): number {
-    if (!this.active || !this.ctx) return 0;
-    return Math.max(0, Math.round((this.ctx.currentTime - this.startedAtSec) * 1000));
+    if (!this.active) return 0;
+    if (this.audioEl && this.activeObjectUrl) {
+      const t = this.audioEl.currentTime;
+      return Number.isFinite(t) ? Math.max(0, Math.round(t * 1000)) : 0;
+    }
+    if (!this.ctx) return 0;
+    return Math.max(
+      0,
+      Math.round((this.ctx.currentTime - this.startedAtSec) * this.playbackRate * 1000),
+    );
   }
 
   stop(): number {
     this.generation++;
     const pos = this.currentPositionMs();
+    this.active = false;
+    if (this.audioEl) {
+      this.audioEl.onended = null;
+      try {
+        this.audioEl.pause();
+      } catch {
+        // Already paused.
+      }
+      this.audioEl.removeAttribute("src");
+      try {
+        this.audioEl.load();
+      } catch {
+        // Ignore reset errors.
+      }
+    }
+    this.revokeObjectUrl();
     const src = this.source;
     this.source = null;
-    this.active = false;
     if (src) {
       src.onended = null;
       try {
@@ -207,6 +326,7 @@ export class WebAudioPlayer implements AudioPlayer {
   dispose(): void {
     this.disposed = true;
     this.stop();
+    this.audioEl = null;
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;
@@ -223,13 +343,20 @@ export interface VoicePlaybackCallbacks {
   onError?: (message: string) => void;
 }
 
-/** Coordinates voice reply audio playback across sessions without leaking audio. */
+/** Coordinates single-blob and chunk-streamed voice reply playback across sessions. */
 export class VoicePlaybackController {
   private readonly callbacks: VoicePlaybackCallbacks;
   private activeReply: VoiceReplyLike | null = null;
   private playbackStarted = false;
+  private playbackRate = 1.0;
   private generation = 0;
   private readonly autoPlayedIds = new Set<string>();
+  // Chunk-streaming state for an in-flight `status === "streaming"` reply
+  private streamingMode = false;
+  private nextChunkPos = 0;
+  private activeChunkOffsetMs = 0;
+  private waitingForChunk = false;
+  private prefetchedChunks = new Map<string, Promise<ArrayBuffer>>();
   private lastSyncContext: {
     replies: VoiceReplyLike[];
     activeSessionId: string | null;
@@ -253,6 +380,11 @@ export class VoicePlaybackController {
     return this.activeReply !== null;
   }
 
+  setPlaybackRate(rate: number): void {
+    this.playbackRate = clampPlaybackRate(rate);
+    this.callbacks.player.setPlaybackRate?.(this.playbackRate);
+  }
+
   unlock(): void {
     this.callbacks.player.unlock();
   }
@@ -261,8 +393,36 @@ export class VoicePlaybackController {
     this.callbacks.player.playClick(kind);
   }
 
+  private isPlayable(reply: VoiceReplyLike): boolean {
+    if (reply.status === "ready") {
+      return Boolean(reply.audio_path) || Boolean(reply.chunks && reply.chunks.length > 0);
+    }
+    if (reply.status === "streaming") {
+      return Boolean(reply.chunks && reply.chunks.length > 0);
+    }
+    return false;
+  }
+
+  private prefetchChunk(path: string): Promise<ArrayBuffer> {
+    const existing = this.prefetchedChunks.get(path);
+    if (existing) return existing;
+    const promise = this.callbacks.fetchBlob(path);
+    this.prefetchedChunks.set(path, promise);
+    // Avoid unhandled rejection noise if the controller stops before awaiting this prefetch.
+    promise.catch(() => {});
+    return promise;
+  }
+
+  private clearStreamState(): void {
+    this.streamingMode = false;
+    this.nextChunkPos = 0;
+    this.activeChunkOffsetMs = 0;
+    this.waitingForChunk = false;
+    this.prefetchedChunks.clear();
+  }
+
   async playReply(reply: VoiceReplyLike): Promise<void> {
-    if (!reply.audio_path || reply.status !== "ready") {
+    if (!this.isPlayable(reply)) {
       this.callbacks.onError?.("Voice audio unavailable for this reply");
       return;
     }
@@ -275,8 +435,23 @@ export class VoicePlaybackController {
     const gen = ++this.generation;
     this.activeReply = reply;
     this.playbackStarted = false;
+    this.clearStreamState();
+    this.callbacks.player.setPlaybackRate?.(this.playbackRate);
     this.callbacks.onStateChange(reply.id, reply.session_id);
 
+    // Use incremental chunk playback while streaming (or if only chunks exist).
+    const chunks = reply.chunks ?? [];
+    if (reply.status === "streaming" || (!reply.audio_path && chunks.length > 0)) {
+      this.streamingMode = true;
+      this.nextChunkPos = 0;
+      for (const ch of chunks) {
+        this.prefetchChunk(ch.audio_path);
+      }
+      await this.playNextStreamChunk(gen);
+      return;
+    }
+
+    // Single combined WAV path for already-completed replies (1 fetch, seamless replay).
     let audioBytes: ArrayBuffer;
     try {
       audioBytes = await this.callbacks.fetchBlob(reply.audio_path);
@@ -292,14 +467,10 @@ export class VoicePlaybackController {
     if (this.generation !== gen) return;
 
     try {
+      this.activeChunkOffsetMs = 0;
       await this.callbacks.player.playWav(audioBytes, () => {
         if (this.generation !== gen) return;
-        this.autoPlayedIds.add(reply.id);
-        this.activeReply = null;
-        this.playbackStarted = false;
-        this.callbacks.onStateChange(null, null);
-        this.callbacks.onMarkPlayed(reply.id, reply.speech.length);
-        this.drainNextQueuedReply();
+        this.finishActiveReply(reply);
       });
       if (this.generation === gen) {
         this.playbackStarted = true;
@@ -314,14 +485,88 @@ export class VoicePlaybackController {
     }
   }
 
-  /** Interrupt active playback (e.g. barge-in via Speak/Stop) and compute heard tail. */
-  interrupt(options?: { report?: boolean }): InterruptionReport | null {
-    this.generation++;
-    const active = this.activeReply;
-    const hadStarted = this.playbackStarted;
-    const positionMs = this.callbacks.player.stop();
+  private finishActiveReply(reply: VoiceReplyLike): void {
+    this.autoPlayedIds.add(reply.id);
     this.activeReply = null;
     this.playbackStarted = false;
+    this.clearStreamState();
+    this.callbacks.onStateChange(null, null);
+    this.callbacks.onMarkPlayed(reply.id, reply.speech.length);
+    this.drainNextQueuedReply();
+  }
+
+  private async playNextStreamChunk(gen: number): Promise<void> {
+    if (this.generation !== gen || !this.activeReply || !this.streamingMode) return;
+    const reply = this.activeReply;
+    const chunks = reply.chunks ?? [];
+
+    if (this.nextChunkPos >= chunks.length) {
+      if (reply.status === "streaming") {
+        this.waitingForChunk = true;
+        return;
+      }
+      this.finishActiveReply(reply);
+      return;
+    }
+
+    const chunk = chunks[this.nextChunkPos];
+    this.nextChunkPos++;
+    this.waitingForChunk = false;
+
+    // Prefetch upcoming chunks in parallel while the current chunk plays.
+    for (let i = this.nextChunkPos; i < chunks.length; i++) {
+      this.prefetchChunk(chunks[i].audio_path);
+    }
+
+    let audioBytes: ArrayBuffer;
+    try {
+      audioBytes = await this.prefetchChunk(chunk.audio_path);
+    } catch (err: unknown) {
+      if (this.generation !== gen) return;
+      this.activeReply = null;
+      this.playbackStarted = false;
+      this.clearStreamState();
+      this.callbacks.onStateChange(null, null);
+      this.callbacks.onError?.(`Failed to load audio chunk: ${String(err)}`);
+      return;
+    }
+
+    if (this.generation !== gen || !this.activeReply) return;
+
+    try {
+      this.activeChunkOffsetMs = chunk.offset_ms;
+      await this.callbacks.player.playWav(audioBytes, () => {
+        if (this.generation !== gen) return;
+        // Advance cumulative offset past the chunk that just ended in case we pause waiting.
+        this.activeChunkOffsetMs = chunk.offset_ms + chunk.duration_ms;
+        void this.playNextStreamChunk(gen);
+      });
+      if (this.generation === gen) {
+        this.playbackStarted = true;
+        this.autoPlayedIds.add(reply.id);
+      }
+    } catch (err: unknown) {
+      if (this.generation !== gen) return;
+      this.activeReply = null;
+      this.playbackStarted = false;
+      this.clearStreamState();
+      this.callbacks.onStateChange(null, null);
+      this.callbacks.onError?.(`Audio playback failed: ${String(err)}`);
+    }
+  }
+
+  /** Interrupt active playback (e.g. barge-in via Speak/Stop) and compute heard tail. */
+  interrupt(options?: { report?: boolean }): InterruptionReport | null {
+    const gen = ++this.generation;
+    void gen;
+    const active = this.activeReply;
+    const hadStarted = this.playbackStarted;
+    const baseOffsetMs = this.activeChunkOffsetMs;
+    const chunkPosMs = this.callbacks.player.stop();
+    const positionMs = baseOffsetMs + chunkPosMs;
+    this.activeReply = null;
+    this.playbackStarted = false;
+    this.clearStreamState();
     this.callbacks.onStateChange(null, null);
     if (!active) return null;
 
@@ -367,7 +612,7 @@ export class VoicePlaybackController {
     }
   }
 
-  /** Auto-play unplayed ready replies in order for the focused session without interrupting active audio. */
+  /** Auto-play unplayed ready/streaming replies in order and feed new chunks to an active stream. */
   handleSyncedReplies(
     replies: VoiceReplyLike[],
     activeSessionId: string | null,
@@ -375,6 +620,26 @@ export class VoicePlaybackController {
     isDictating: boolean,
   ): void {
     this.lastSyncContext = { replies, activeSessionId, autoSpeak, isDictating };
+
+    // Keep an actively streaming reply updated with newly arrived chunks / completion status.
+    if (this.activeReply && this.streamingMode) {
+      const updated = replies.find((r) => r.id === this.activeReply!.id);
+      if (updated) {
+        this.activeReply = updated;
+        const chunks = updated.chunks ?? [];
+        for (let i = this.nextChunkPos; i < chunks.length; i++) {
+          this.prefetchChunk(chunks[i].audio_path);
+        }
+        if (this.waitingForChunk) {
+          const gen = this.generation;
+          if (this.nextChunkPos < chunks.length || updated.status !== "streaming") {
+            void this.playNextStreamChunk(gen);
+          }
+        }
+      }
+      return;
+    }
+
     if (!activeSessionId || !autoSpeak || isDictating) return;
     if (this.activeReply) return;
     const candidates = replies
@@ -382,8 +647,7 @@ export class VoicePlaybackController {
         (r) =>
           r.session_id === activeSessionId &&
           !r.played &&
-          r.status === "ready" &&
-          Boolean(r.audio_path) &&
+          this.isPlayable(r) &&
           !this.autoPlayedIds.has(r.id),
       )
       .sort((a, b) => a.created_at.localeCompare(b.created_at));
@@ -407,9 +671,11 @@ export class VoicePlaybackController {
     this.generation++;
     const active = this.activeReply;
     const hadStarted = this.playbackStarted;
-    const positionMs = this.callbacks.player.stop();
+    const baseOffsetMs = this.activeChunkOffsetMs;
+    const positionMs = baseOffsetMs + this.callbacks.player.stop();
     this.activeReply = null;
     this.playbackStarted = false;
+    this.clearStreamState();
     this.callbacks.onStateChange(null, null);
     if (active && markPlayed && hadStarted) {
       const { heardCharOffset } = computeHeardPosition(
@@ -425,6 +691,7 @@ export class VoicePlaybackController {
   dispose(): void {
     this.generation++;
     this.activeReply = null;
+    this.clearStreamState();
     this.callbacks.player.dispose();
   }
 }

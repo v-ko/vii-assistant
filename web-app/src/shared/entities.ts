@@ -272,6 +272,35 @@ export interface VoiceWordTiming {
   end_ms: number;
 }
 
+export interface VoiceAudioChunk {
+  index: number;
+  audio_path: string;
+  duration_ms: number;
+  offset_ms: number;
+}
+
+export function parseAudioChunks(raw: string): VoiceAudioChunk[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: VoiceAudioChunk[] = [];
+    for (const item of parsed) {
+      if (item && typeof item === "object" && typeof item.audio_path === "string" && item.audio_path) {
+        out.push({
+          index: Number.isFinite(item.index) ? Math.max(0, Math.floor(Number(item.index))) : out.length,
+          audio_path: item.audio_path,
+          duration_ms: Number.isFinite(item.duration_ms) ? Math.max(0, Number(item.duration_ms)) : 0,
+          offset_ms: Number.isFinite(item.offset_ms) ? Math.max(0, Number(item.offset_ms)) : 0,
+        });
+      }
+    }
+    return out.sort((a, b) => a.index - b.index);
+  } catch {
+    return [];
+  }
+}
+
 export function parseWordTimings(raw: string): VoiceWordTiming[] {
   if (!raw) return [];
   try {
@@ -302,6 +331,7 @@ export interface VoiceReplyData extends EntityData {
   sample_rate: number;
   duration_ms: number;
   word_timings_json: string;
+  chunks_json: string;
   status: string;
   heard_char_offset: number;
   played: boolean;
@@ -322,6 +352,7 @@ export class VoiceReply extends Entity<VoiceReplyData> {
       sample_rate: data.sample_rate ?? 24000,
       duration_ms: data.duration_ms ?? 0,
       word_timings_json: data.word_timings_json ?? "[]",
+      chunks_json: data.chunks_json ?? "[]",
       status: data.status ?? "ready",
       heard_char_offset: data.heard_char_offset ?? 0,
       played: data.played ?? false,
@@ -337,6 +368,7 @@ export class VoiceReply extends Entity<VoiceReplyData> {
   get sample_rate(): number { return this._data.sample_rate; }
   get duration_ms(): number { return this._data.duration_ms; }
   get word_timings_json(): string { return this._data.word_timings_json; }
+  get chunks_json(): string { return this._data.chunks_json; }
   get status(): string { return this._data.status; }
   get heard_char_offset(): number { return this._data.heard_char_offset; }
   get played(): boolean { return this._data.played; }
@@ -367,6 +399,8 @@ export class VoiceReplyVS extends ProjectedViewState {
   get duration_ms(): number { return this._data.duration_ms; }
   get word_timings_json(): string { return this._data.word_timings_json; }
   get wordTimings(): VoiceWordTiming[] { return parseWordTimings(this._data.word_timings_json); }
+  get chunks_json(): string { return this._data.chunks_json; }
+  get chunks(): VoiceAudioChunk[] { return parseAudioChunks(this._data.chunks_json); }
   get status(): string { return this._data.status; }
   get heard_char_offset(): number { return this._data.heard_char_offset; }
   get played(): boolean { return this._data.played; }

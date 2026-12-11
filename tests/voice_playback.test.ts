@@ -10,13 +10,20 @@ import {
 
 class FakeAudioPlayer implements AudioPlayer {
   positionMs = 0;
+  playbackRate = 1.0;
   playing = false;
   stoppedCount = 0;
+  playCount = 0;
   clicks: string[] = [];
   private onEndedCb: (() => void) | null = null;
 
+  setPlaybackRate(rate: number): void {
+    this.playbackRate = rate;
+  }
+
   async playWav(_audioBytes: ArrayBuffer, onEnded: () => void): Promise<void> {
     this.playing = true;
+    this.playCount++;
     this.onEndedCb = onEnded;
   }
 
@@ -172,4 +179,70 @@ test("VoicePlaybackController handles live auto-play, queuing, barge-in interrup
   assert.equal(controller.isPlaying, false);
   assert.deepEqual(markedPlayed.at(-1), ["vreply:3", r3.speech.length]);
   assert.ok(stateTransitions.length >= 4);
+});
+
+test("VoicePlaybackController streams chunks incrementally, resumes after underrun, applies speed, and tracks cumulative barge-in offset", async () => {
+  const player = new FakeAudioPlayer();
+  const fetched: string[] = [];
+  const markedPlayed: Array<[string, number | undefined]> = [];
+  const interrupts: InterruptionReport[] = [];
+
+  const controller = new VoicePlaybackController({
+    fetchBlob: async (path) => {
+      fetched.push(path);
+      return new ArrayBuffer(16);
+    },
+    player,
+    onStateChange: () => {},
+    onMarkPlayed: (replyId, offset) => markedPlayed.push([replyId, offset]),
+    onInterrupted: (report) => interrupts.push(report),
+  });
+
+  // 1. Speed setting propagates to player before and during playback
+  controller.setPlaybackRate(1.35);
+  assert.equal(player.playbackRate, 1.35);
+
+  // 2. Reply arrives streaming with chunk 0 -> begins playing chunk 0 immediately
+  const streamingChunk0 = makeReply({
+    id: "vreply:stream1",
+    status: "streaming",
+    audio_path: "blobs/c0.wav",
+    duration_ms: 850,
+    chunks: [{ index: 0, audio_path: "blobs/c0.wav", duration_ms: 850, offset_ms: 0 }],
+  });
+  controller.handleSyncedReplies([streamingChunk0], "t3:a", true, false);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(controller.currentReplyId, "vreply:stream1");
+  assert.deepEqual(fetched, ["blobs/c0.wav"]);
+  assert.equal(player.playing, true);
+
+  // 3. Chunk 0 finishes before chunk 1 arrives (underrun) -> waits without marking played
+  player.finishNaturally();
+  assert.equal(markedPlayed.length, 0);
+  assert.equal(controller.currentReplyId, "vreply:stream1");
+
+  // 4. Chunk 1 arrives + status transitions to ready -> resumes playback on chunk 1
+  const streamingReady = makeReply({
+    id: "vreply:stream1",
+    status: "ready",
+    audio_path: "blobs/full.wav",
+    duration_ms: 2000,
+    chunks: [
+      { index: 0, audio_path: "blobs/c0.wav", duration_ms: 850, offset_ms: 0 },
+      { index: 1, audio_path: "blobs/c1.wav", duration_ms: 1150, offset_ms: 850 },
+    ],
+  });
+  controller.handleSyncedReplies([streamingReady], "t3:a", true, false);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(fetched, ["blobs/c0.wav", "blobs/c1.wav"]);
+  assert.equal(player.playing, true);
+
+  // 5. Mid-chunk-1 barge-in adds chunk 1's offset_ms (850) + player.positionMs (700) = 1550ms
+  player.positionMs = 700;
+  const report = controller.interrupt({ report: true });
+  assert.ok(report);
+  assert.equal(report.positionMs, 1550);
+  assert.equal(report.heardTail, "First we check auth then we check");
+  assert.equal(interrupts.length, 1);
+  assert.equal(controller.isPlaying, false);
 });

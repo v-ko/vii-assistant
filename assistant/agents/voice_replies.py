@@ -9,6 +9,7 @@ import logging
 import uuid
 import wave
 from collections import deque
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
@@ -54,6 +55,18 @@ class SynthesizedSpeech:
     words: list[WordTiming]
 
 
+@dataclass(frozen=True, slots=True)
+class SynthesizedChunk:
+    index: int
+    pcm16: bytes
+    audio_bytes: bytes
+    mime: str
+    sample_rate: int
+    duration_ms: int
+    offset_ms: int
+    words: list[WordTiming]
+
+
 class TtsSynthesizer(Protocol):
     async def synthesize(
         self, text: str, *, voice: str | None = None
@@ -71,12 +84,46 @@ def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
     return buf.getvalue()
 
 
-class InferenceServerTtsSynthesizer:
-    """Synthesizes speech via the remote inference server's `POST /tts` endpoint."""
+def _parse_word_timings_payload(items: Any) -> list[WordTiming]:
+    words: list[WordTiming] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        word = str(item.get("word") or "")
+        if not word:
+            continue
+        words.append(
+            WordTiming(
+                word=word,
+                start_ms=max(0, int(item.get("start_ms") or 0)),
+                end_ms=max(0, int(item.get("end_ms") or 0)),
+            )
+        )
+    return words
 
-    def __init__(
-        self, inference_client: Any, *, default_voice: str = "af_heart"
-    ) -> None:
+
+def _extract_reply_blob_paths(reply: VoiceReply) -> set[str]:
+    paths: set[str] = set()
+    if reply.audio_path:
+        paths.add(reply.audio_path)
+    if reply.chunks_json:
+        try:
+            chunks = json.loads(reply.chunks_json)
+            if isinstance(chunks, list):
+                for item in chunks:
+                    if isinstance(item, dict):
+                        p = item.get("audio_path")
+                        if isinstance(p, str) and p:
+                            paths.add(p)
+        except Exception:  # noqa: BLE001
+            pass
+    return paths
+
+
+class InferenceServerTtsSynthesizer:
+    """Synthesizes speech via the remote inference server's `/tts` and `/tts/stream` endpoints."""
+
+    def __init__(self, inference_client: Any, *, default_voice: str = "alba") -> None:
         self._client = inference_client
         self._default_voice = default_voice
 
@@ -95,20 +142,7 @@ class InferenceServerTtsSynthesizer:
         duration_ms = int(payload.get("duration_ms") or 0)
         if duration_ms <= 0 and sample_rate > 0:
             duration_ms = int(round((len(pcm_bytes) / 2) / sample_rate * 1000))
-        words: list[WordTiming] = []
-        for item in payload.get("words") or []:
-            if not isinstance(item, dict):
-                continue
-            word = str(item.get("word") or "")
-            if not word:
-                continue
-            words.append(
-                WordTiming(
-                    word=word,
-                    start_ms=max(0, int(item.get("start_ms") or 0)),
-                    end_ms=max(0, int(item.get("end_ms") or 0)),
-                )
-            )
+        words = _parse_word_timings_payload(payload.get("words"))
         return SynthesizedSpeech(
             audio_bytes=wav_bytes,
             mime="audio/wav",
@@ -116,6 +150,51 @@ class InferenceServerTtsSynthesizer:
             duration_ms=duration_ms,
             words=words,
         )
+
+    async def synthesize_stream(
+        self, text: str, *, voice: str | None = None
+    ) -> AsyncIterator[SynthesizedChunk]:
+        stream_fn = getattr(self._client, "synthesize_speech_stream", None)
+        if not callable(stream_fn):
+            single = await self.synthesize(text, voice=voice)
+            # Extract raw PCM16 body from WAV when falling back to non-streaming client.
+            with wave.open(io.BytesIO(single.audio_bytes), "rb") as wf:
+                pcm_bytes = wf.readframes(wf.getnframes())
+            yield SynthesizedChunk(
+                index=0,
+                pcm16=pcm_bytes,
+                audio_bytes=single.audio_bytes,
+                mime=single.mime,
+                sample_rate=single.sample_rate,
+                duration_ms=single.duration_ms,
+                offset_ms=0,
+                words=single.words,
+            )
+            return
+
+        async for payload in stream_fn(text, voice=voice or self._default_voice):
+            sample_rate = int(payload.get("sample_rate") or 24000)
+            pcm_b64 = str(payload.get("audio_pcm16_b64") or "")
+            if not pcm_b64:
+                continue
+            pcm_bytes = base64.b64decode(pcm_b64)
+            wav_bytes = pcm16_to_wav(pcm_bytes, sample_rate=sample_rate)
+            duration_ms = int(payload.get("duration_ms") or 0)
+            if duration_ms <= 0 and sample_rate > 0:
+                duration_ms = int(round((len(pcm_bytes) / 2) / sample_rate * 1000))
+            offset_ms = max(0, int(payload.get("offset_ms") or 0))
+            index = max(0, int(payload.get("index") or 0))
+            words = _parse_word_timings_payload(payload.get("words"))
+            yield SynthesizedChunk(
+                index=index,
+                pcm16=pcm_bytes,
+                audio_bytes=wav_bytes,
+                mime="audio/wav",
+                sample_rate=sample_rate,
+                duration_ms=duration_ms,
+                offset_ms=offset_ms,
+                words=words,
+            )
 
 
 VOICE_TURN_PREFIX = "[Voice]"
@@ -363,32 +442,118 @@ class VoiceReplyService:
 
         session = self.resolve_session(session_id)
         reply_id = f"vreply:{uuid.uuid4().hex[:12]}"
+        created_at = _utc_now_iso()
 
         audio_path = ""
         audio_mime = ""
         sample_rate = 24000
         duration_ms = 0
         word_timings_json = "[]"
+        chunks_json = "[]"
         status = "audio_unavailable"
         audio_error: str | None = None
+        streamed_upsert = False
 
         if self._synthesizer is not None:
-            try:
-                synth = await self._synthesizer.synthesize(clean_speech, voice=voice)
-                audio_path = self._blob_store.add(synth.audio_bytes, "wav")
-                audio_mime = synth.mime
-                sample_rate = synth.sample_rate
-                duration_ms = synth.duration_ms
-                word_timings_json = json.dumps(
-                    [w.to_dict() for w in synth.words], separators=(",", ":")
-                )
-                status = "ready"
-            except Exception as exc:  # noqa: BLE001
-                log.warning("TTS synthesis failed for %s: %s", session.id, exc)
-                audio_error = str(exc)
+            stream_fn = getattr(self._synthesizer, "synthesize_stream", None)
+            if callable(stream_fn):
+                pcm_parts: list[bytes] = []
+                chunk_entries: list[dict[str, Any]] = []
+                all_words: list[WordTiming] = []
+                try:
+                    async for chunk in stream_fn(clean_speech, voice=voice):
+                        chunk_blob = self._blob_store.add(chunk.audio_bytes, "wav")
+                        sample_rate = chunk.sample_rate
+                        audio_mime = chunk.mime
+                        pcm_parts.append(chunk.pcm16)
+                        all_words.extend(chunk.words)
+                        duration_ms = max(
+                            duration_ms, chunk.offset_ms + chunk.duration_ms
+                        )
+                        chunk_entries.append(
+                            {
+                                "index": chunk.index,
+                                "audio_path": chunk_blob,
+                                "duration_ms": chunk.duration_ms,
+                                "offset_ms": chunk.offset_ms,
+                            }
+                        )
+                        word_timings_json = json.dumps(
+                            [w.to_dict() for w in all_words], separators=(",", ":")
+                        )
+                        chunks_json = json.dumps(chunk_entries, separators=(",", ":"))
+                        audio_path = chunk_entries[0]["audio_path"]
+                        status = "streaming"
+                        existing = self._agent_sessions.store.find_one(id=reply_id)
+                        played = (
+                            existing.played
+                            if isinstance(existing, VoiceReply)
+                            else False
+                        )
+                        heard_offset = (
+                            existing.heard_char_offset
+                            if isinstance(existing, VoiceReply)
+                            else 0
+                        )
+                        upsert_voice_reply(
+                            self._agent_sessions.store,
+                            VoiceReply(
+                                id=reply_id,
+                                session_id=session.id,
+                                summary=clean_summary,
+                                speech=clean_speech,
+                                audio_path=audio_path,
+                                audio_mime=audio_mime,
+                                sample_rate=sample_rate,
+                                duration_ms=duration_ms,
+                                word_timings_json=word_timings_json,
+                                chunks_json=chunks_json,
+                                status="streaming",
+                                heard_char_offset=heard_offset,
+                                played=played,
+                                created_at=created_at,
+                            ),
+                        )
+                        streamed_upsert = True
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("TTS streaming failed for %s: %s", session.id, exc)
+                    audio_error = str(exc)
+
+                if chunk_entries:
+                    if len(chunk_entries) == 1:
+                        audio_path = chunk_entries[0]["audio_path"]
+                    else:
+                        combined_wav = pcm16_to_wav(
+                            b"".join(pcm_parts), sample_rate=sample_rate
+                        )
+                        audio_path = self._blob_store.add(combined_wav, "wav")
+                    status = "ready"
+                elif audio_error is None:
+                    audio_error = "TTS server returned empty audio stream"
+            else:
+                try:
+                    synth = await self._synthesizer.synthesize(
+                        clean_speech, voice=voice
+                    )
+                    audio_path = self._blob_store.add(synth.audio_bytes, "wav")
+                    audio_mime = synth.mime
+                    sample_rate = synth.sample_rate
+                    duration_ms = synth.duration_ms
+                    word_timings_json = json.dumps(
+                        [w.to_dict() for w in synth.words], separators=(",", ":")
+                    )
+                    status = "ready"
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("TTS synthesis failed for %s: %s", session.id, exc)
+                    audio_error = str(exc)
         else:
             audio_error = "TTS synthesizer not configured"
 
+        existing_final = (
+            self._agent_sessions.store.find_one(id=reply_id)
+            if streamed_upsert
+            else None
+        )
         reply = VoiceReply(
             id=reply_id,
             session_id=session.id,
@@ -399,10 +564,19 @@ class VoiceReplyService:
             sample_rate=sample_rate,
             duration_ms=duration_ms,
             word_timings_json=word_timings_json,
+            chunks_json=chunks_json,
             status=status,
-            heard_char_offset=0,
-            played=False,
-            created_at=_utc_now_iso(),
+            heard_char_offset=(
+                existing_final.heard_char_offset
+                if isinstance(existing_final, VoiceReply)
+                else 0
+            ),
+            played=(
+                existing_final.played
+                if isinstance(existing_final, VoiceReply)
+                else False
+            ),
+            created_at=created_at,
         )
         upsert_voice_reply(self._agent_sessions.store, reply)
         self._reply_order.append(reply.id)
@@ -439,7 +613,9 @@ class VoiceReplyService:
 
     def _is_blob_still_referenced(self, audio_path: str) -> bool:
         for entity in self._agent_sessions.store.find(type=VoiceReply):
-            if isinstance(entity, VoiceReply) and entity.audio_path == audio_path:
+            if isinstance(
+                entity, VoiceReply
+            ) and audio_path in _extract_reply_blob_paths(entity):
                 return True
         return False
 
@@ -447,17 +623,14 @@ class VoiceReplyService:
         while len(self._reply_order) > self._max_cached_replies:
             oldest_id = self._reply_order.popleft()
             removed = remove_voice_reply(self._agent_sessions.store, oldest_id)
-            if (
-                removed is not None
-                and removed.audio_path
-                and not self._is_blob_still_referenced(removed.audio_path)
-            ):
-                try:
-                    self._blob_store.remove(removed.audio_path)
-                except Exception:  # noqa: BLE001
-                    log.debug(
-                        "Failed to delete evicted voice blob %s", removed.audio_path
-                    )
+            if removed is None:
+                continue
+            for blob_path in _extract_reply_blob_paths(removed):
+                if not self._is_blob_still_referenced(blob_path):
+                    try:
+                        self._blob_store.remove(blob_path)
+                    except Exception:  # noqa: BLE001
+                        log.debug("Failed to delete evicted voice blob %s", blob_path)
 
     # --- Phone RPC dispatcher --------------------------------------------
 

@@ -77,6 +77,7 @@ class VoiceReply(Entity):
     sample_rate: int = 24000
     duration_ms: int = 0
     word_timings_json: str = "[]"
+    chunks_json: str = "[]"
     status: str = "ready"
     heard_char_offset: int = 0
     played: bool = False

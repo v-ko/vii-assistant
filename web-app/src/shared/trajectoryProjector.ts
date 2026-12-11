@@ -321,7 +321,7 @@ export function enrichVoiceReplyMessages(
       if (!matched) return part;
       msgChanged = true;
       changed = true;
-      if (matched.status !== "ready") {
+      if (matched.status !== "ready" && matched.status !== "streaming") {
         return {
           ...part,
           status: "error" as const,

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import shutil
+import struct
 import wave
 
 import numpy as np
@@ -12,10 +14,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from assistant.agents.voice_replies import InferenceServerTtsSynthesizer
+from assistant.inference.pocket_tts import (
+    parse_voices_bin,
+    split_pocket_text_chunks,
+)
 from assistant.inference.server import app as inference_app
 from assistant.inference.tts_service import (
     KOKORO_SAMPLE_RATE,
     KokoroOnnxTtsBackend,
+    TtsChunk,
     TtsResult,
     TtsService,
     TtsWordTiming,
@@ -150,3 +157,103 @@ async def test_tts_http_endpoint_and_synthesizer_adapter() -> None:
         assert wf.getnchannels() == 1
         assert wf.getframerate() == 24000
         assert wf.getnframes() == 2400
+
+
+class _FakeStreamingBackend:
+    def synthesize_stream(
+        self,
+        text: str,
+        *,
+        voice: str = "alba",
+        speed: float = 1.0,
+        lang_code: str = "a",
+    ):
+        del voice, speed, lang_code
+        parts = [p.strip() for p in text.split(".") if p.strip()]
+        offset_ms = 0
+        for idx, part in enumerate(parts):
+            pcm = np.full(2400, 100 * (idx + 1), dtype="<i2").tobytes()
+            words = [
+                TtsWordTiming(
+                    word=part.split()[0], start_ms=offset_ms, end_ms=offset_ms + 90
+                )
+            ]
+            yield TtsChunk(
+                index=idx,
+                text=part,
+                pcm16=pcm,
+                sample_rate=24000,
+                duration_ms=100,
+                offset_ms=offset_ms,
+                words=words,
+            )
+            offset_ms += 100
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str = "alba",
+        speed: float = 1.0,
+        lang_code: str = "a",
+    ) -> TtsResult:
+        chunks = list(
+            self.synthesize_stream(text, voice=voice, speed=speed, lang_code=lang_code)
+        )
+        return TtsResult(
+            pcm16=b"".join(c.pcm16 for c in chunks),
+            sample_rate=24000,
+            duration_ms=sum(c.duration_ms for c in chunks),
+            words=[w for c in chunks for w in c.words],
+        )
+
+
+def test_pocket_chunking_voices_bin_and_ndjson_stream() -> None:
+    # 1. Fast-start clause splitting breaks a long opening sentence on a natural comma
+    long_first = (
+        "After reviewing all the benchmarks on CPU today, "
+        "Pocket TTS starts speaking fast while staying lightweight. Second sentence."
+    )
+    chunks = split_pocket_text_chunks(long_first, max_tokens=50)
+    assert len(chunks) == 3
+    assert chunks[0].endswith(",")
+    assert chunks[2] == "Second sentence."
+
+    # 2. PTVB1 binary voice archive parses float32 and int64 tensors accurately
+    buf = bytearray(b"PTVB1")
+    buf += struct.pack("<I", 1)  # 1 voice
+    buf += struct.pack("<H", 4) + b"alba"
+    buf += struct.pack("<H", 2)  # 2 tensors
+    k1 = b"layer0/cache"
+    arr1 = np.array([[1.5, -2.0]], dtype=np.float32)
+    buf += struct.pack("<H", len(k1)) + k1
+    buf += struct.pack("<BBII", 0, 2, 1, 2)
+    buf += struct.pack("<I", arr1.nbytes) + arr1.tobytes()
+    k2 = b"layer0/offset"
+    arr2 = np.array([126], dtype=np.int64)
+    buf += struct.pack("<H", len(k2)) + k2
+    buf += struct.pack("<BBI", 1, 1, 1)
+    buf += struct.pack("<I", arr2.nbytes) + arr2.tobytes()
+
+    parsed = parse_voices_bin(bytes(buf))
+    assert np.allclose(parsed["alba"]["layer0"]["cache"], arr1)
+    assert int(parsed["alba"]["layer0"]["offset"][0]) == 126
+
+    # 3. POST /tts/stream yields ordered NDJSON chunks with monotonic offsets and done summary
+    inference_app.state.tts_service = TtsService(backend=_FakeStreamingBackend())
+    client = TestClient(inference_app)
+
+    resp = client.post(
+        "/tts/stream", json={"text": "First chunk. Second chunk.", "voice": "alba"}
+    )
+    assert resp.status_code == 200
+    events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+    assert [e["type"] for e in events] == ["chunk", "chunk", "done"]
+    assert events[0]["index"] == 0 and events[0]["offset_ms"] == 0
+    assert events[1]["index"] == 1 and events[1]["offset_ms"] == 100
+    assert events[1]["words"][0]["start_ms"] == 100
+    assert events[2]["chunk_count"] == 2 and events[2]["duration_ms"] == 200
+
+    # 4. Invalid params fail with HTTP 400 before starting a stream
+    bad = client.post("/tts/stream", json={"text": "Hi", "voice": "../escape"})
+    assert bad.status_code == 400
