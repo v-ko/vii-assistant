@@ -17,12 +17,14 @@ dependencies = [
   "pytesseract",
   "httpx",
   "segno",
+  "agent-client-protocol>=1.0.0",
 ]
 
 [project.scripts]
 vii-assistant = "assistant.main:main"
 vii-experiment = "assistant.run_experiment:main"
 vii-inference = "assistant.inference.server:main"
+vii-acp = "assistant.acp.main:main"
 
 [tool.setuptools.packages.find]
 include = ["assistant*"]
