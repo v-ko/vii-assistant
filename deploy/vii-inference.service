@@ -1,0 +1,20 @@
+[Unit]
+Description=Vii Inference Server
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+Environment=CUDA_VISIBLE_DEVICES=0
+Environment=VII_INFERENCE_HOST=zerotier_localhost
+Environment=VII_INFERENCE_PORT=8008
+Environment=PATH=/opt/cuda/bin:%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/bin
+EnvironmentFile=-%h/.config/vii-assistant/inference.env
+ExecStart=%h/.local/bin/vii-inference --host ${VII_INFERENCE_HOST} --port ${VII_INFERENCE_PORT}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
