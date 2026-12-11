@@ -23,7 +23,7 @@ from assistant.model_configs import MODEL_SPECS
 log = logging.getLogger(__name__)
 
 # Only models listed here are advertised and served on /v1/*.
-OPENAI_EXPOSED_MODELS: tuple[str, ...] = ("qwen3_6_35b_a3b_gguf",)
+OPENAI_EXPOSED_MODELS: tuple[str, ...] = ("qwen4_35b_a3b_gguf",)
 
 # Read timeout covers prompt prefill + gap between SSE chunks (or full
 # non-streaming generation).

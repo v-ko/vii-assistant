@@ -160,6 +160,10 @@ class LlamaModelProxy:
             # Build command
             model_id = spec["id"]
             extra_args = spec.get("llama_cpp_args", [])
+            has_reasoning_flag = any(
+                arg in ("--reasoning", "-rea") or arg.startswith("--reasoning=")
+                for arg in extra_args
+            )
             cmd = [
                 "llama-server",
                 "-hf",
@@ -168,8 +172,7 @@ class LlamaModelProxy:
                 self._host,
                 "--port",
                 str(self._port),
-                "--reasoning",
-                "off",
+                *([] if has_reasoning_flag else ["--reasoning", "off"]),
                 *extra_args,
             ]
 
