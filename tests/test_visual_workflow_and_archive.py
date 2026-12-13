@@ -376,6 +376,8 @@ def test_curator_bridge_queues_offline_and_flushes_via_integrations_api(
         "files": [],
     }
 
+    fail_file_uploads = [False]
+
     class _MockCurator(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -384,6 +386,11 @@ def test_curator_bridge_queues_offline_and_flushes_via_integrations_api(
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length else b""
             if self.path == "/files":
+                if fail_file_uploads[0] and len(received["files"]) == 1:
+                    fail_file_uploads[0] = False
+                    self.send_response(500)
+                    self.end_headers()
+                    return
                 idx = len(received["files"])
                 received["files"].append((self.headers.get("Content-Type", ""), raw))
                 resp = {"path": f"ab/test_{idx}.png"}
@@ -492,37 +499,47 @@ def test_curator_bridge_queues_offline_and_flushes_via_integrations_api(
             curator_url=f"http://127.0.0.1:{port}",
             outbox_path=outbox,
         )
+        # 2a. Simulate a transient failure on the 2nd crop of the 2-crop post:
+        #     the incomplete post stays queued (never inserted truncated), while post 2 succeeds.
+        fail_file_uploads[0] = True
+        flushed_partial = asyncio.run(online_bridge.flush_outbox())
+        assert flushed_partial == {"pushed": 1, "remaining": 1}
+        assert len(received["items"]) == 1
+        assert received["items"][0]["entry_id"] == "imgonly1"
+
+        # 2b. Retry flush: now both crops upload and the full 2-image gallery is inserted.
         flushed = asyncio.run(online_bridge.flush_outbox())
-        assert flushed == {"pushed": 2, "remaining": 0}
+        assert flushed == {"pushed": 1, "remaining": 0}
         assert not outbox.exists()
         assert len(received["register"]) == 1
         assert len(received["accept"]) == 1
 
-        first = received["items"][0]
+        second = received["items"][0]
+        assert second["entry_id"] == "imgonly1"
+        assert "text" not in second["content"]
+        assert "images" not in second["content"]
+        assert second["metadata"]["subreddit"] == "r/bulgaria"
+        assert second["metadata"]["text_format"] == "plain"
+
+        first = received["items"][1]
         assert first["entry_id"] == "abc123"
         assert first["content"]["title"] == "Small VLM post"
         assert first["content"]["text"] == "Visual extraction test"
         assert first["content"]["url"].endswith("/small_vlm/")
-        assert first["content"]["image"] == "ab/test_0.png"
-        assert first["content"]["images"] == ["ab/test_0.png", "ab/test_1.png"]
+        assert first["content"]["image"] == first["content"]["images"][0]
+        assert len(first["content"]["images"]) == 2
         assert first["metadata"]["subreddit"] == "r/LocalLLaMA"
         assert first["metadata"]["author"] == ""
+        assert first["metadata"]["text_format"] == "plain"
         assert first["metadata"]["media_dimensions"] == [
             {"width": 200, "height": 150},
             {"width": 300, "height": 180},
         ]
-
-        second = received["items"][1]
-        assert second["entry_id"] == "imgonly1"
-        assert "text" not in second["content"]
-        assert second["content"]["image"] == "ab/test_2.png"
-        assert "images" not in second["content"]
-        assert second["metadata"]["subreddit"] == "r/bulgaria"
-
-        assert received["files"] == [
+        # 1st attempt uploaded crop1 before crop2 failed, then image_only uploaded crop1, then retry uploaded crop1+crop2
+        assert len(received["files"]) == 4
+        assert received["files"][-2:] == [
             ("image/png", img_bytes),
             ("image/png", img_bytes_2),
-            ("image/png", img_bytes),
         ]
     finally:
         srv.shutdown()

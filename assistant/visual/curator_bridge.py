@@ -94,9 +94,10 @@ class CuratorBridge:
 
     def _resolve_media_crops(
         self, post_dict: dict[str, Any], blob_root: Path | None
-    ) -> list[tuple[Path, dict[str, Any]]]:
+    ) -> tuple[list[tuple[Path, dict[str, Any]]], list[str]]:
         crops = post_dict.get("media_crops") or []
         resolved: list[tuple[Path, dict[str, Any]]] = []
+        missing: list[str] = []
         for crop in crops:
             if not isinstance(crop, dict):
                 continue
@@ -108,12 +109,14 @@ class CuratorBridge:
                 p = blob_root / p
             if p.is_file():
                 resolved.append((p, crop))
-        return resolved
+            else:
+                missing.append(str(p))
+        return resolved, missing
 
     def _resolve_primary_image_path(
         self, post_dict: dict[str, Any], blob_root: Path | None
     ) -> Path | None:
-        resolved = self._resolve_media_crops(post_dict, blob_root)
+        resolved, _missing = self._resolve_media_crops(post_dict, blob_root)
         return resolved[0][0] if resolved else None
 
     async def _ensure_integration_feed(
@@ -148,19 +151,18 @@ class CuratorBridge:
 
     async def _upload_media_blob(
         self, client: httpx.AsyncClient, img_path: Path
-    ) -> str | None:
-        try:
-            content_type = mimetypes.guess_type(img_path.name)[0] or "image/png"
-            resp = await client.post(
-                f"{self.curator_url}/files",
-                content=img_path.read_bytes(),
-                headers={"Content-Type": content_type},
-            )
-            resp.raise_for_status()
-            return resp.json().get("path")
-        except Exception as exc:  # noqa: BLE001
-            log.warning("Failed to upload media blob %s to Curator: %s", img_path, exc)
-            return None
+    ) -> str:
+        content_type = mimetypes.guess_type(img_path.name)[0] or "image/png"
+        resp = await client.post(
+            f"{self.curator_url}/files",
+            content=img_path.read_bytes(),
+            headers={"Content-Type": content_type},
+        )
+        resp.raise_for_status()
+        uploaded = resp.json().get("path")
+        if not isinstance(uploaded, str) or not uploaded:
+            raise RuntimeError(f"Curator /files returned no path for {img_path}")
+        return uploaded
 
     def _build_curator_item(
         self,
@@ -218,6 +220,7 @@ class CuratorBridge:
             "confidence": post_dict.get("confidence", 1.0),
             "media_count": len(post_dict.get("media_crops") or []),
             "kind": f"{platform or 'social'}_post",
+            "text_format": "plain",
             **extra,
         }
         if subreddit:
@@ -233,7 +236,12 @@ class CuratorBridge:
         feed_name: str,
         blob_root: Path | None,
     ) -> dict[str, Any]:
-        resolved_crops = self._resolve_media_crops(post_dict, blob_root)
+        resolved_crops, missing_crops = self._resolve_media_crops(post_dict, blob_root)
+        if missing_crops:
+            return {
+                "status": "error",
+                "error_message": f"Missing media crop files: {', '.join(missing_crops)}",
+            }
 
         if not self.use_integrations_api:
             img_path = resolved_crops[0][0] if resolved_crops else None
@@ -253,12 +261,11 @@ class CuratorBridge:
                 media_dimensions: list[dict[str, int]] = []
                 for img_path, crop in resolved_crops:
                     uploaded_rel = await self._upload_media_blob(client, img_path)
-                    if uploaded_rel:
-                        uploaded_paths.append(uploaded_rel)
-                        w = int(crop.get("width") or 0)
-                        h = int(crop.get("height") or 0)
-                        if w > 0 and h > 0:
-                            media_dimensions.append({"width": w, "height": h})
+                    uploaded_paths.append(uploaded_rel)
+                    w = int(crop.get("width") or 0)
+                    h = int(crop.get("height") or 0)
+                    if w > 0 and h > 0:
+                        media_dimensions.append({"width": w, "height": h})
                 dims_to_store = (
                     media_dimensions
                     if len(media_dimensions) == len(uploaded_paths) and media_dimensions
