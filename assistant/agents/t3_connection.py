@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import datetime
 import itertools
 import json
@@ -10,6 +11,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -41,12 +43,12 @@ def default_t3_cli_path() -> str | None:
     found = shutil.which("t3")
     if found:
         return found
-    for candidate in (
-        Path.home() / ".local" / "bin" / "t3",
-        Path.home() / ".t3" / "bin" / "t3",
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+    names = ("t3.cmd", "t3.exe", "t3") if os.name == "nt" else ("t3",)
+    for base in (Path.home() / ".local" / "bin", Path.home() / ".t3" / "bin"):
+        for name in names:
+            candidate = base / name
+            if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
+                return str(candidate)
     return None
 
 
@@ -59,6 +61,23 @@ class T3ServerEndpoint:
 
 
 def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return kernel32.GetLastError() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except (ProcessLookupError, OverflowError):
@@ -198,7 +217,8 @@ class T3TokenProvider:
                 suffix=".tmp",
             )
             try:
-                os.fchmod(fd, 0o600)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     json.dump(payload, fh)
                     fh.flush()
