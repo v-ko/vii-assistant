@@ -1,0 +1,633 @@
+"""Composable single-focus VLM steps & fail-closed input dispatch safety gate.
+
+Prompt structure places shared system prompt + shared image FIRST and the
+varying task question as the final user message so consecutive steps on the
+same screenshot (State Gate -> Post Detection) achieve genuine KV prefix cache
+hits on ``vii-inference``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from typing import Any
+
+from PIL import Image
+
+from assistant.experiments.evaluation import parse_bbox_from_response
+from assistant.visual.archive import TrajectoryArchive
+from assistant.visual.models import (
+    CapturedFrame,
+    DetectedPostRegion,
+    ExtractedPost,
+    MediaCrop,
+    PageState,
+    PageStateAssessment,
+    compute_post_key,
+)
+from assistant.visual.scroll import frame_pixel_diff, is_blank_or_uniform_frame
+from assistant.visual.vlm_client import VlmClient, resize_for_vlm
+
+log = logging.getLogger(__name__)
+
+SHARED_VISUAL_SYSTEM_PROMPT = (
+    "You are Vii, an assistive visual GUI reader operating strictly on screenshots. "
+    "Always reply with valid JSON only (no markdown fences, no commentary outside JSON). "
+    "All bounding boxes use [x1, y1, x2, y2] normalized integers on a 0..1000 grid "
+    "where (0,0) is top-left and (1000,1000) is bottom-right."
+)
+
+
+def build_shared_image_prefix(
+    system_prompt: str = SHARED_VISUAL_SYSTEM_PROMPT,
+) -> list[dict[str, Any]]:
+    """Build prefix messages ending with the shared image for KV checkpointing."""
+    return [
+        {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
+        {"role": "user", "content": [{"type": "image"}]},
+    ]
+
+
+def build_question_messages(
+    question: str,
+    *,
+    system_prompt: str = SHARED_VISUAL_SYSTEM_PROMPT,
+) -> list[dict[str, Any]]:
+    """Append a task-specific question AFTER the shared image prefix."""
+    return build_shared_image_prefix(system_prompt) + [
+        {"role": "user", "content": [{"type": "text", "text": question}]}
+    ]
+
+
+def _extract_json_obj(raw_text: str) -> dict[str, Any] | None:
+    """Parse JSON object from raw model output (handling optional markdown fences)."""
+    text = raw_text.strip()
+    if not text:
+        return None
+    # Strip fenced ```json ... ```
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    # Fallback: locate outermost {...}
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def _coerce_bbox(raw: Any) -> tuple[int, int, int, int] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    try:
+        vals = [int(round(float(v))) for v in raw]
+    except (TypeError, ValueError):
+        return None
+    x1, y1, x2, y2 = vals
+    x1 = max(0, min(1000, x1))
+    y1 = max(0, min(1000, y1))
+    x2 = max(0, min(1000, x2))
+    y2 = max(0, min(1000, y2))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+class HumanInterventionRequired(RuntimeError):
+    """Raised by the fail-closed input safety gate whenever automation must pause."""
+
+    def __init__(self, assessment: PageStateAssessment, message: str = "") -> None:
+        self.assessment = assessment
+        super().__init__(
+            message
+            or f"Automation paused ({assessment.state.value}, conf={assessment.confidence:.2f}): {assessment.reason}"
+        )
+
+
+class GuardedSurface:
+    """Wraps a ``VisualSurface`` with a fail-closed safety gate AT input dispatch.
+
+    Right before every synthetic click/scroll/type/key action, recaptures the
+    viewport. If the viewport changed materially since the last assessment (or
+    no assessment exists / expired), re-runs ``reassess_fn`` (or fails closed).
+    Any blank capture, uncertainty, or mid-run challenge immediately blocks input
+    and raises ``HumanInterventionRequired``.
+    """
+
+    def __init__(
+        self,
+        surface,
+        *,
+        reassess_fn=None,
+        min_confidence: float = 0.55,
+        max_assessment_age_s: float = 60.0,
+        change_diff_threshold: float = 0.008,
+    ) -> None:
+        self._surface = surface
+        self._reassess_fn = reassess_fn
+        self._min_confidence = min_confidence
+        self._max_assessment_age_s = max_assessment_age_s
+        self._change_diff_threshold = change_diff_threshold
+        self._current_frame: CapturedFrame | None = None
+        self._assessed_frame: CapturedFrame | None = None
+        self._current_assessment: PageStateAssessment | None = None
+
+    @property
+    def raw_surface(self):
+        return self._surface
+
+    @property
+    def last_assessment(self) -> PageStateAssessment | None:
+        return self._current_assessment
+
+    def record_assessment(
+        self, frame: CapturedFrame, assessment: PageStateAssessment
+    ) -> None:
+        self._current_frame = frame
+        self._assessed_frame = frame
+        self._current_assessment = assessment
+
+    def invalidate_assessment(self) -> None:
+        self._current_assessment = None
+        self._assessed_frame = None
+
+    async def verify_fresh_and_actionable(self) -> None:
+        """Recapture right before input dispatch and enforce a fresh actionable gate."""
+        fresh = await self._surface.capture()
+        self._current_frame = fresh
+        if is_blank_or_uniform_frame(fresh):
+            raise HumanInterventionRequired(
+                PageStateAssessment(
+                    state=PageState.UNKNOWN,
+                    confidence=0.0,
+                    reason="Blank or uniform viewport capture detected before input dispatch",
+                    frame_sha256=fresh.sha256,
+                    parse_ok=False,
+                )
+            )
+
+        a = self._current_assessment
+        needs_reassess = (
+            a is None
+            or self._assessed_frame is None
+            or (time.monotonic() - a.assessed_at) > self._max_assessment_age_s
+            or (
+                fresh.sha256 != self._assessed_frame.sha256
+                and frame_pixel_diff(fresh, self._assessed_frame)
+                > self._change_diff_threshold
+            )
+        )
+        if needs_reassess:
+            if self._reassess_fn is not None:
+                a = await self._reassess_fn(fresh)
+                self.record_assessment(fresh, a)
+            else:
+                raise HumanInterventionRequired(
+                    PageStateAssessment(
+                        state=PageState.UNKNOWN,
+                        confidence=0.0,
+                        reason="Viewport changed or assessment missing/expired before input dispatch",
+                        frame_sha256=fresh.sha256,
+                        parse_ok=False,
+                    )
+                )
+
+        assert a is not None
+        if not a.is_actionable(min_confidence=self._min_confidence):
+            raise HumanInterventionRequired(a)
+
+    async def open_url(self, url: str) -> None:
+        self.invalidate_assessment()
+        await self._surface.open_url(url)
+
+    async def capture(self) -> CapturedFrame:
+        frame = await self._surface.capture()
+        self._current_frame = frame
+        return frame
+
+    async def wait_visual_settle(self, **kwargs) -> CapturedFrame:
+        frame = await self._surface.wait_visual_settle(**kwargs)
+        self._current_frame = frame
+        return frame
+
+    async def click(self, x: int, y: int, button: str = "left") -> None:
+        await self.verify_fresh_and_actionable()
+        self.invalidate_assessment()
+        await self._surface.click(x, y, button=button)
+
+    async def scroll(self, x: int, y: int, delta_y: int, steps: int = 4) -> None:
+        await self.verify_fresh_and_actionable()
+        self.invalidate_assessment()
+        await self._surface.scroll(x, y, delta_y, steps=steps)
+
+    async def type_text(self, text: str) -> None:
+        await self.verify_fresh_and_actionable()
+        self.invalidate_assessment()
+        await self._surface.type_text(text)
+
+    async def press_key(self, key: str, modifiers: list[str] | None = None) -> None:
+        await self.verify_fresh_and_actionable()
+        self.invalidate_assessment()
+        await self._surface.press_key(key, modifiers=modifiers)
+
+    async def probe_link_at(self, x: int, y: int) -> str:
+        """Read-only assistive pointer hover to inspect native link URL (does not click)."""
+        if hasattr(self._surface, "probe_link_at"):
+            return await self._surface.probe_link_at(x, y)
+        return ""
+
+    async def close(self) -> None:
+        await self._surface.close()
+
+
+# ── Single-focus VLM Steps ──────────────────────────────────────────────────
+
+STATE_GATE_QUESTION = (
+    "Classify the current browser screenshot into EXACTLY ONE state:\n"
+    '- "feed_ready": social posts, feed items, or notification items are clearly visible\n'
+    '- "modal_popup": a dismissible cookie banner or overlay modal blocks the feed\n'
+    '- "loading": loading spinner, skeleton placeholders, or blank loading screen\n'
+    '- "login_required": sign-in or login form asking for password/credentials\n'
+    '- "captcha_or_bot_check": CAPTCHA, human verification, puzzle, "verify you are human", '
+    '"unusual activity", or bot-detection challenge\n'
+    '- "network_error": connection error, 404/500 error, or "something went wrong"\n'
+    '- "end_of_feed": explicit "You are all caught up" / "No more posts" banner\n'
+    '- "unknown": anything else unclear\n'
+    'Reply JSON: {"state": "...", "confidence": 0.0..1.0, "reason": "short explanation", '
+    '"suggested_action_bbox": [x1,y1,x2,y2] or null}'
+)
+
+DETECT_POSTS_QUESTION = (
+    "Identify every visible social post / feed card in this screenshot (top to bottom). "
+    "Exclude navigation headers, sidebars, promoted ads (#ad / Sponsored), and comment input boxes. "
+    "For each post return its full bounding box [x1,y1,x2,y2] (0-1000 grid), completeness:\n"
+    '- "complete": BOTH the top author/subreddit header AND the bottom edge/action bar are fully visible\n'
+    '- "clipped_top": the author/title header is scrolled off above the top bar (only body, chart, or footer remains)\n'
+    '- "clipped_bottom": the author/title header is visible, but the bottom of the post or image is cut off at the bottom edge\n'
+    "Also include any inner embedded photo/chart bounding boxes (excluding header/title/footer) and a 3-6 word hint.\n"
+    'Reply JSON: {"posts": [{"bbox": [x1,y1,x2,y2], "completeness": "complete", '
+    '"media_bboxes": [[x1,y1,x2,y2]], "hint": "..."}]}'
+)
+
+EXTRACT_POST_QUESTION = (
+    "This image is a close-up crop of ONE social post. Transcribe ONLY text literally visible in the image; "
+    'leave any missing field as empty string "" and NEVER repeat prompt instructions. '
+    "Also return title_bbox [x1,y1,x2,y2] (0-1000 relative to THIS crop) around the clickable post title "
+    "(or timestamp link if there is no title), and media_bboxes around ONLY inner embedded photos, charts, "
+    "or videos — exclude the author header, post title, and upvote/comment footer.\n"
+    'Reply JSON: {"author": "", "timestamp_text": "", "title": "", '
+    '"body_text": "", "title_bbox": [x1,y1,x2,y2] or null, "media_bboxes": []}'
+)
+
+
+async def assess_page_state(
+    vlm: VlmClient,
+    frame: CapturedFrame,
+    *,
+    vlm_image: Image.Image | None = None,
+    checkpoint_id: str | None = None,
+) -> tuple[PageStateAssessment, dict[str, Any]]:
+    """Run the fail-closed State Assessment Gate on ``frame``."""
+    now = time.monotonic()
+    if is_blank_or_uniform_frame(frame):
+        return (
+            PageStateAssessment(
+                state=PageState.LOADING,
+                confidence=0.95,
+                reason="Viewport frame is blank or uniform",
+                frame_sha256=frame.sha256,
+                assessed_at=now,
+                parse_ok=True,
+            ),
+            {"status": "skipped_blank"},
+        )
+
+    img = vlm_image if vlm_image is not None else resize_for_vlm(frame.to_pil())
+    msgs = build_question_messages(STATE_GATE_QUESTION)
+    res = await vlm.generate(
+        msgs,
+        [img],
+        generation_params={"max_new_tokens": 160, "temperature": 0.0},
+        checkpoint_id=checkpoint_id,
+    )
+    if res.get("status") != "success":
+        return (
+            PageStateAssessment(
+                state=PageState.UNKNOWN,
+                confidence=0.0,
+                reason=f"VLM error: {res.get('error_message', 'unknown')}",
+                frame_sha256=frame.sha256,
+                assessed_at=now,
+                raw_response=str(res),
+                parse_ok=False,
+            ),
+            res,
+        )
+
+    raw_text = str(res.get("text", ""))
+    parsed = _extract_json_obj(raw_text)
+    if parsed is None:
+        return (
+            PageStateAssessment(
+                state=PageState.UNKNOWN,
+                confidence=0.0,
+                reason="Malformed non-JSON state assessment response",
+                frame_sha256=frame.sha256,
+                assessed_at=now,
+                raw_response=raw_text,
+                parse_ok=False,
+            ),
+            res,
+        )
+
+    raw_state = str(parsed.get("state", "unknown")).strip().lower()
+    try:
+        state = PageState(raw_state)
+    except ValueError:
+        state = PageState.UNKNOWN
+
+    try:
+        conf = max(0.0, min(1.0, float(parsed.get("confidence", 0.0))))
+    except (TypeError, ValueError):
+        conf = 0.0
+
+    assessment = PageStateAssessment(
+        state=state,
+        confidence=conf,
+        reason=str(parsed.get("reason", "")).strip(),
+        suggested_action_bbox=_coerce_bbox(parsed.get("suggested_action_bbox")),
+        frame_sha256=frame.sha256,
+        assessed_at=time.monotonic(),
+        raw_response=raw_text,
+        parse_ok=(state != PageState.UNKNOWN or raw_state == "unknown"),
+    )
+    return assessment, res
+
+
+async def detect_visible_posts(
+    vlm: VlmClient,
+    frame: CapturedFrame,
+    *,
+    vlm_image: Image.Image | None = None,
+    checkpoint_id: str | None = None,
+) -> tuple[list[DetectedPostRegion], dict[str, Any]]:
+    """Detect visible post cards on ``frame`` (reuses shared image KV checkpoint)."""
+    img = vlm_image if vlm_image is not None else resize_for_vlm(frame.to_pil())
+    msgs = build_question_messages(DETECT_POSTS_QUESTION)
+    res = await vlm.generate(
+        msgs,
+        [img],
+        generation_params={"max_new_tokens": 512, "temperature": 0.0},
+        checkpoint_id=checkpoint_id,
+    )
+    if res.get("status") != "success":
+        return [], res
+
+    raw_text = str(res.get("text", ""))
+    parsed = _extract_json_obj(raw_text)
+    if parsed is None or not isinstance(parsed.get("posts"), list):
+        return [], res
+
+    regions: list[DetectedPostRegion] = []
+    for item in parsed["posts"]:
+        if not isinstance(item, dict):
+            continue
+        bbox = _coerce_bbox(item.get("bbox") or item.get("bbox_2d"))
+        if bbox is None:
+            continue
+        media_boxes: list[tuple[int, int, int, int]] = []
+        for mb in item.get("media_bboxes") or []:
+            cb = _coerce_bbox(mb)
+            if cb is not None:
+                media_boxes.append(cb)
+        regions.append(
+            DetectedPostRegion(
+                bbox_0_1000=bbox,
+                completeness=str(item.get("completeness", "complete")),
+                media_bboxes_0_1000=media_boxes,
+                brief_hint=str(item.get("hint", "")),
+            )
+        )
+    regions.sort(key=lambda r: r.bbox_0_1000[1])
+    return regions, res
+
+
+async def extract_post_from_region(
+    vlm: VlmClient,
+    frame: CapturedFrame,
+    region: DetectedPostRegion,
+    *,
+    platform: str,
+    source_name: str,
+    surface=None,
+    archive: TrajectoryArchive | None = None,
+    screenshot_blob_path: str = "",
+) -> tuple[ExtractedPost | None, dict[str, Any]]:
+    """Two-stage focused post extraction: PIL crop -> VLM OCR + PIL media crops."""
+    raw_pil = frame.to_pil()
+    px1, py1, px2, py2 = frame.grid_0_1000_to_raw_bbox(region.bbox_0_1000)
+    if px2 - px1 < 24 or py2 - py1 < 24:
+        return None, {"status": "skipped_tiny_crop"}
+
+    post_crop = raw_pil.crop((px1, py1, px2, py2))
+    crop_for_vlm = resize_for_vlm(post_crop, max_width=1024)
+    msgs = build_question_messages(EXTRACT_POST_QUESTION)
+    res = await vlm.generate(
+        msgs,
+        [crop_for_vlm],
+        generation_params={"max_new_tokens": 512, "temperature": 0.0},
+    )
+    if res.get("status") != "success":
+        return None, res
+
+    parsed = _extract_json_obj(str(res.get("text", "")))
+    if parsed is None:
+        return None, res
+
+    author = str(parsed.get("author", "")).strip()
+    ts_text = str(parsed.get("timestamp_text", "")).strip()
+    title = str(parsed.get("title", "")).strip()
+    body = str(parsed.get("body_text", "")).strip()
+    if not (author or title or body):
+        return None, res
+
+    # Crop embedded media purely via PIL from the post crop (zero JS/DOM).
+    # Reject degenerate full-card [0,0,1000,1000] boxes when the detector already
+    # localized tighter inner media regions inside the post.
+    media_crops: list[MediaCrop] = []
+    crop_w, crop_h = post_crop.size
+    raw_media_boxes = parsed.get("media_bboxes") or []
+    candidate_crop_boxes: list[tuple[int, int, int, int]] = []
+    for mb in raw_media_boxes:
+        cb = _coerce_bbox(mb)
+        if cb is None:
+            continue
+        # Filter full-card echo boxes (>= 95% width AND >= 92% height of entire post card)
+        if (cb[2] - cb[0]) >= 950 and (cb[3] - cb[1]) >= 920:
+            continue
+        candidate_crop_boxes.append(cb)
+
+    # Fall back to tighter inner media boxes from detect_visible_posts if extractor returned none
+    if not candidate_crop_boxes and region.media_bboxes_0_1000:
+        rx1, ry1, rx2, ry2 = region.bbox_0_1000
+        rw = max(1, rx2 - rx1)
+        rh = max(1, ry2 - ry1)
+        for mb in region.media_bboxes_0_1000:
+            rel = _coerce_bbox(
+                [
+                    (mb[0] - rx1) / rw * 1000,
+                    (mb[1] - ry1) / rh * 1000,
+                    (mb[2] - rx1) / rw * 1000,
+                    (mb[3] - ry1) / rh * 1000,
+                ]
+            )
+            if rel is not None and not (
+                (rel[2] - rel[0]) >= 950 and (rel[3] - rel[1]) >= 920
+            ):
+                candidate_crop_boxes.append(rel)
+
+    for cb in candidate_crop_boxes:
+        mx1 = max(0, min(crop_w, round(cb[0] / 1000.0 * crop_w)))
+        my1 = max(0, min(crop_h, round(cb[1] / 1000.0 * crop_h)))
+        mx2 = max(mx1 + 1, min(crop_w, round(cb[2] / 1000.0 * crop_w)))
+        my2 = max(my1 + 1, min(crop_h, round(cb[3] / 1000.0 * crop_h)))
+        if mx2 - mx1 < 24 or my2 - my1 < 24:
+            continue
+        sub = post_crop.crop((mx1, my1, mx2, my2))
+        import io
+
+        buf = io.BytesIO()
+        sub.save(buf, format="PNG")
+        sub_bytes = buf.getvalue()
+        if archive is not None:
+            mref = archive.save_blob(
+                sub_bytes,
+                ext="png",
+                mime="image/png",
+                width=sub.width,
+                height=sub.height,
+            )
+            blob_path = mref["path"]
+            sha = mref["hash"] or ""
+        else:
+            import hashlib
+
+            blob_path = ""
+            sha = hashlib.sha256(sub_bytes).hexdigest()
+        # Map media bbox back to full-frame 0-1000 coordinates for overlay display
+        fx1 = round((px1 + mx1) / float(frame.raw_width) * 1000)
+        fy1 = round((py1 + my1) / float(frame.raw_height) * 1000)
+        fx2 = round((px1 + mx2) / float(frame.raw_width) * 1000)
+        fy2 = round((py1 + my2) / float(frame.raw_height) * 1000)
+        media_crops.append(
+            MediaCrop(
+                bbox_0_1000=(fx1, fy1, fx2, fy2),
+                pixel_bbox=(px1 + mx1, py1 + my1, px1 + mx2, py1 + my2),
+                blob_path=blob_path,
+                sha256=sha,
+                width=sub.width,
+                height=sub.height,
+            )
+        )
+
+    # Optionally probe the native browser link-hover URL over the title/timestamp (zero JS/DOM)
+    probed_url = ""
+    if surface is not None and hasattr(surface, "probe_link_at"):
+        tb = _coerce_bbox(parsed.get("title_bbox"))
+        probe_points: list[tuple[int, int]] = []
+        if tb is not None:
+            tx_raw = px1 + round(((tb[0] + tb[2]) / 2.0) / 1000.0 * crop_w)
+            ty_raw = py1 + round(((tb[1] + tb[3]) / 2.0) / 1000.0 * crop_h)
+            probe_points.append(
+                (
+                    round(tx_raw / float(frame.raw_width) * frame.logical_width),
+                    round(ty_raw / float(frame.raw_height) * frame.logical_height),
+                )
+            )
+        # Fallback: upper-left title/header area inside the post card
+        fb_x = round(
+            (px1 + crop_w * 0.28) / float(frame.raw_width) * frame.logical_width
+        )
+        fb_y = round(
+            (py1 + min(crop_h * 0.18, 60.0))
+            / float(frame.raw_height)
+            * frame.logical_height
+        )
+        probe_points.append((fb_x, fb_y))
+        for lx, ly in probe_points:
+            try:
+                u = await surface.probe_link_at(lx, ly)
+            except Exception:  # noqa: BLE001
+                u = ""
+            if u and u.startswith(("http://", "https://")):
+                probed_url = u
+                break
+
+    post = ExtractedPost(
+        post_key=compute_post_key(author, title, body),
+        platform=platform,
+        source_name=source_name,
+        author=author,
+        timestamp_text=ts_text,
+        title=title,
+        body_text=body,
+        url=probed_url,
+        media_crops=media_crops,
+        post_bbox_0_1000=region.bbox_0_1000,
+        screenshot_sha256=frame.sha256,
+        screenshot_blob_path=screenshot_blob_path,
+    )
+    return post, res
+
+
+async def locate_element(
+    vlm: VlmClient,
+    frame: CapturedFrame,
+    target_description: str,
+    *,
+    vlm_image: Image.Image | None = None,
+    checkpoint_id: str | None = None,
+) -> tuple[tuple[int, int, int, int] | None, dict[str, Any]]:
+    """Single-focus visual localization returning a 0..1000 xyxy bbox."""
+    img = vlm_image if vlm_image is not None else resize_for_vlm(frame.to_pil())
+    question = (
+        f"Locate the UI element matching: {target_description!r}.\n"
+        'Reply JSON: {"bbox": [x1, y1, x2, y2], "found": true/false}'
+    )
+    res = await vlm.generate(
+        build_question_messages(question),
+        [img],
+        generation_params={"max_new_tokens": 96, "temperature": 0.0},
+        checkpoint_id=checkpoint_id,
+    )
+    if res.get("status") != "success":
+        return None, res
+
+    raw_text = str(res.get("text", ""))
+    parsed = _extract_json_obj(raw_text)
+    if parsed is not None:
+        if parsed.get("found") is False:
+            return None, res
+        bbox = _coerce_bbox(parsed.get("bbox") or parsed.get("bbox_2d"))
+        if bbox is not None:
+            return bbox, res
+    # Fallback to thesis's segment parser, strictly rejecting out-of-range pixel values
+    fallback = parse_bbox_from_response(raw_text)
+    if fallback is not None:
+        x1, y1, x2, y2 = fallback
+        if all(0 <= v <= 1000 for v in (x1, y1, x2, y2)) and x2 > x1 and y2 > y1:
+            return (x1, y1, x2, y2), res
+    return None, res

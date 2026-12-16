@@ -322,26 +322,30 @@ class InferenceService:
         error: Exception | None = None
 
         try:
-            async for chunk in self.backend.generate_stream(
+            import contextlib
+
+            stream = self.backend.generate_stream(
                 messages, images, gen_params, chat_template_kwargs, cancel_event
-            ):
-                if cancel_event.is_set():
-                    cancelled = True
-                    logger.info("Generation cancelled mid-stream for item %s", uid)
-                    break
-                if not chunk:
-                    continue
+            )
+            async with contextlib.aclosing(stream):
+                async for chunk in stream:
+                    if cancel_event.is_set():
+                        cancelled = True
+                        logger.info("Generation cancelled mid-stream for item %s", uid)
+                        break
+                    if not chunk:
+                        continue
 
-                # Stream every chunk live, including any raw <tool_call> markup.
-                # The tool call is extracted from the finalized text below, which
-                # is tokenization-independent (unlike per-chunk marker matching,
-                # which breaks when <tool_call> is not a single vocab token, e.g.
-                # for Gemma).
-                pieces.append(chunk)
-                store: ContextStore = self.context._store
-                store.text_append(str(updated.id), chunk)
+                    # Stream every chunk live, including any raw <tool_call> markup.
+                    # The tool call is extracted from the finalized text below, which
+                    # is tokenization-independent (unlike per-chunk marker matching,
+                    # which breaks when <tool_call> is not a single vocab token, e.g.
+                    # for Gemma).
+                    pieces.append(chunk)
+                    store: ContextStore = self.context._store
+                    store.text_append(str(updated.id), chunk)
 
-                await asyncio.sleep(0)
+                    await asyncio.sleep(0)
         except Exception as exc:  # noqa: BLE001
             error = exc
             logger.error(

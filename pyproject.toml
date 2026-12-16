@@ -25,6 +25,7 @@ vii-assistant = "assistant.main:main"
 vii-experiment = "assistant.run_experiment:main"
 vii-inference = "assistant.inference.server:main"
 vii-acp = "assistant.acp.main:main"
+vii-visual = "assistant.visual.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["assistant*"]

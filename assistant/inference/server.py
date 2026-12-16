@@ -259,6 +259,177 @@ class InferRequest(BaseModel):
     chat_template_params: dict[str, Any] | None = None
 
 
+class VlmCheckpointRequest(BaseModel):
+    checkpoint_id: str
+    messages: list[dict[str, Any]]
+    images_b64: list[str] = []
+    chat_template_params: dict[str, Any] | None = None
+    use_adapter: bool = False
+
+
+class VlmGenerateRequest(BaseModel):
+    messages: list[dict[str, Any]]
+    images_b64: list[str] = []
+    generation_params: dict[str, Any] | None = None
+    chat_template_params: dict[str, Any] | None = None
+    checkpoint_id: str | None = None
+    return_first_logits_topk: int = 0
+    use_adapter: bool = False
+
+
+class LoadAdapterRequest(BaseModel):
+    adapter: str
+
+
+def _decode_b64_images(images_b64: list[str]) -> list[Any]:
+    import base64
+    import io
+
+    from PIL import Image
+
+    images = []
+    for raw_b64 in images_b64:
+        if raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        img = Image.open(io.BytesIO(base64.b64decode(raw_b64))).convert("RGB")
+        images.append(img)
+    return images
+
+
+@app.post("/vlm/checkpoints")
+async def create_vlm_checkpoint(body: VlmCheckpointRequest) -> Response:
+    backend: InferenceBackend = app.state.backend
+    if backend.state != "loaded":
+        return JSONResponse(
+            {"status": "error", "error_message": "No model loaded"}, status_code=503
+        )
+    if not isinstance(backend, ModelManager):
+        return JSONResponse(
+            {
+                "status": "unsupported",
+                "reason": "backend_does_not_support_checkpoints",
+            },
+            status_code=200,
+        )
+    images = _decode_b64_images(body.images_b64)
+    spec = MODEL_SPECS.get(backend.current_model_key or "", {})
+    ct_params = {
+        **spec.get("chat_template_params", {}),
+        **(body.chat_template_params or {}),
+    }
+    result = await backend.create_checkpoint(
+        body.checkpoint_id,
+        body.messages,
+        images,
+        chat_template_kwargs=ct_params or None,
+        use_adapter=body.use_adapter,
+    )
+    return JSONResponse(result)
+
+
+@app.get("/vlm/checkpoints")
+async def list_vlm_checkpoints() -> dict[str, Any]:
+    backend: InferenceBackend = app.state.backend
+    if isinstance(backend, ModelManager):
+        return {"status": "ok", **backend.kv_store.stats()}
+    return {"status": "ok", "count": 0, "total_bytes": 0, "checkpoints": []}
+
+
+@app.delete("/vlm/checkpoints/{checkpoint_id}")
+async def delete_vlm_checkpoint(checkpoint_id: str) -> dict[str, Any]:
+    backend: InferenceBackend = app.state.backend
+    if isinstance(backend, ModelManager):
+        deleted = backend.kv_store.delete(checkpoint_id)
+        return {"status": "ok", "deleted": deleted}
+    return {"status": "ok", "deleted": False}
+
+
+@app.post("/vlm/generate")
+async def vlm_generate(body: VlmGenerateRequest) -> Response:
+    """Multimodal generation endpoint with optional KV prefix checkpoint reuse."""
+    backend: InferenceBackend = app.state.backend
+    if backend.state != "loaded":
+        return JSONResponse(
+            {"status": "error", "error_message": "No model loaded"}, status_code=503
+        )
+    images = _decode_b64_images(body.images_b64)
+    spec = MODEL_SPECS.get(backend.current_model_key or "", {})
+    ct_params = {
+        **spec.get("chat_template_params", {}),
+        **(body.chat_template_params or {}),
+    }
+    gen_params = dict(body.generation_params or {})
+    gen_params.setdefault("max_new_tokens", 512)
+
+    if isinstance(backend, ModelManager):
+        result = await backend.generate_vlm(
+            body.messages,
+            images,
+            gen_params,
+            chat_template_kwargs=ct_params or None,
+            checkpoint_id=body.checkpoint_id,
+            return_first_logits_topk=body.return_first_logits_topk,
+            use_adapter=body.use_adapter,
+        )
+    else:
+        result = await backend.generate(
+            body.messages,
+            images,
+            gen_params,
+            chat_template_kwargs=ct_params or None,
+        )
+        result.setdefault("cache_hit", False)
+        result.setdefault("cache_reason", "backend_not_pytorch")
+    return JSONResponse(result)
+
+
+@app.get("/adapters")
+async def list_adapters() -> dict[str, Any]:
+    from assistant.inference.lora import list_saved_adapters
+
+    backend: InferenceBackend = app.state.backend
+    active = backend.adapter_info if isinstance(backend, ModelManager) else None
+    return {
+        "status": "ok",
+        "active": active,
+        "adapters": list_saved_adapters(),
+    }
+
+
+@app.post("/adapter/load")
+async def load_adapter(body: LoadAdapterRequest) -> Response:
+    backend: InferenceBackend = app.state.backend
+    if not isinstance(backend, ModelManager) or backend.state != "loaded":
+        return JSONResponse(
+            {
+                "status": "error",
+                "error_message": "A PyTorch model must be loaded before attaching a LoRA adapter",
+            },
+            status_code=409,
+        )
+    try:
+        info = await backend.load_adapter(body.adapter)
+    except FileNotFoundError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=404
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.error("Failed to load adapter %r: %s", body.adapter, exc, exc_info=True)
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=500
+        )
+    return JSONResponse({"status": "ok", "adapter": info})
+
+
+@app.delete("/adapter")
+async def unload_adapter() -> Response:
+    backend: InferenceBackend = app.state.backend
+    if not isinstance(backend, ModelManager):
+        return JSONResponse({"status": "ok", "removed_modules": 0})
+    res = await backend.unload_adapter()
+    return JSONResponse({"status": "ok", **res})
+
+
 @app.post("/infer")
 async def infer(body: InferRequest) -> dict[str, Any]:
     """Stateless single-shot inference from serialized context items."""
