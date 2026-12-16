@@ -28,6 +28,18 @@
 .PARAMETER ReinstallDeps
     Force reinstalling third-party runtime dependencies + debugpy into the dev venv.
 
+.PARAMETER SyncOnly
+    Create/sync the dev venv and exit without launching the app.
+
+.PARAMETER Background
+    Launch detached (using pythonw.exe when available) and return immediately.
+
+.PARAMETER IsolatedConfig
+    Use a temporary VII_CONFIG_DIR so the user's real config.json is not modified.
+
+.PARAMETER NoDebug
+    Launch without passing --debug to assistant.main.
+
 .PARAMETER ExtraArgs
     Additional CLI arguments passed to `assistant.main` (e.g. `--command toggle_recording`).
 #>
@@ -39,6 +51,11 @@ param(
     [int]$DelayMs = 0,
     [switch]$KillExisting,
     [switch]$ReinstallDeps,
+    [switch]$SyncOnly,
+    [switch]$Background,
+    [switch]$IsolatedConfig,
+    [switch]$NoDebug,
+    [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs = @()
 )
 
@@ -107,13 +124,18 @@ print("\n".join(dict.fromkeys(deps)))
     Set-Content -Path $DepsStamp -Value $stampContent -NoNewline
 }
 
+if ($SyncOnly) {
+    Write-Host "==> Dev venv ready at $VenvDir" -ForegroundColor Green
+    exit 0
+}
+
 # 3. Optionally stop existing running instances (frozen exe or prior dev python)
 if ($KillExisting) {
     Get-Process -Name "vii-assistant" -ErrorAction SilentlyContinue | ForEach-Object {
         Write-Host "==> Stopping vii-assistant.exe (PID $($_.Id))..." -ForegroundColor Yellow
         Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
     }
-    Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue | Where-Object {
         $_.CommandLine -and ($_.CommandLine -match 'assistant\.(main|inference\.server)')
     } | ForEach-Object {
         Write-Host "==> Stopping dev assistant.main (PID $($_.ProcessId))..." -ForegroundColor Yellow
@@ -146,10 +168,35 @@ if ($DebugPy) {
     Write-Host "    Connecting debugpy to 127.0.0.1:$DebugPort..." -ForegroundColor Cyan
     $pyArgs += @("-m", "debugpy", "--connect", "127.0.0.1:$DebugPort")
 }
-$pyArgs += @("-m", "assistant.main", "--debug")
+$pyArgs += @("-m", "assistant.main")
+if (-not $NoDebug) {
+    $pyArgs += "--debug"
+}
 if ($ExtraArgs) {
     $pyArgs += $ExtraArgs
 }
 
-& $VenvPython @pyArgs
-exit $LASTEXITCODE
+$isolatedDir = $null
+if ($IsolatedConfig) {
+    $isolatedDir = Join-Path ([System.IO.Path]::GetTempPath()) ("vii-cfg-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
+    New-Item -ItemType Directory -Force -Path $isolatedDir | Out-Null
+    $env:VII_CONFIG_DIR = $isolatedDir
+    Write-Host "    Isolated config: $isolatedDir" -ForegroundColor Yellow
+}
+
+if ($Background) {
+    $VenvPythonW = Join-Path $VenvDir "Scripts\pythonw.exe"
+    $launchExe = if (Test-Path $VenvPythonW) { $VenvPythonW } else { $VenvPython }
+    $proc = Start-Process -FilePath $launchExe -ArgumentList $pyArgs -WorkingDirectory $env:USERPROFILE -WindowStyle Hidden -PassThru
+    Write-Host "==> Started in background (PID $($proc.Id))" -ForegroundColor Green
+    exit 0
+}
+
+try {
+    & $VenvPython @pyArgs
+    exit $LASTEXITCODE
+} finally {
+    if ($isolatedDir -and (Test-Path $isolatedDir)) {
+        Remove-Item -Recurse -Force -Path $isolatedDir -ErrorAction SilentlyContinue
+    }
+}

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Fast-launch Vii Assistant on Windows straight from live WSL source (no PyInstaller/installer).
+#
+# Usage:
+#   vii-run-dev                       # Stop existing instance and run in foreground with debug logs
+#   vii-run-dev --bg                  # Stop existing instance and launch detached (no console)
+#   vii-run-dev --isolated-config     # Use a temporary VII_CONFIG_DIR (leaves config.json untouched)
+#   vii-run-dev --debugpy             # Attach debugpy to 127.0.0.1:5678
+#   vii-run-dev --reinstall           # Force re-sync dev venv deps
+#   vii-run-dev --no-kill             # Keep existing instance running
+#   vii-run-dev -- --command toggle_recording
+set -euo pipefail
+
+SOURCE_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SOURCE_PATH")" && pwd)"
+WIN_DEV_PS1="$(wslpath -w "$SCRIPT_DIR/dev_windows.ps1")"
+
+KILL_EXISTING=1
+PS_ARGS=()
+EXTRA_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --bg|--background|-Background)
+      PS_ARGS+=("-Background")
+      shift
+      ;;
+    --debugpy|-DebugPy)
+      PS_ARGS+=("-DebugPy")
+      shift
+      ;;
+    --reinstall|--reinstall-deps|-ReinstallDeps)
+      PS_ARGS+=("-ReinstallDeps")
+      shift
+      ;;
+    --isolated-config|-IsolatedConfig)
+      PS_ARGS+=("-IsolatedConfig")
+      shift
+      ;;
+    --no-debug|-NoDebug)
+      PS_ARGS+=("-NoDebug")
+      shift
+      ;;
+    --no-kill)
+      KILL_EXISTING=0
+      shift
+      ;;
+    --sync-only|-SyncOnly)
+      PS_ARGS+=("-SyncOnly")
+      KILL_EXISTING=0
+      shift
+      ;;
+    --help|-h)
+      sed -n '2,11p' "$SOURCE_PATH" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    --)
+      shift
+      EXTRA_ARGS+=("$@")
+      break
+      ;;
+    *)
+      EXTRA_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ "$KILL_EXISTING" -eq 1 ]]; then
+  PS_ARGS+=("-KillExisting")
+fi
+
+if [[ "${#EXTRA_ARGS[@]}" -gt 0 ]]; then
+  PS_ARGS+=("${EXTRA_ARGS[@]}")
+fi
+
+cd /mnt/c
+exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$WIN_DEV_PS1" "${PS_ARGS[@]}"

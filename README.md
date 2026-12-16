@@ -24,24 +24,29 @@ systemctl --user enable --now vii-inference.service
 ## Windows desktop app & installer
 One-time prereqs on Windows PowerShell: `winget install astral-sh.uv JRSoftware.InnoSetup`
 
-Build the installer (add `-Fast` for quick `zip/1` compression during local iteration):
-```powershell
-powershell -ExecutionPolicy Bypass -File "scripts\build_windows.ps1" -Fast
-```
-Then run the generated setup wizard (includes Start Menu shortcut, optional autostart, and Add/Remove Programs uninstaller):
-```powershell
-& "$env:LOCALAPPDATA\vii-assistant-build\installer\vii-assistant-setup-0.1.0.exe"
-```
-*(Drop `-Fast` for smaller LZMA2 release builds; pass `-SkipInstaller` to build only the portable `.exe` folder.)*
-
-## WSL-first development with Windows UI testing
-Edit and run unit tests in WSL (`/home/p10/projects/misli/vii-assistant`), and invoke Windows Qt/runtime checks directly via WSL interop against the lightweight Windows venv (`%LOCALAPPDATA%\vii-assistant-dev\venv`):
+Build and silently install the packaged Windows app (also installs `vii-run-dev` on both WSL & Windows `PATH`):
 ```bash
-# Run Windows Python with PYTHONPATH pointing at live WSL vii-assistant + sivkit
-scripts/win_python.sh --isolated-config -c "import assistant.services.config_file_adapter as c; print(c.CONFIG_DIR)"
+# From WSL (fast zip/1 build + silent upgrade + launch):
+scripts/install_windows.sh
 
-# Launch the Windows desktop app from live WSL source
-cd /mnt/c && powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w scripts/dev_windows.ps1)" -KillExisting
+# Or only bootstrap the lightweight Windows dev venv + `vii-run-dev` (seconds, no installer):
+scripts/install_windows.sh --dev-only
+```
+Or directly from Windows PowerShell:
+```powershell
+powershell -ExecutionPolicy Bypass -File "scripts\install_windows.ps1"
+```
+*(Pass `--release` / `-Release` for smaller LZMA2 builds, `--no-launch` / `-NoLaunch` to skip auto-launch, or `--interactive` / `-Interactive` to run the GUI wizard.)*
+
+## Fast dev launch (`vii-run-dev`) & WSL-first testing
+Edit and run unit tests in WSL (`/home/p10/projects/misli/vii-assistant`), and start a live Windows GUI instance in ~1 second (no PyInstaller/Inno Setup wait) via `vii-run-dev` from **either WSL or Windows**:
+```bash
+vii-run-dev                     # Stop any running instance and launch from live WSL source
+vii-run-dev --bg                # Launch detached in the background (Windows: vii-run-dev -Background)
+vii-run-dev --isolated-config   # Use a temporary VII_CONFIG_DIR (leaves config.json untouched)
+
+# Run ad-hoc Windows Python scripts/tests directly from WSL
+scripts/win_python.sh --isolated-config -c "import assistant.services.config_file_adapter as c; print(c.CONFIG_DIR)"
 ```
 `--isolated-config` sets `VII_CONFIG_DIR` to a temporary directory on Windows NTFS so tests never touch `%USERPROFILE%\.config\vii-assistant\config.json`. For direct WSL→Windows `127.0.0.1` loopback, set `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig` (active after `wsl --shutdown`).
 
