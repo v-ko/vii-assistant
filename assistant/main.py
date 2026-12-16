@@ -3,6 +3,7 @@ import time
 _T_START = time.perf_counter()
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,19 +25,19 @@ DEFAULT_DESKTOP_SERVER_PORT = 51177
 
 @click.command()
 @click.option("--command", help="Command to send to the running instance")
+@click.option("--debug", is_flag=True, help="Enable verbose DEBUG logging")
 @click.option(
     "--measure-command-send-time",
     is_flag=True,
     hidden=True,
     help="Show notify-send with command send timing",
 )
-def main(command, measure_command_send_time):
+def main(command, debug, measure_command_send_time):
     """Screenshot Assistant with HTTP API support."""
-    configure_logging()
     signal.signal(signal.SIGINT, signal.SIG_DFL)
 
-    # If a command is specified, try to send it to a running instance
-    # Check if an instance is already running
+    # Fast single-instance / --command path: avoid importing PySide6 or touching
+    # the desktop log file on every CLI command invocation.
     if port_is_taken(DEFAULT_DESKTOP_SERVER_PORT):
         print(f"An instance is already running on port {DEFAULT_DESKTOP_SERVER_PORT}.")
 
@@ -44,15 +45,18 @@ def main(command, measure_command_send_time):
             success = send_command(DEFAULT_DESKTOP_SERVER_PORT, command)
             if measure_command_send_time:
                 elapsed_ms = (time.perf_counter() - _T_START) * 1000
-                subprocess.Popen(
-                    [
-                        "notify-send",
-                        "-t",
-                        "3000",
-                        "vii --command timing",
-                        f"{command}: {elapsed_ms:.0f}ms",
-                    ]
-                )
+                timing_msg = f"{command}: {elapsed_ms:.0f}ms"
+                print(timing_msg)
+                if shutil.which("notify-send"):
+                    subprocess.Popen(
+                        [
+                            "notify-send",
+                            "-t",
+                            "3000",
+                            "vii --command timing",
+                            timing_msg,
+                        ]
+                    )
             sys.exit(0 if success else 1)
 
         else:
@@ -70,6 +74,16 @@ def main(command, measure_command_send_time):
             )
 
         sys.exit(1)
+
+    import logging
+
+    from assistant.constants import LOGS_DIR
+
+    configure_logging(
+        level=logging.DEBUG if debug else None,
+        log_file=LOGS_DIR / "vii-assistant.log",
+        capture_qt=True,
+    )
 
     from PySide6.QtWebEngineQuick import QtWebEngineQuick
 

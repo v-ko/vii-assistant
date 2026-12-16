@@ -1,8 +1,14 @@
 """One-shot app initialization — services, view models, and Qt app for the assistant."""
 
+from __future__ import annotations
+
+from typing import Any
+
+from PySide6.QtCore import QTimer
 from sivkit.storage.starlette_sync import StarletteSyncEndpoint
 
 from assistant.actions.recording import set_call_active, set_transcribing_active
+from assistant.actions.terminal import toggle_terminal
 from assistant.agents.dictation import PhoneDictationService
 from assistant.agents.service import AgentSessionService
 from assistant.agents.t3_backend import T3Backend
@@ -14,10 +20,15 @@ from assistant.app.headless_app import ViiHeadlessApp
 from assistant.app.qml_app import ViiQmlApp
 from assistant.app.view_state import AppViewState
 from assistant.constants import MAX_SAVED_RECORDINGS, RECORDINGS_DIR
-from assistant.procedures.snippet import handle_snippet_result
+from assistant.procedures.recording import toggle_recording
+from assistant.procedures.snippet import handle_snippet_result, start_snippet
 from assistant.projections import project_inference_status
 from assistant.services.audio_recording import AudioRecordingService
 from assistant.services.experiments_manager import ExperimentsManager
+from assistant.services.global_hotkeys import (
+    GLOBAL_HOTKEYS_SUPPORTED,
+    GlobalHotkeyService,
+)
 from assistant.services.screen_share import ScreenShareService
 from assistant.services.spectrum_meter import SpectrumMeter
 from assistant.services.transcription_chunking import (
@@ -101,6 +112,8 @@ def init_app(facade) -> ViiQmlApp:
         overlap_duration_s=OVERLAP_DURATION_S,
         selected_device_id=cfg.input_device,
     )
+    qt_app.aboutToQuit.connect(facade._audio_recording_service.shutdown)
+    QTimer.singleShot(1500, facade._audio_recording_service.warmup)
     # ARS reacts to input device changes via VS signal
     app_state.settings_modal_VS.transcription_section_vs.selected_input_device_changed.connect(
         lambda: setattr(
@@ -171,6 +184,25 @@ def init_app(facade) -> ViiQmlApp:
 
     # Phase 4: Wire projectors
     facade.init_qt_app()
+
+    # Phase 4b: Windows global hotkeys (no-op on Linux)
+    if GLOBAL_HOTKEYS_SUPPORTED:
+        hotkey_service = GlobalHotkeyService(
+            {
+                "toggle_recording": toggle_recording,
+                "toggle_terminal": toggle_terminal,
+                "snippet": start_snippet,
+            }
+        )
+        facade._global_hotkeys = hotkey_service
+        hotkeys_vs = app_state.settings_modal_VS.hotkeys_section_vs
+
+        def _apply_hotkeys() -> None:
+            hotkeys_vs.errors = hotkey_service.apply_bindings(hotkeys_vs.bindings)
+
+        hotkeys_vs.bindings_changed.connect(_apply_hotkeys)
+        _apply_hotkeys()
+        qt_app.aboutToQuit.connect(hotkey_service.shutdown)
 
     # Phase 5: Inference status — service-owned polling + session policy
     _wire_inference_status(

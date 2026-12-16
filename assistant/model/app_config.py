@@ -3,6 +3,8 @@ from __future__ import annotations
 import attrs
 from sivkit import Entity, entity_type
 
+from assistant.services.global_hotkeys import DEFAULT_HOTKEYS
+
 
 @entity_type
 class ViiConfig(Entity):
@@ -27,6 +29,8 @@ class ViiConfig(Entity):
     # (shared between desktop /sessions/ and the phone app via synced AgentSettings).
     agent_defaults: dict = attrs.Factory(dict)
     inference_server_url: str = ""
+    # Windows global hotkey bindings (ignored on Linux where WM shortcuts invoke --command).
+    hotkeys: dict = attrs.Factory(lambda: dict(DEFAULT_HOTKEYS))
 
     @property
     def input_device(self) -> str:

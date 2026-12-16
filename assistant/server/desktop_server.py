@@ -113,6 +113,7 @@ class DesktopServer:
             host="127.0.0.1",
             port=self.port,
             log_level="info",
+            log_config=None,
             timeout_graceful_shutdown=2,
         )
         self.server = _LoopServer(config=config)

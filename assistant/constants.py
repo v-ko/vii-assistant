@@ -1,12 +1,28 @@
 """Deployment constants resolved at import time."""
 
 import os
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import QStandardPaths
+from PySide6.QtCore import QCoreApplication, QStandardPaths
 
-# Load .env from project root (sibling of this package)
-_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+if not QCoreApplication.applicationName():
+    QCoreApplication.setApplicationName("vii-assistant")
+
+# Root directory for bundled resources (repo root in dev, sys._MEIPASS when frozen)
+BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+PACKAGE_DIR = (
+    BUNDLE_ROOT / "assistant"
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+
+# Load .env from project root (sibling of this package, or next to executable when frozen)
+_ENV_FILE = (
+    Path(sys.executable).resolve().parent / ".env"
+    if getattr(sys, "frozen", False)
+    else BUNDLE_ROOT / ".env"
+)
 if _ENV_FILE.is_file():
     for _line in _ENV_FILE.read_text().splitlines():
         _line = _line.strip()
@@ -32,18 +48,19 @@ INFERENCE_WS_URL = (
 APP_DATA_DIR = Path(
     QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
 )
+LOGS_DIR = APP_DATA_DIR / "logs"
 RECORDINGS_DIR = APP_DATA_DIR / "transcription_recordings"
 CHAT_BLOBS_DIR = APP_DATA_DIR / "chat_blobs"
 MAX_SAVED_RECORDINGS = 5
 
 # Experiment configs (project root level)
-EXPERIMENTS_DIR = Path(__file__).resolve().parent.parent / "experiments"
+EXPERIMENTS_DIR = BUNDLE_ROOT / "experiments"
 
 # vii's web page build (`npm run build:vii` at the repo root)
-WEB_APP_DIST = Path(__file__).resolve().parent / "web" / "_web_app_dist"
+WEB_APP_DIST = PACKAGE_DIR / "web" / "_web_app_dist"
 
 # Experiment run outputs (results, sample images, stats)
 EXPERIMENT_RESULTS_DIR = Path.home() / "vii" / "experiments"
 
 # Agents directory (project root level)
-AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents"
+AGENTS_DIR = BUNDLE_ROOT / "agents"

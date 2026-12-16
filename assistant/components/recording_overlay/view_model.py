@@ -67,6 +67,7 @@ class RecordingOverlayViewModel(QObject):
         old_vs = self._view_state
 
         if old_vs is not None:
+            old_vs.recording_arming_changed.disconnect(self._sync)
             old_vs.recording_active_changed.disconnect(self._sync)
             old_vs.transcribing_active_changed.disconnect(self._sync)
             old_vs.call_active_changed.disconnect(self._sync)
@@ -74,6 +75,7 @@ class RecordingOverlayViewModel(QObject):
         self._view_state = new_vs
 
         if new_vs is not None:
+            new_vs.recording_arming_changed.connect(self._sync)
             new_vs.recording_active_changed.connect(self._sync)
             new_vs.transcribing_active_changed.connect(self._sync)
             new_vs.call_active_changed.connect(self._sync)

@@ -206,6 +206,13 @@ def set_inference_server_url(url: str) -> None:
     vii.update_config(cfg)
 
 
+@action("terminal.set_hotkey")
+def set_hotkey(action_name: str, shortcut: str) -> None:
+    cfg = vii.get_config()
+    cfg.hotkeys = {**cfg.hotkeys, action_name: shortcut.strip()}
+    vii.update_config(cfg)
+
+
 @action("terminal.show_context_debug")
 def show_context_debug(focus_mode: str, text: str) -> None:
     vii.app.app_view_model.context_debug_ready.emit(focus_mode, text)
@@ -229,6 +236,14 @@ def open_app_config() -> None:
     config_path = CONFIG_FILE
     if config_path.exists():
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(config_path)))
+
+
+@action("terminal.open_logs_folder")
+def open_logs_folder() -> None:
+    from assistant.constants import LOGS_DIR
+
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOGS_DIR)))
 
 
 @action("terminal.open_focus_mode_prompt")

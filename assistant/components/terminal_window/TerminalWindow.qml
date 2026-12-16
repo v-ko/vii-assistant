@@ -13,7 +13,7 @@ Window {
     y: appVM.primaryScreenInfo ? appVM.primaryScreenInfo.y : 0
     visible: false
     color: "transparent"
-    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+    flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
 
     // Clip so nothing is visible outside the window area
     Item {

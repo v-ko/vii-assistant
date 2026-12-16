@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from subprocess import DEVNULL, Popen
 
 import numpy as np
 from PySide6.QtCore import QTimer
@@ -18,6 +17,7 @@ from PySide6.QtGui import QGuiApplication
 from assistant.facade import vii
 from assistant.services.input_control import send_paste_shortcut
 from assistant.services.transcription_lock import transcription_lock
+from assistant.utils.notifications import notify_user
 
 log = logging.getLogger(__name__)
 
@@ -58,13 +58,15 @@ def toggle_recording() -> None:
     _chunk_queue = queue
     _pending_snippets = []
 
-    # Connect signals BEFORE start() so we don't miss early data
+    # Connect signals BEFORE start() so we don't miss early data or start errors
     rec.chunk_ready.connect(_on_chunk_ready)
     rec.recording_stopped.connect(_on_recording_stopped)
+    rec.recording_error.connect(_on_recording_error)
     rec.start()
 
     if not rec.is_recording:
         log.error("Recording failed to start")
+        _on_recording_error("Could not start audio recording.")
         _on_recording_stopped()
         _chunk_queue = None
         transcription_lock.release("desktop")
@@ -118,8 +120,17 @@ def _on_recording_stopped() -> None:
             rec.recording_stopped.disconnect(_on_recording_stopped)
         except (RuntimeError, TypeError):
             pass
+        try:
+            rec.recording_error.disconnect(_on_recording_error)
+        except (RuntimeError, TypeError):
+            pass
 
     QTimer.singleShot(0, _disconnect)
+
+
+def _on_recording_error(message: str) -> None:
+    """Notify the user when audio capture cannot start or fails mid-recording."""
+    notify_user("VII Recording Error", message[:240], level="error")
 
 
 # When True, transcription output is pasted chunk-by-chunk as it arrives.
@@ -242,12 +253,4 @@ def _paste_text(text: str) -> None:
 
 def _notify_error(message: str) -> None:
     """Send desktop notification about transcription failure."""
-    try:
-        Popen(
-            ["notify-send", "VII Transcription Error", message[:200]],
-            start_new_session=True,
-            stdout=DEVNULL,
-            stderr=DEVNULL,
-        )
-    except Exception:
-        pass
+    notify_user("VII Transcription Error", message[:200], level="error")

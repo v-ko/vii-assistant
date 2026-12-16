@@ -32,7 +32,7 @@ Window {
             anchors.centerIn: parent
             sourceComponent: {
                 var mode = recordingOverlayVM ? recordingOverlayVM.ui_mode : ""
-                if (mode === "recording" || mode === "call")
+                if (mode === "recording" || mode === "arming" || mode === "call")
                     return barsComponent
                 if (mode === "transcribing")
                     return transcribingComponent
@@ -47,6 +47,7 @@ Window {
             id: bars
             spacing: 3
             readonly property bool inCall: recordingOverlayVM.ui_mode === "call"
+            readonly property bool arming: recordingOverlayVM.ui_mode === "arming"
 
             // Phone badge when transcribing from the phone audio channel
             Text {
@@ -65,14 +66,46 @@ Window {
             Repeater {
                 model: 10
                 Rectangle {
+                    id: bar
                     width: 5
                     radius: 2.5
-                    height: Math.max(4, recordingOverlayVM.bar_levels[index] * 28)
+                    property real armingScale: 0.55
+                    height: bars.arming
+                        ? 8 * armingScale
+                        : Math.max(4, recordingOverlayVM.bar_levels[index] * 28)
+                    opacity: bars.arming ? (0.35 + 0.35 * (armingScale - 0.55)) : 1.0
                     anchors.verticalCenter: parent.verticalCenter
-                    color: bars.inCall ? "#ff4d5e" : "#44ff88"
+                    color: bars.arming ? "#9ca3af" : (bars.inCall ? "#ff4d5e" : "#44ff88")
 
+                    Behavior on color {
+                        ColorAnimation { duration: 150 }
+                    }
                     Behavior on height {
+                        enabled: !bars.arming
                         NumberAnimation { duration: 80; easing.type: Easing.OutQuad }
+                    }
+
+                    SequentialAnimation on armingScale {
+                        running: bars.arming
+                        loops: Animation.Infinite
+                        PauseAnimation {
+                            duration: Math.min(index, 9 - index) * 70
+                        }
+                        NumberAnimation {
+                            from: 0.55
+                            to: 1.5
+                            duration: 420
+                            easing.type: Easing.InOutSine
+                        }
+                        NumberAnimation {
+                            from: 1.5
+                            to: 0.55
+                            duration: 420
+                            easing.type: Easing.InOutSine
+                        }
+                        PauseAnimation {
+                            duration: (4 - Math.min(index, 9 - index)) * 70
+                        }
                     }
                 }
             }

@@ -106,6 +106,92 @@ Popup {
                         text: "Open app config"
                         onClicked: appVM.openAppConfig()
                     }
+
+                    Button {
+                        text: "Open logs folder"
+                        onClicked: appVM.openLogsFolder()
+                    }
+                }
+
+                // ── Global Hotkeys (Windows only) ──
+                ColumnLayout {
+                    visible: settingsModalVM && settingsModalVM.globalHotkeysSupported
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 1
+                        color: palette.mid
+                        opacity: 0.4
+                    }
+
+                    Label {
+                        text: "Global Hotkeys"
+                        font.pixelSize: 15
+                        font.bold: true
+                        color: palette.text
+                    }
+
+                    Label {
+                        text: "System-wide shortcuts (e.g. Ctrl+Alt+R, Alt+Shift+T, F9). Leave blank to disable."
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                        font.pixelSize: 12
+                        color: palette.text
+                        opacity: 0.8
+                    }
+
+                    Repeater {
+                        model: [
+                            { action: "toggle_recording", label: "Toggle Recording:", placeholder: "e.g. Ctrl+Space" },
+                            { action: "toggle_terminal", label: "Toggle Terminal:", placeholder: "e.g. Alt+`" },
+                            { action: "snippet", label: "Snippet Tool:", placeholder: "e.g. Ctrl+Q" }
+                        ]
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Label {
+                                    text: modelData.label
+                                    Layout.preferredWidth: 130
+                                    color: palette.text
+                                }
+
+                                TextField {
+                                    id: hotkeyField
+                                    Layout.fillWidth: true
+                                    placeholderText: modelData.placeholder
+                                    text: settingsModalVM && settingsModalVM.hotkeyBindings
+                                          ? (settingsModalVM.hotkeyBindings[modelData.action] || "")
+                                          : ""
+                                    onAccepted: if (settingsModalVM) settingsModalVM.setHotkey(modelData.action, text)
+                                }
+
+                                Button {
+                                    text: "Apply"
+                                    onClicked: if (settingsModalVM) settingsModalVM.setHotkey(modelData.action, hotkeyField.text)
+                                }
+                            }
+
+                            Label {
+                                property string err: settingsModalVM && settingsModalVM.hotkeyErrors
+                                                     ? (settingsModalVM.hotkeyErrors[modelData.action] || "")
+                                                     : ""
+                                visible: err !== ""
+                                text: err
+                                font.pixelSize: 11
+                                color: "#f44336"
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                    }
                 }
 
                 Item { Layout.fillHeight: true }
@@ -491,9 +577,7 @@ Popup {
                         keys: ["text/uri-list"]
                         onDropped: function(drop) {
                             if (drop.hasUrls && drop.urls.length > 0) {
-                                var path = drop.urls[0].toString()
-                                if (path.startsWith("file://")) path = path.substring(7)
-                                settingsModalVM.transcribeFile(path)
+                                settingsModalVM.transcribeFile(drop.urls[0].toString())
                             }
                         }
                     }
@@ -770,12 +854,6 @@ Popup {
         id: fileDialog
         title: "Select audio file"
         nameFilters: ["Audio files (*.wav *.flac *.mp3 *.ogg *.m4a)", "All files (*)"]
-        onAccepted: {
-            var path = selectedFile.toString()
-            if (path.startsWith("file://")) {
-                path = path.substring(7)
-            }
-            settingsModalVM.transcribeFile(path)
-        }
+        onAccepted: settingsModalVM.transcribeFile(selectedFile.toString())
     }
 }

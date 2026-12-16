@@ -27,8 +27,28 @@ def set_overlay_visible(visible: bool) -> None:
 
 def _maybe_hide(vs: RecordingOverlayViewState) -> None:
     """Hide overlay when all modes are inactive."""
-    if not vs.recording_active and not vs.transcribing_active and not vs.call_active:
+    if (
+        not vs.recording_arming
+        and not vs.recording_active
+        and not vs.transcribing_active
+        and not vs.call_active
+    ):
         set_overlay_visible(False)
+
+
+@action("recording.set_recording_arming")
+def set_recording_arming(active: bool) -> None:
+    """Update recording_arming flag on the overlay view state."""
+    vs = vii.app.view_state.recording_overlay_VS
+    if vs is None:
+        if active:
+            set_overlay_visible(True)
+            vs = vii.app.view_state.recording_overlay_VS
+            assert vs is not None
+        else:
+            return
+    vs.recording_arming = active
+    _maybe_hide(vs)
 
 
 @action("recording.set_recording_active")
@@ -43,6 +63,8 @@ def set_recording_active(active: bool) -> None:
         else:
             return
     vs.recording_active = active
+    if active:
+        vs.recording_arming = False
     _maybe_hide(vs)
 
 

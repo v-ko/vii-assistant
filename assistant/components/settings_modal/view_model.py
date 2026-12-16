@@ -22,6 +22,7 @@ from assistant.actions.phone import (
     start_pairing,
 )
 from assistant.actions.terminal import (
+    set_hotkey,
     set_inference_server_url,
     set_input_device,
     set_settings_modal_visible,
@@ -38,6 +39,7 @@ from assistant.procedures.models import (
 )
 from assistant.procedures.transcription import transcribe_file
 from assistant.services.audio_recording import AudioRecordingService
+from assistant.services.global_hotkeys import GLOBAL_HOTKEYS_SUPPORTED
 
 if TYPE_CHECKING:
     from assistant.app.view_state import AppViewState
@@ -60,6 +62,8 @@ class SettingsModalViewModel(QObject):
     asr_active_model_changed = Signal()
     asr_activating_model_changed = Signal()
     asr_error_changed = Signal()
+    hotkeys_changed = Signal()
+    hotkey_errors_changed = Signal()
 
     def __init__(self, app_state: AppViewState, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -70,6 +74,8 @@ class SettingsModalViewModel(QObject):
         vs.server_section_vs.inference_server_url_changed.connect(
             self.inference_server_url_changed
         )
+        vs.hotkeys_section_vs.bindings_changed.connect(self.hotkeys_changed)
+        vs.hotkeys_section_vs.errors_changed.connect(self.hotkey_errors_changed)
         vs.asr_models_section_vs.models_changed.connect(self.asr_models_changed)
         vs.asr_models_section_vs.active_model_changed.connect(
             self.asr_active_model_changed
@@ -187,6 +193,18 @@ class SettingsModalViewModel(QObject):
     def asrErrorMessage(self) -> str:
         return vii.app.view_state.settings_modal_VS.asr_models_section_vs.error_message
 
+    @Property(bool, constant=True)
+    def globalHotkeysSupported(self) -> bool:
+        return GLOBAL_HOTKEYS_SUPPORTED
+
+    @Property("QVariantMap", notify=hotkeys_changed)
+    def hotkeyBindings(self) -> dict:
+        return vii.app.view_state.settings_modal_VS.hotkeys_section_vs.bindings
+
+    @Property("QVariantMap", notify=hotkey_errors_changed)
+    def hotkeyErrors(self) -> dict:
+        return vii.app.view_state.settings_modal_VS.hotkeys_section_vs.errors
+
     def _set_push_test_status(self, message: str) -> None:
         if self._push_test_status != message:
             self._push_test_status = message
@@ -221,6 +239,10 @@ class SettingsModalViewModel(QObject):
     @Slot(str)
     def setInferenceServerUrl(self, url: str) -> None:
         set_inference_server_url(url)
+
+    @Slot(str, str)
+    def setHotkey(self, action_name: str, shortcut: str) -> None:
+        set_hotkey(action_name, shortcut)
 
     @Slot(str, str, str)
     def setPhoneAccount(self, service: str, account: str, password: str) -> None:
@@ -275,6 +297,10 @@ class SettingsModalViewModel(QObject):
     @Slot(str)
     def transcribeFile(self, file_path: str) -> None:
         """Start transcription of the given audio file."""
+        if file_path.startswith("file://"):
+            local = QUrl(file_path).toLocalFile()
+            if local:
+                file_path = local
         transcribe_file(file_path)
 
     @Slot()

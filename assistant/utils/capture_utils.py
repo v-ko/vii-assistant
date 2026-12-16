@@ -3,15 +3,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import uuid
 from typing import Optional
 
 from PySide6.QtCore import SLOT, QObject, QRect, QUrl, Slot
-from PySide6.QtDBus import (
-    QDBusConnection,
-    QDBusMessage,
-    QDBusPendingCallWatcher,
-)
 from PySide6.QtGui import QGuiApplication, QImage, QPixmap, QScreen
 
 log = logging.getLogger(__name__)
@@ -38,6 +34,8 @@ def clipboard_image() -> Optional[QPixmap]:
 
 def use_portal_screenshots() -> bool:
     """Qt can't grab the desktop on Wayland; VII_SCREENSHOT_BACKEND=portal|qt overrides."""
+    if not sys.platform.startswith("linux"):
+        return False
     backend = os.environ.get("VII_SCREENSHOT_BACKEND", "").strip().lower()
     if backend:
         return backend == "portal"
@@ -100,13 +98,19 @@ class _PortalRequest(QObject):
         if not self._future.done():
             self._future.set_result((code, results))
 
-    def on_call_finished(self, watcher: QDBusPendingCallWatcher) -> None:
+    def on_call_finished(self, watcher) -> None:
         if watcher.isError() and not self._future.done():
             self._future.set_exception(RuntimeError(watcher.error().message()))
 
 
 async def _portal_screenshot() -> Optional[QImage]:
     """Non-interactive org.freedesktop.portal.Screenshot of the whole desktop."""
+    from PySide6.QtDBus import (
+        QDBusConnection,
+        QDBusMessage,
+        QDBusPendingCallWatcher,
+    )
+
     bus = QDBusConnection.sessionBus()
     token = f"vii_{uuid.uuid4().hex}"
     sender = bus.baseService().lstrip(":").replace(".", "_")

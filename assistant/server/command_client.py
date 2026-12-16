@@ -1,8 +1,11 @@
 import http.client  # shaves 100ms off command-issue app runs compared to requests
 import os
+import socket
+import sys
 import tempfile
 from pathlib import Path
 
+DESKTOP_SERVER_HOST = "127.0.0.1"
 DESKTOP_TOKEN_FILE = Path.home() / ".config" / "vii-assistant" / "desktop-token"
 
 _SIMPLE_POST_COMMANDS = {
@@ -24,7 +27,8 @@ def write_desktop_token(token: str, token_file: Path = DESKTOP_TOKEN_FILE) -> No
             dir=token_file.parent, prefix=".desktop-token.", suffix=".tmp"
         )
         try:
-            os.fchmod(fd, 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(token)
                 fh.flush()
@@ -64,14 +68,20 @@ def read_desktop_token(token_file: Path = DESKTOP_TOKEN_FILE) -> str:
 
 
 def port_is_taken(port: int) -> bool:
-    try:
-        conn = http.client.HTTPConnection("localhost", port, timeout=0.5)
-        conn.request("GET", "/health")
-        conn.getresponse()
-        conn.close()
-        return True
-    except (ConnectionRefusedError, OSError, http.client.HTTPException):
-        return False
+    """Return True if *port* on 127.0.0.1 is already bound.
+
+    Uses a local bind probe instead of an HTTP connect so unused ports
+    return in <1 ms on Windows (where TCP loopback retries SYN packets
+    for ~2 s before returning ECONNREFUSED).
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        if sys.platform != "win32":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((DESKTOP_SERVER_HOST, port))
+            return False
+        except OSError:
+            return True
 
 
 def send_command(
@@ -83,7 +93,7 @@ def send_command(
             if not token:
                 print(f"Could not read desktop server token from {token_file}")
                 return False
-            conn = http.client.HTTPConnection("localhost", port, timeout=2)
+            conn = http.client.HTTPConnection(DESKTOP_SERVER_HOST, port, timeout=2)
             conn.request(
                 "POST",
                 f"/{command_name}",
@@ -96,5 +106,5 @@ def send_command(
             print(f"Unknown command: {command_name}")
             return False
     except (ConnectionRefusedError, OSError, http.client.HTTPException):
-        print(f"Could not connect to server at localhost:{port}")
+        print(f"Could not connect to server at {DESKTOP_SERVER_HOST}:{port}")
         return False

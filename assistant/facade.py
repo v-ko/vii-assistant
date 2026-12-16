@@ -18,6 +18,7 @@ from assistant.projections import (
     reset_asr_models,
 )
 from assistant.services.config_file_adapter import CONFIG_FILE, ConfigFileAdapter
+from assistant.services.global_hotkeys import DEFAULT_HOTKEYS
 from assistant.utils.misc import get_screen_by_name
 
 if TYPE_CHECKING:
@@ -98,6 +99,10 @@ class Facade:
             },
             agent_defaults=config_data.get("agent_defaults", {}),
             inference_server_url=inference_url,
+            hotkeys={
+                **DEFAULT_HOTKEYS,
+                **(config_data.get("hotkeys") or {}),
+            },
         )
         self._config_store.insert_one(entity)
 
@@ -294,6 +299,7 @@ class Facade:
         ts_vs = settings_modal_vs.transcription_section_vs
         phone_vs = settings_modal_vs.phone_section_vs
         server_vs = settings_modal_vs.server_section_vs
+        hotkeys_vs = settings_modal_vs.hotkeys_section_vs
 
         def _on_config_changed(delta: Delta, origin: Origin | None = None) -> None:
             cfg = self.get_config()
@@ -302,7 +308,7 @@ class Facade:
             ):
                 self.inference_client.base_url = cfg.inference_server_url
                 reset_asr_models(settings_modal_vs.asr_models_section_vs)
-            project_config(cfg, settings_state, ts_vs, phone_vs, server_vs)
+            project_config(cfg, settings_state, ts_vs, phone_vs, server_vs, hotkeys_vs)
 
         self._config_store.add_on_changes_callback(_on_config_changed)
 
@@ -322,7 +328,9 @@ class Facade:
                 settings_state.selected_experiment_config = configs[0].path
 
         # Run projector once for initial seeding
-        project_config(self.get_config(), settings_state, ts_vs, phone_vs, server_vs)
+        project_config(
+            self.get_config(), settings_state, ts_vs, phone_vs, server_vs, hotkeys_vs
+        )
 
         settings_state._project_manager = self.project_manager
         settings_state.reload_project_documents()

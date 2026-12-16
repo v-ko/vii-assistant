@@ -50,6 +50,7 @@ class ConfigFileAdapter:
             "phone": entity.phone,
             "agent_defaults": entity.agent_defaults,
             "inference_server_url": entity.inference_server_url,
+            "hotkeys": getattr(entity, "hotkeys", {}),
         }
 
         tmp_path: str | None = None
@@ -60,7 +61,8 @@ class ConfigFileAdapter:
                 dir=CONFIG_DIR, prefix=".config.", suffix=".tmp"
             )
             try:
-                os.fchmod(fd, 0o600)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     json.dump(data, fh, indent=2)
                     fh.flush()

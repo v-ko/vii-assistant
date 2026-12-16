@@ -79,7 +79,12 @@ def project_screen_layout(
 
 
 def project_config(
-    cfg: ViiConfig, settings_vs, transcription_vs, phone_vs, server_vs=None
+    cfg: ViiConfig,
+    settings_vs,
+    transcription_vs,
+    phone_vs,
+    server_vs=None,
+    hotkeys_vs=None,
 ) -> None:
     """Project AppConfig changes onto view states.
 
@@ -96,6 +101,9 @@ def project_config(
 
     if server_vs is not None:
         server_vs.inference_server_url = cfg.inference_server_url
+
+    if hotkeys_vs is not None:
+        hotkeys_vs.bindings = cfg.hotkeys
 
 
 # ── Inference status projector ─────────────────────────────────────

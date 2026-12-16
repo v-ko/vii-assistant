@@ -163,6 +163,40 @@ class AsrModelsSectionViewState(QObject):
         self.downloading_count_changed.emit()
 
 
+class HotkeysSectionViewState(QObject):
+    """State for Windows global hotkeys in the settings modal."""
+
+    bindings_changed = Signal()
+    errors_changed = Signal()
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._bindings: dict[str, str] = {}
+        self._errors: dict[str, str] = {}
+
+    @property
+    def bindings(self) -> dict[str, str]:
+        return self._bindings
+
+    @bindings.setter
+    def bindings(self, value: dict[str, str]) -> None:
+        if self._bindings == value:
+            return
+        self._bindings = dict(value)
+        self.bindings_changed.emit()
+
+    @property
+    def errors(self) -> dict[str, str]:
+        return self._errors
+
+    @errors.setter
+    def errors(self, value: dict[str, str]) -> None:
+        if self._errors == value:
+            return
+        self._errors = dict(value)
+        self.errors_changed.emit()
+
+
 class SettingsModalViewState(QObject):
     """Top-level view state for the settings modal."""
 
@@ -174,6 +208,7 @@ class SettingsModalViewState(QObject):
         self.phone_section_vs = PhoneSectionViewState(parent=self)
         self.server_section_vs = ServerSectionViewState(parent=self)
         self.asr_models_section_vs = AsrModelsSectionViewState(parent=self)
+        self.hotkeys_section_vs = HotkeysSectionViewState(parent=self)
         self._visible: bool = False
 
     @property

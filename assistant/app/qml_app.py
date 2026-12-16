@@ -1,10 +1,11 @@
 import logging
+import os
 import sys
-from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QUrl
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap, QScreen
 from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
+from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from sivkit.loop import set_main_loop
 from sivkit.platform.qt_widgets.qt_main_loop import QtMainLoop
@@ -19,20 +20,24 @@ from assistant.components.settings_modal.view_model import SettingsModalViewMode
 from assistant.components.snippet_overlay.view_model import SnippetViewModel
 from assistant.components.terminal_window.view_state import TerminalViewState
 from assistant.components.vision_overlay.widget import ModelVisionOverlay
+from assistant.constants import PACKAGE_DIR
 from assistant.facade import vii
 from assistant.projections import project_screen_layout
 from assistant.utils.misc import get_screen_by_name
 
 log = logging.getLogger(__name__)
 
-QML_DIR = Path(__file__).resolve().parent.parent / "components"
+QML_DIR = PACKAGE_DIR / "components"
 TRAY_ICON_GLYPH = "\u2164"  # ROMAN NUMERAL FIVE
 
 
 class ViiQmlApp(QApplication):
 
     def __init__(self, view_state: AppViewState):
+        if not os.environ.get("QT_QUICK_CONTROLS_STYLE"):
+            QQuickStyle.setStyle("Fusion")
         super().__init__(sys.argv)
+        self.styleHints().colorSchemeChanged.connect(self._on_color_scheme_changed)
         set_main_loop(QtMainLoop(self))
         self.setQuitOnLastWindowClosed(False)
 
@@ -139,6 +144,10 @@ class ViiQmlApp(QApplication):
     def _on_tray_icon_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             toggle_terminal()
+
+    def _on_color_scheme_changed(self, _scheme=None) -> None:
+        if hasattr(self, "tray_icon"):
+            self.tray_icon.setIcon(self._glyph_icon(TRAY_ICON_GLYPH))
 
     def bind_screen_overlay(self, initial_screen_name: str):
         if self.overlay is None:

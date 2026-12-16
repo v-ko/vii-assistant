@@ -286,7 +286,8 @@ class ModelRegistryService:
                 dir=self._state_file.parent, prefix=".inference_state.", suffix=".tmp"
             )
             try:
-                os.fchmod(fd, 0o600)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     json.dump(payload, fh, indent=2)
                     fh.flush()

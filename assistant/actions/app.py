@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from subprocess import DEVNULL, Popen
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QClipboard, QDesktopServices, QGuiApplication
@@ -11,6 +10,7 @@ from assistant.facade import raise_on_session_inactive, vii
 from assistant.inference.context import TextMessage
 from assistant.services.ocr import ocr_sync, start_ocr
 from assistant.utils.capture_utils import clipboard_image
+from assistant.utils.notifications import notify_user
 
 
 def ocr_clipboard() -> None:
@@ -19,22 +19,13 @@ def ocr_clipboard() -> None:
     Side effects:
     - Sets assistant_working during async worker
     - On completion, copies recognized text to both standard & selection clipboards
-    - Writes first line notification via system notification if available
+    - Shows a desktop tray notification with the first line or error message
     """
     pixmap = clipboard_image()
     if not pixmap:
         msg = "No image found in clipboard for OCR"
         vii.app.terminal_state.output_text = msg
-        # Attempt desktop notification mirroring success path UX
-        try:  # pragma: no cover (depends on notify-send availability)
-            Popen(
-                ["notify-send", "Assistant OCR", msg],
-                start_new_session=True,
-                stdout=DEVNULL,
-                stderr=DEVNULL,
-            )
-        except Exception:
-            pass
+        notify_user("Assistant OCR", msg, level="info")
         return
 
     settings = vii.app.view_state.settings_VS
@@ -46,7 +37,8 @@ def ocr_clipboard() -> None:
         try:
             cb = QGuiApplication.clipboard()
             cb.setText(text, QClipboard.Mode.Clipboard)
-            cb.setText(text, QClipboard.Mode.Selection)
+            if cb.supportsSelection():
+                cb.setText(text, QClipboard.Mode.Selection)
             notify_text = text
         except Exception as e:  # pragma: no cover
             text_local = f"{text}\n(Clipboard copy failed: {e})"
@@ -61,20 +53,17 @@ def ocr_clipboard() -> None:
             )
             if len(snippet) > 120:
                 snippet = f"{snippet[:117]}..."
-            try:
-                Popen(
-                    ["notify-send", "Assistant OCR", snippet],
-                    start_new_session=True,
-                    stdout=DEVNULL,
-                    stderr=DEVNULL,
-                )
-            except Exception:  # pragma: no cover
-                pass
+            notify_user("Assistant OCR", snippet, level="info")
+
+    def _error(msg: str):
+        settings.assistant_working = False
+        vii.app.terminal_state.output_text = msg
+        notify_user("Assistant OCR", msg, level="warning")
 
     start_ocr(
         pixmap,
         on_finished=_finished,
-        on_error=lambda m: _finished(m),
+        on_error=_error,
     )
 
 

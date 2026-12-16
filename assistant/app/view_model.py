@@ -25,6 +25,7 @@ from assistant.actions.terminal import (
     open_app_config,
     open_experiment_config,
     open_focus_mode_prompt,
+    open_logs_folder,
     open_sessions_folder,
     random_experiment_step,
     set_max_new_tokens,
@@ -161,6 +162,10 @@ class AppViewModel(QObject):
     @Slot()
     def openAppConfig(self):
         open_app_config()
+
+    @Slot()
+    def openLogsFolder(self):
+        open_logs_folder()
 
     # ── Experiment slots ─────────────────────────────────────────
 
