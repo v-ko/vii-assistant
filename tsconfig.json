@@ -19,6 +19,7 @@
       "@misli/chat-ui": ["../chat-ui/src/index.ts"],
       "@misli/chat-ui/*": ["../chat-ui/src/*"],
       // Resolve runtime/peer dependencies imported from sibling source repos.
+      "katex": ["./node_modules/katex"],
       "marked": ["./node_modules/marked"],
       "react": ["./node_modules/@types/react"],
       "react/*": ["./node_modules/@types/react/*"]

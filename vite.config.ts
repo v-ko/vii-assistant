@@ -32,9 +32,10 @@ export default defineConfig({
       sivkit: `${sivkitPackage}/src`,
       "@misli/chat-ui/styles.css": `${chatUiSrc}/styles.css`,
       "@misli/chat-ui": `${chatUiSrc}/index.ts`,
-      // Ensure sibling packages and vii share single React/MobX/marked instances.
+      // Ensure sibling packages and vii share single React/MobX/marked/katex instances.
       mobx: fromRoot("node_modules/mobx"),
       marked: fromRoot("node_modules/marked"),
+      katex: fromRoot("node_modules/katex"),
       react: fromRoot("node_modules/react"),
       "react-dom": fromRoot("node_modules/react-dom"),
     },
