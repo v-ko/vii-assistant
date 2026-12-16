@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import onnxruntime as ort
 
 from assistant.inference.transcription_types import TranscriptionResult, WordTimestamp
+
+if TYPE_CHECKING:
+    import onnxruntime as ort
 
 log = logging.getLogger(__name__)
 
@@ -47,8 +49,10 @@ def _pad_audio(
     )
 
 
-def _create_ort_session(path: Path, providers: list[str]) -> ort.InferenceSession:
+def _create_ort_session(path: Path, providers: list[str]) -> "ort.InferenceSession":
     """Create an ONNX Runtime session, falling back to CPU if CUDA provider fails."""
+    import onnxruntime as ort
+
     try:
         return ort.InferenceSession(str(path), providers=providers)
     except Exception as exc:  # noqa: BLE001

@@ -48,11 +48,12 @@ TRANSCRIPTION_MODELS: dict[str, dict[str, Any]] = {
 
 
 def _detect_device() -> str:
-    """Detect CUDA availability without importing torch at module level."""
+    """Detect ONNX Runtime CUDA provider without importing torch."""
     try:
-        import torch
+        import onnxruntime as ort
 
-        return "cuda" if torch.cuda.is_available() else "cpu"
+        providers = ort.get_available_providers()
+        return "cuda" if "CUDAExecutionProvider" in providers else "cpu"
     except ImportError:
         return "cpu"
 

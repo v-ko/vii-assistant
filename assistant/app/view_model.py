@@ -37,7 +37,7 @@ from assistant.actions.terminal import (
     submit_message,
 )
 from assistant.facade import vii
-from assistant.model_configs import AVAILABLE_MODELS
+from assistant.model_configs import AVAILABLE_MODELS, MODEL_SPECS
 from assistant.procedures.app import fetch_raw_context_and_present, run_all_experiment
 
 log = logging.getLogger(__name__)
@@ -53,9 +53,10 @@ class AppViewModel(QObject):
     active_agent_changed = Signal(str)
     screen_share_changed = Signal()
     screen_share_status_changed = Signal()
+    server_host_changed = Signal()
 
     # Display-friendly server label (schema stripped)
-    @Property(str, constant=True)
+    @Property(str, notify=server_host_changed)
     def serverHost(self):
         return vii.inference_client.host_display
 
@@ -238,7 +239,15 @@ class AppViewModel(QObject):
 
     @Slot(result=list)
     def getAvailableModels(self) -> list:
-        return [{"key": k, "displayName": v} for k, v in AVAILABLE_MODELS.items()]
+        pytorch_ok = vii.inference_client.pytorch_available
+        result = []
+        for k, v in AVAILABLE_MODELS.items():
+            if not pytorch_ok and k != "none":
+                spec = MODEL_SPECS.get(k, {})
+                if spec.get("backend") != "llama_cpp":
+                    continue
+            result.append({"key": k, "displayName": v})
+        return result
 
     @Slot(result=list)
     def getScreenList(self) -> list:

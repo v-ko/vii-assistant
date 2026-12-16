@@ -20,6 +20,7 @@ dependencies = [
   "agent-client-protocol>=1.0.0",
   "fastapi",
   "uvicorn",
+  "json-repair",
 ]
 
 [project.scripts]
@@ -37,8 +38,10 @@ assistant = ["components/**/*.qml", "web/_web_app_dist/**/*"]
 
 
 [project.optional-dependencies]
+inference-local = [
+  "onnxruntime",
+]
 inference = [
-  "json-repair",
   "huggingface_hub",
   "transformers",
   "torch",

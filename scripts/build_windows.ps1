@@ -135,7 +135,7 @@ if ($uv) {
     if ($StagedSivkitDir) {
         $installArgs += $StagedSivkitDir
     }
-    $installArgs += @($RepoRoot, "pyinstaller")
+    $installArgs += @("${RepoRoot}[inference-local]", "pyinstaller")
     & uv @installArgs
     if ($LASTEXITCODE -ne 0) { throw "uv pip install failed" }
 } else {
@@ -163,7 +163,7 @@ if ($uv) {
         & $VenvPython -m pip install --force-reinstall --no-deps $StagedSivkitDir
         if ($LASTEXITCODE -ne 0) { throw "sivkit pip install failed" }
     }
-    & $VenvPython -m pip install --force-reinstall $RepoRoot pyinstaller
+    & $VenvPython -m pip install --force-reinstall "${RepoRoot}[inference-local]" pyinstaller
     if ($LASTEXITCODE -ne 0) { throw "vii-assistant pip install failed" }
 }
 
@@ -173,7 +173,7 @@ if ($StagedSivkitDir) {
     $env:PYTHONPATH = $StagedSivkitDir
 }
 Write-Host "==> Verifying build venv imports..." -ForegroundColor Cyan
-& $VenvPython -c "import sivkit, sivkit.storage.starlette_sync, sivkit.libs.action, sivkit.platform.qt_widgets.qt_main_loop, fastapi, uvicorn, PySide6.QtWebEngineQuick, assistant.app.init_app; print('Imports OK:', sivkit.__file__)"
+& $VenvPython -c "import sivkit, sivkit.storage.starlette_sync, sivkit.libs.action, sivkit.platform.qt_widgets.qt_main_loop, fastapi, uvicorn, onnxruntime, PySide6.QtWebEngineQuick, assistant.app.init_app, assistant.inference.server; print('Imports OK:', sivkit.__file__)"
 if ($LASTEXITCODE -ne 0) { throw "Build venv import check failed" }
 
 # 3. Stop any running vii-assistant.exe from DistRoot (otherwise Windows locks .pyd/.dll files)

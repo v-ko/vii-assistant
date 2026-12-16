@@ -8,7 +8,7 @@ Build on Windows (after `npm run build:vii` to generate `assistant/web/_web_app_
 import os
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
 
 REPO_ROOT = Path(SPECPATH).resolve().parent
 
@@ -65,14 +65,12 @@ else:
 
 icon_path = REPO_ROOT / "deploy" / "vii-assistant.ico"
 
-# Exclude inference-only packages and unused Qt/stdlib modules to keep the bundle lean.
-# PyInstaller's built-in PySide6 hooks automatically collect only the Qt DLLs, plugins,
-# and QML imports needed by the modules imported in the app and listed in hiddenimports.
+# Exclude heavy PyTorch/HF inference packages and unused Qt/stdlib modules to keep the
+# bundle lean while preserving local ONNX ASR + llama-server inference support.
 excludes = [
     "torch",
     "torchvision",
     "transformers",
-    "onnxruntime",
     "onnxruntime_gpu",
     "sentencepiece",
     "safetensors",
@@ -116,14 +114,22 @@ excludes = [
     "PySide6.QtXml",
 ]
 
+onnxruntime_binaries = collect_dynamic_libs("onnxruntime")
+
 a = Analysis(
     [str(REPO_ROOT / "assistant" / "main.py")],
     pathex=pathex,
-    binaries=[],
+    binaries=onnxruntime_binaries,
     datas=datas,
     hiddenimports=sivkit_hiddenimports
     + collect_submodules("uvicorn")
+    + collect_submodules("onnxruntime")
     + [
+        "assistant.inference.server",
+        "assistant.inference.runtime_manager",
+        "assistant.inference.llama_model_proxy",
+        "assistant.inference.transcription",
+        "assistant.inference.transcription_service",
         "PySide6.QtWebEngineCore",
         "PySide6.QtWebEngineQuick",
         "PySide6.QtMultimedia",

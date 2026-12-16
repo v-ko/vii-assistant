@@ -84,6 +84,30 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _hf_resolve_url_and_headers(
+    repo_id: str, filename: str
+) -> tuple[str, dict[str, str]]:
+    """Build Hugging Face download URL and headers with optional huggingface_hub."""
+    try:
+        from huggingface_hub import hf_hub_url
+        from huggingface_hub.utils import build_hf_headers
+
+        return hf_hub_url(repo_id=repo_id, filename=filename), dict(build_hf_headers())
+    except ImportError:
+        from urllib.parse import quote
+
+        endpoint = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+        safe_file = quote(filename.lstrip("/"), safe="/")
+        url = f"{endpoint}/{repo_id}/resolve/main/{safe_file}"
+        headers: dict[str, str] = {"User-Agent": "vii-assistant"}
+        token = (
+            os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
+        ).strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return url, headers
+
+
 def _default_hf_file_sizes(repo_id: str, files: list[str]) -> dict[str, int]:
     """Best-effort fetch of exact byte sizes for a Hugging Face repo's files."""
     try:
@@ -95,6 +119,21 @@ def _default_hf_file_sizes(repo_id: str, files: list[str]) -> dict[str, int]:
         for sibling in info.siblings or []:
             if sibling.rfilename in wanted and sibling.size:
                 sizes[sibling.rfilename] = int(sibling.size)
+        return sizes
+    except ImportError:
+        sizes = {}
+        timeout = httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=10.0)
+        try:
+            with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+                for filename in files:
+                    url, headers = _hf_resolve_url_and_headers(repo_id, filename)
+                    resp = client.head(url, headers=headers)
+                    if resp.status_code < 400:
+                        raw_len = resp.headers.get("content-length")
+                        if raw_len and raw_len.isdigit():
+                            sizes[filename] = int(raw_len)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Could not fetch HF sizes via httpx for %s: %s", repo_id, exc)
         return sizes
     except Exception as exc:  # noqa: BLE001
         log.debug("Could not fetch HF metadata for %s: %s", repo_id, exc)
@@ -109,11 +148,7 @@ def _default_download_hf_file(
     on_bytes: Callable[[int, int | None], None],
 ) -> None:
     """Stream one file from Hugging Face Hub to *dest_path* with cancellation."""
-    from huggingface_hub import hf_hub_url
-    from huggingface_hub.utils import build_hf_headers
-
-    url = hf_hub_url(repo_id=repo_id, filename=filename)
-    headers = build_hf_headers()
+    url, headers = _hf_resolve_url_and_headers(repo_id, filename)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
     timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)

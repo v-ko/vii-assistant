@@ -32,10 +32,14 @@ from assistant.facade import vii
 from assistant.procedures.models import (
     activate_asr_model,
     cancel_asr_model_download,
+    cancel_llama_runtime_download,
     delete_asr_model,
+    delete_llama_runtime,
     download_asr_model,
+    download_llama_runtime,
     ensure_asr_models_polling,
     refresh_asr_models,
+    refresh_llama_runtime,
 )
 from assistant.procedures.transcription import transcribe_file
 from assistant.services.audio_recording import AudioRecordingService
@@ -57,11 +61,15 @@ class SettingsModalViewModel(QObject):
     phone_account_changed = Signal()
     pairing_qr_changed = Signal()
     inference_server_url_changed = Signal()
+    active_server_url_changed = Signal()
+    using_local_server_changed = Signal()
     push_test_status_changed = Signal()
     asr_models_changed = Signal()
     asr_active_model_changed = Signal()
     asr_activating_model_changed = Signal()
     asr_error_changed = Signal()
+    llama_runtime_changed = Signal()
+    llama_runtime_error_changed = Signal()
     hotkeys_changed = Signal()
     hotkey_errors_changed = Signal()
 
@@ -74,6 +82,12 @@ class SettingsModalViewModel(QObject):
         vs.server_section_vs.inference_server_url_changed.connect(
             self.inference_server_url_changed
         )
+        vs.server_section_vs.active_server_url_changed.connect(
+            self.active_server_url_changed
+        )
+        vs.server_section_vs.using_local_server_changed.connect(
+            self.using_local_server_changed
+        )
         vs.hotkeys_section_vs.bindings_changed.connect(self.hotkeys_changed)
         vs.hotkeys_section_vs.errors_changed.connect(self.hotkey_errors_changed)
         vs.asr_models_section_vs.models_changed.connect(self.asr_models_changed)
@@ -84,6 +98,10 @@ class SettingsModalViewModel(QObject):
             self.asr_activating_model_changed
         )
         vs.asr_models_section_vs.error_message_changed.connect(self.asr_error_changed)
+        vs.llama_runtime_section_vs.runtime_changed.connect(self.llama_runtime_changed)
+        vs.llama_runtime_section_vs.error_message_changed.connect(
+            self.llama_runtime_error_changed
+        )
         app_state.phone_VS.pairing_text_changed.connect(self.pairing_qr_changed)
         vs.transcription_section_vs.sample_file_progress_changed.connect(
             self.sample_file_progress_changed
@@ -101,6 +119,9 @@ class SettingsModalViewModel(QObject):
             self._refresh_input_devices()
             refresh_asr_models(check_server_status=True).catch(
                 lambda exc: log.warning("refresh_asr_models failed: %s", exc)
+            )
+            refresh_llama_runtime().catch(
+                lambda exc: log.warning("refresh_llama_runtime failed: %s", exc)
             )
             ensure_asr_models_polling()
 
@@ -171,6 +192,19 @@ class SettingsModalViewModel(QObject):
             vii.app.view_state.settings_modal_VS.server_section_vs.inference_server_url
         )
 
+    @Property(str, notify=active_server_url_changed)
+    def activeServerUrl(self) -> str:
+        return (
+            vii.app.view_state.settings_modal_VS.server_section_vs.active_server_url
+            or vii.inference_client.base_url
+        )
+
+    @Property(bool, notify=using_local_server_changed)
+    def usingLocalServer(self) -> bool:
+        return (
+            vii.app.view_state.settings_modal_VS.server_section_vs.using_local_server
+        )
+
     @Property(str, notify=push_test_status_changed)
     def pushTestStatus(self) -> str:
         return self._push_test_status
@@ -192,6 +226,16 @@ class SettingsModalViewModel(QObject):
     @Property(str, notify=asr_error_changed)
     def asrErrorMessage(self) -> str:
         return vii.app.view_state.settings_modal_VS.asr_models_section_vs.error_message
+
+    @Property("QVariantMap", notify=llama_runtime_changed)
+    def llamaRuntime(self) -> dict:
+        return vii.app.view_state.settings_modal_VS.llama_runtime_section_vs.runtime
+
+    @Property(str, notify=llama_runtime_error_changed)
+    def llamaRuntimeErrorMessage(self) -> str:
+        return (
+            vii.app.view_state.settings_modal_VS.llama_runtime_section_vs.error_message
+        )
 
     @Property(bool, constant=True)
     def globalHotkeysSupported(self) -> bool:
@@ -239,6 +283,12 @@ class SettingsModalViewModel(QObject):
     @Slot(str)
     def setInferenceServerUrl(self, url: str) -> None:
         set_inference_server_url(url)
+        refresh_asr_models(check_server_status=True).catch(
+            lambda exc: log.warning("refresh_asr_models failed: %s", exc)
+        )
+        refresh_llama_runtime().catch(
+            lambda exc: log.warning("refresh_llama_runtime failed: %s", exc)
+        )
 
     @Slot(str, str)
     def setHotkey(self, action_name: str, shortcut: str) -> None:
@@ -313,6 +363,27 @@ class SettingsModalViewModel(QObject):
     def refreshAsrModels(self) -> None:
         refresh_asr_models(check_server_status=True).catch(
             lambda exc: log.warning("refreshAsrModels failed: %s", exc)
+        )
+        refresh_llama_runtime().catch(
+            lambda exc: log.warning("refresh_llama_runtime failed: %s", exc)
+        )
+
+    @Slot()
+    def downloadLlamaRuntime(self) -> None:
+        download_llama_runtime().catch(
+            lambda exc: log.warning("downloadLlamaRuntime failed: %s", exc)
+        )
+
+    @Slot()
+    def cancelLlamaRuntimeDownload(self) -> None:
+        cancel_llama_runtime_download().catch(
+            lambda exc: log.warning("cancelLlamaRuntimeDownload failed: %s", exc)
+        )
+
+    @Slot()
+    def deleteLlamaRuntime(self) -> None:
+        delete_llama_runtime().catch(
+            lambda exc: log.warning("deleteLlamaRuntime failed: %s", exc)
         )
 
     @Slot(str)

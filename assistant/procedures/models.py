@@ -10,8 +10,10 @@ from sivkit.libs.procedure import procedure
 from assistant.facade import vii
 from assistant.projections import (
     project_asr_models,
+    project_llama_runtime,
     set_asr_activating_model,
     set_asr_models_error,
+    set_llama_runtime_error,
 )
 
 log = logging.getLogger(__name__)
@@ -22,6 +24,10 @@ _poll_task: asyncio.Task | None = None
 
 def _asr_vs():
     return vii.app.view_state.settings_modal_VS.asr_models_section_vs
+
+
+def _llama_runtime_vs():
+    return vii.app.view_state.settings_modal_VS.llama_runtime_section_vs
 
 
 def _current_server_url() -> str:
@@ -46,10 +52,13 @@ async def _poll_asr_models_loop() -> None:
         while True:
             modal_vs = vii.app.view_state.settings_modal_VS
             asr_vs = modal_vs.asr_models_section_vs
+            rt_vs = modal_vs.llama_runtime_section_vs
+            rt_downloading = rt_vs.runtime.get("state") == "downloading"
             should_poll = (
                 modal_vs.visible
                 or asr_vs.downloading_count > 0
                 or bool(asr_vs.activating_model)
+                or rt_downloading
             )
             if not should_poll:
                 return
@@ -68,6 +77,12 @@ async def _poll_asr_models_loop() -> None:
                         # Stop polling in the background if the server goes offline
                         # while the Settings modal is closed.
                         return
+            try:
+                rt_payload = await vii.inference_client.fetch_runtime("llama-server")
+                if _current_server_url() == target_url:
+                    project_llama_runtime(rt_payload, rt_vs, clear_error=False)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("llama-server runtime poll failed: %s", exc)
             await asyncio.sleep(_POLL_INTERVAL_S)
     finally:
         _poll_task = None
@@ -183,3 +198,76 @@ async def activate_asr_model(model_key: str | None) -> None:
     finally:
         if _current_server_url() == target_url:
             set_asr_activating_model(asr_vs, "")
+
+
+# ── Managed llama-server runtime procedures ──────────────────────────
+
+
+@procedure
+async def refresh_llama_runtime() -> None:
+    """Fetch llama-server runtime status from vii-inference."""
+    rt_vs = _llama_runtime_vs()
+    target_url = _current_server_url()
+    try:
+        payload = await vii.inference_client.fetch_runtime("llama-server")
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Failed to fetch llama-server runtime status: %s", exc)
+        if _current_server_url() == target_url:
+            set_llama_runtime_error(rt_vs, str(exc))
+        return
+    if _current_server_url() != target_url:
+        return
+    project_llama_runtime(payload, rt_vs, clear_error=True)
+    if rt_vs.runtime.get("state") == "downloading":
+        ensure_asr_models_polling()
+
+
+@procedure
+async def download_llama_runtime() -> None:
+    """Start downloading the managed Windows Vulkan llama-server runtime."""
+    rt_vs = _llama_runtime_vs()
+    target_url = _current_server_url()
+    set_llama_runtime_error(rt_vs, "")
+    try:
+        payload = await vii.inference_client.download_runtime("llama-server")
+        if _current_server_url() != target_url:
+            return
+        project_llama_runtime(payload, rt_vs, clear_error=True)
+        ensure_asr_models_polling()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Failed to start llama-server download: %s", exc)
+        if _current_server_url() == target_url:
+            set_llama_runtime_error(rt_vs, str(exc))
+
+
+@procedure
+async def cancel_llama_runtime_download() -> None:
+    """Cancel an in-progress llama-server download."""
+    rt_vs = _llama_runtime_vs()
+    target_url = _current_server_url()
+    try:
+        payload = await vii.inference_client.cancel_runtime_download("llama-server")
+        if _current_server_url() != target_url:
+            return
+        project_llama_runtime(payload, rt_vs, clear_error=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Failed to cancel llama-server download: %s", exc)
+        if _current_server_url() == target_url:
+            set_llama_runtime_error(rt_vs, str(exc))
+
+
+@procedure
+async def delete_llama_runtime() -> None:
+    """Delete the managed llama-server runtime from disk."""
+    rt_vs = _llama_runtime_vs()
+    target_url = _current_server_url()
+    set_llama_runtime_error(rt_vs, "")
+    try:
+        payload = await vii.inference_client.delete_runtime("llama-server")
+        if _current_server_url() != target_url:
+            return
+        project_llama_runtime(payload, rt_vs, clear_error=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Failed to delete llama-server runtime: %s", exc)
+        if _current_server_url() == target_url:
+            set_llama_runtime_error(rt_vs, str(exc))

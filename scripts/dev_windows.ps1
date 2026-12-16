@@ -90,6 +90,8 @@ for p in sys.argv[1:]:
         if name in ("sivkit", "vii-assistant"):
             continue
         deps.append(req)
+    for req in data.get("project", {}).get("optional-dependencies", {}).get("inference-local", []):
+        deps.append(req)
 deps.append("debugpy")
 print("\n".join(dict.fromkeys(deps)))
 '@
@@ -112,7 +114,7 @@ if ($KillExisting) {
         Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
     }
     Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue | Where-Object {
-        $_.CommandLine -and ($_.CommandLine -match 'assistant\.main')
+        $_.CommandLine -and ($_.CommandLine -match 'assistant\.(main|inference\.server)')
     } | ForEach-Object {
         Write-Host "==> Stopping dev assistant.main (PID $($_.ProcessId))..." -ForegroundColor Yellow
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue

@@ -198,9 +198,7 @@ def set_input_device(device_id: str) -> None:
 
 @action("terminal.set_inference_server_url")
 def set_inference_server_url(url: str) -> None:
-    from assistant.constants import INFERENCE_HTTP_BASE
-
-    normalized = url.strip().rstrip("/") or INFERENCE_HTTP_BASE
+    normalized = url.strip().rstrip("/")
     cfg = vii.get_config()
     cfg.inference_server_url = normalized
     vii.update_config(cfg)

@@ -16,9 +16,11 @@ from assistant.projections import (
     project_config,
     project_context_delta_to_view,
     reset_asr_models,
+    reset_llama_runtime,
 )
 from assistant.services.config_file_adapter import CONFIG_FILE, ConfigFileAdapter
 from assistant.services.global_hotkeys import DEFAULT_HOTKEYS
+from assistant.services.local_inference_supervisor import LocalInferenceSupervisor
 from assistant.utils.misc import get_screen_by_name
 
 if TYPE_CHECKING:
@@ -64,14 +66,18 @@ class Facade:
             self._config_file_adapter.on_store_changed
         )
         self._session_manager = None
+        self._local_inference: LocalInferenceSupervisor | None = None
+        self._last_configured_inference_url: str | None = None
+        from assistant.constants import INFERENCE_HTTP_BASE
+
         self.inference_client = InferenceServerClient(
-            base_url=self.get_config().inference_server_url
+            base_url=self.get_config().inference_server_url or INFERENCE_HTTP_BASE
         )
         self._active_agent: str | None = None
 
     def _load_config(self) -> None:
         """Load config from disk into the store."""
-        from assistant.constants import INFERENCE_HTTP_BASE
+        import os
 
         config_data: dict = {}
         if CONFIG_FILE.exists():
@@ -80,10 +86,14 @@ class Facade:
             except (json.JSONDecodeError, IOError) as e:
                 log.error("Failed to read config: %s", e)
 
-        inference_url = (
-            str(config_data.get("inference_server_url", "")).strip().rstrip("/")
-            or INFERENCE_HTTP_BASE
-        )
+        if "inference_server_url" in config_data:
+            inference_url = (
+                str(config_data.get("inference_server_url") or "").strip().rstrip("/")
+            )
+        else:
+            inference_url = (
+                os.environ.get("VII_ASSISTANT_SERVER", "").strip().rstrip("/")
+            )
         entity = ViiConfig(
             capture_screen=config_data.get("capture_screen", ""),
             selected_model=config_data.get("selected_model", ""),
@@ -133,6 +143,43 @@ class Facade:
                     max_turns=data.get("max_turns") or {},
                 )
             )
+
+    def sync_inference_server(self) -> str:
+        """Ensure the built-in local inference server matches current config.
+
+        When ``cfg.inference_server_url`` is empty, starts (or keeps) the
+        managed local server and points ``inference_client`` at it.
+        When non-empty, stops the managed local server (if running) and
+        points ``inference_client`` at the configured remote URL.
+        """
+        cfg = self.get_config()
+        configured = (cfg.inference_server_url or "").strip().rstrip("/")
+        if configured:
+            self.stop_local_inference()
+            target_url = configured
+        else:
+            if self._local_inference is None:
+                from assistant.constants import LOGS_DIR
+
+                self._local_inference = LocalInferenceSupervisor(
+                    log_path=LOGS_DIR / "inference-server.log"
+                )
+            target_url = self._local_inference.ensure_started()
+
+        self._last_configured_inference_url = configured
+        if self.inference_client.base_url != target_url:
+            self.inference_client.base_url = target_url
+        if self._app is not None:
+            server_vs = self._app.view_state.settings_modal_VS.server_section_vs
+            server_vs.active_server_url = target_url
+            server_vs.using_local_server = not bool(configured)
+            self._app.app_view_model.server_host_changed.emit()
+        return target_url
+
+    def stop_local_inference(self) -> None:
+        """Stop the managed local inference server subprocess if running."""
+        if self._local_inference is not None:
+            self._local_inference.stop()
 
     # --- explicit service setters (must be called early in main) ---------
     def set_project_manager(self, manager: ViiProjectManager) -> None:
@@ -303,12 +350,23 @@ class Facade:
 
         def _on_config_changed(delta: Delta, origin: Origin | None = None) -> None:
             cfg = self.get_config()
-            if cfg.inference_server_url and (
-                cfg.inference_server_url != self.inference_client.base_url
+            configured = (cfg.inference_server_url or "").strip().rstrip("/")
+            if (
+                self._last_configured_inference_url is not None
+                and configured != self._last_configured_inference_url
             ):
-                self.inference_client.base_url = cfg.inference_server_url
+                self.sync_inference_server()
                 reset_asr_models(settings_modal_vs.asr_models_section_vs)
-            project_config(cfg, settings_state, ts_vs, phone_vs, server_vs, hotkeys_vs)
+                reset_llama_runtime(settings_modal_vs.llama_runtime_section_vs)
+            project_config(
+                cfg,
+                settings_state,
+                ts_vs,
+                phone_vs,
+                server_vs,
+                hotkeys_vs,
+                active_server_url=self.inference_client.base_url,
+            )
 
         self._config_store.add_on_changes_callback(_on_config_changed)
 
@@ -329,7 +387,13 @@ class Facade:
 
         # Run projector once for initial seeding
         project_config(
-            self.get_config(), settings_state, ts_vs, phone_vs, server_vs, hotkeys_vs
+            self.get_config(),
+            settings_state,
+            ts_vs,
+            phone_vs,
+            server_vs,
+            hotkeys_vs,
+            active_server_url=self.inference_client.base_url,
         )
 
         settings_state._project_manager = self.project_manager

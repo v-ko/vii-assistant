@@ -73,10 +73,14 @@ class ServerSectionViewState(QObject):
     """State for the server section in the settings modal."""
 
     inference_server_url_changed = Signal()
+    active_server_url_changed = Signal()
+    using_local_server_changed = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._inference_server_url: str = ""
+        self._active_server_url: str = ""
+        self._using_local_server: bool = True
 
     @property
     def inference_server_url(self) -> str:
@@ -88,6 +92,62 @@ class ServerSectionViewState(QObject):
             return
         self._inference_server_url = value
         self.inference_server_url_changed.emit()
+
+    @property
+    def active_server_url(self) -> str:
+        return self._active_server_url
+
+    @active_server_url.setter
+    def active_server_url(self, value: str) -> None:
+        if self._active_server_url == value:
+            return
+        self._active_server_url = value
+        self.active_server_url_changed.emit()
+
+    @property
+    def using_local_server(self) -> bool:
+        return self._using_local_server
+
+    @using_local_server.setter
+    def using_local_server(self, value: bool) -> None:
+        if self._using_local_server == value:
+            return
+        self._using_local_server = value
+        self.using_local_server_changed.emit()
+
+
+class LlamaRuntimeSectionViewState(QObject):
+    """State for the llama-server VLM runtime in the settings modal."""
+
+    runtime_changed = Signal()
+    error_message_changed = Signal()
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._runtime: dict = {}
+        self._error_message: str = ""
+
+    @property
+    def runtime(self) -> dict:
+        return self._runtime
+
+    @runtime.setter
+    def runtime(self, value: dict) -> None:
+        if self._runtime == value:
+            return
+        self._runtime = dict(value)
+        self.runtime_changed.emit()
+
+    @property
+    def error_message(self) -> str:
+        return self._error_message
+
+    @error_message.setter
+    def error_message(self, value: str) -> None:
+        if self._error_message == value:
+            return
+        self._error_message = value
+        self.error_message_changed.emit()
 
 
 class AsrModelsSectionViewState(QObject):
@@ -208,6 +268,7 @@ class SettingsModalViewState(QObject):
         self.phone_section_vs = PhoneSectionViewState(parent=self)
         self.server_section_vs = ServerSectionViewState(parent=self)
         self.asr_models_section_vs = AsrModelsSectionViewState(parent=self)
+        self.llama_runtime_section_vs = LlamaRuntimeSectionViewState(parent=self)
         self.hotkeys_section_vs = HotkeysSectionViewState(parent=self)
         self._visible: bool = False
 

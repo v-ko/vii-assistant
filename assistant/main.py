@@ -27,14 +27,50 @@ DEFAULT_DESKTOP_SERVER_PORT = 51177
 @click.option("--command", help="Command to send to the running instance")
 @click.option("--debug", is_flag=True, help="Enable verbose DEBUG logging")
 @click.option(
+    "--inference-server",
+    is_flag=True,
+    hidden=True,
+    help="Run the built-in local inference server instead of the desktop UI",
+)
+@click.option(
+    "--inference-host",
+    default="127.0.0.1",
+    hidden=True,
+    help="Bind host for --inference-server",
+)
+@click.option(
+    "--inference-port",
+    default=8008,
+    type=int,
+    hidden=True,
+    help="Bind port for --inference-server",
+)
+@click.option(
     "--measure-command-send-time",
     is_flag=True,
     hidden=True,
     help="Show notify-send with command send timing",
 )
-def main(command, debug, measure_command_send_time):
+def main(
+    command,
+    debug,
+    inference_server,
+    inference_host,
+    inference_port,
+    measure_command_send_time,
+):
     """Screenshot Assistant with HTTP API support."""
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+    # Built-in local inference server mode (used by frozen bundles without importing Qt).
+    if inference_server:
+        import logging
+
+        configure_logging(level=logging.DEBUG if debug else None)
+        from assistant.inference.server import run_server
+
+        run_server(host=inference_host, port=inference_port)
+        return
 
     # Fast single-instance / --command path: avoid importing PySide6 or touching
     # the desktop log file on every CLI command invocation.
@@ -103,17 +139,45 @@ def main(command, debug, measure_command_send_time):
     vii.set_project_manager(ViiProjectManager(CONFIG_DIR, context_manager=ctx_manager))
 
     qt_app = init_app(vii)
+    qt_app.aboutToQuit.connect(vii.stop_local_inference)
+
+    active_inference_url = vii.sync_inference_server()
 
     cfg = vii.get_config()
     print(
         f"Config loaded (screen={cfg.capture_screen!r}, model={cfg.selected_model!r}, "
-        f"inference_server={cfg.inference_server_url!r})"
+        f"inference_server={cfg.inference_server_url!r}, active={active_inference_url!r})"
     )
 
-    # Auto-load the configured model on the inference server
-    from assistant.actions.terminal import set_model
+    # Auto-load the configured model on the inference server (after local server boots if managed)
+    if cfg.selected_model and cfg.selected_model != "none":
+        import asyncio
+        import logging
 
-    set_model(vii.get_config().selected_model)
+        import sivkit
+
+        from assistant.actions.terminal import set_model
+
+        _startup_log = logging.getLogger(__name__)
+
+        async def _auto_load_model() -> None:
+            for _ in range(40):
+                await vii.inference_client.check_status()
+                if vii.inference_client.connected:
+                    break
+                await asyncio.sleep(0.25)
+            if vii.inference_client.connected:
+                target = vii.get_config().selected_model
+                if target and target != "none":
+                    set_model(target).catch(
+                        lambda exc: _startup_log.warning(
+                            "Auto-load model %r failed: %s", target, exc
+                        )
+                    )
+
+        sivkit.call_delayed(
+            lambda: asyncio.ensure_future(_auto_load_model()), 0
+        )
 
     # Start desktop server on the Qt/qasync event loop
     desktop_server = DesktopServer(DEFAULT_DESKTOP_SERVER_PORT)

@@ -34,5 +34,16 @@ Then run the generated setup wizard (includes Start Menu shortcut, optional auto
 ```
 *(Drop `-Fast` for smaller LZMA2 release builds; pass `-SkipInstaller` to build only the portable `.exe` folder.)*
 
+## WSL-first development with Windows UI testing
+Edit and run unit tests in WSL (`/home/p10/projects/misli/vii-assistant`), and invoke Windows Qt/runtime checks directly via WSL interop against the lightweight Windows venv (`%LOCALAPPDATA%\vii-assistant-dev\venv`):
+```bash
+# Run Windows Python with PYTHONPATH pointing at live WSL vii-assistant + sivkit
+scripts/win_python.sh --isolated-config -c "import assistant.services.config_file_adapter as c; print(c.CONFIG_DIR)"
+
+# Launch the Windows desktop app from live WSL source
+cd /mnt/c && powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w scripts/dev_windows.ps1)" -KillExisting
+```
+`--isolated-config` sets `VII_CONFIG_DIR` to a temporary directory on Windows NTFS so tests never touch `%USERPROFILE%\.config\vii-assistant\config.json`. For direct WSL→Windows `127.0.0.1` loopback, set `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig` (active after `wsl --shutdown`).
+
 # Credits
 Thank you to the developers of the (Handy)[https://github.com/cjpais/Handy] app which heavily inspired the transcription feature in vii.

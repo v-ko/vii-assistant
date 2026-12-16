@@ -85,6 +85,8 @@ def project_config(
     phone_vs,
     server_vs=None,
     hotkeys_vs=None,
+    *,
+    active_server_url: str = "",
 ) -> None:
     """Project AppConfig changes onto view states.
 
@@ -101,6 +103,9 @@ def project_config(
 
     if server_vs is not None:
         server_vs.inference_server_url = cfg.inference_server_url
+        server_vs.using_local_server = not bool(cfg.inference_server_url)
+        if active_server_url:
+            server_vs.active_server_url = active_server_url
 
     if hotkeys_vs is not None:
         hotkeys_vs.bindings = cfg.hotkeys
@@ -118,6 +123,7 @@ def project_inference_status(
     status_vs.connected = client.connected
     status_vs.model_state = client.model_state
     status_vs.model_key = client.model_key
+    status_vs.pytorch_available = client.pytorch_available
 
 
 @action("models.project_asr_models", issuer="service")
@@ -152,6 +158,30 @@ def set_asr_activating_model(asr_vs, model_key: str) -> None:
 @action("models.set_asr_error", issuer="service")
 def set_asr_models_error(asr_vs, message: str) -> None:
     asr_vs.error_message = message
+
+
+@action("models.project_llama_runtime", issuer="service")
+def project_llama_runtime(
+    payload: dict, runtime_vs, *, clear_error: bool = True
+) -> None:
+    """Project /runtimes/llama-server response onto LlamaRuntimeSectionViewState."""
+    runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else payload
+    if isinstance(runtime, dict):
+        runtime_vs.runtime = dict(runtime)
+    if clear_error:
+        runtime_vs.error_message = ""
+
+
+@action("models.reset_llama_runtime", issuer="service")
+def reset_llama_runtime(runtime_vs) -> None:
+    """Clear stale llama-server runtime state (e.g. after switching inference server URL)."""
+    runtime_vs.runtime = {}
+    runtime_vs.error_message = ""
+
+
+@action("models.set_llama_runtime_error", issuer="service")
+def set_llama_runtime_error(runtime_vs, message: str) -> None:
+    runtime_vs.error_message = message
 
 
 # ── Context store → view state projector ─────────────────────────────────────

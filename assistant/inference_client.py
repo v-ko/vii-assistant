@@ -40,6 +40,7 @@ class InferenceServerClient:
         self.connected: bool = False
         self.model_state: str = "unknown"
         self.model_key: str = ""
+        self.pytorch_available: bool = True
         self._on_status_changed: Callable[[], None] | None = None
         # Optional GUI dependency: when set, polling is skipped while the
         # terminal window is hidden (avoids spamming /status for the regular
@@ -69,10 +70,19 @@ class InferenceServerClient:
         """Wire a callback fired on the main thread after each status update."""
         self._on_status_changed = callback
 
-    def _set_status(self, connected: bool, model_state: str, model_key: str) -> None:
+    def _set_status(
+        self,
+        connected: bool,
+        model_state: str,
+        model_key: str,
+        *,
+        pytorch_available: bool | None = None,
+    ) -> None:
         self.connected = connected
         self.model_state = model_state
         self.model_key = model_key
+        if pytorch_available is not None:
+            self.pytorch_available = pytorch_available
         if self._on_status_changed is not None:
             self._on_status_changed()
 
@@ -85,10 +95,17 @@ class InferenceServerClient:
                 resp.raise_for_status()
                 data = resp.json()
             model_info = data.get("model", {})
+            caps = data.get("capabilities")
+            pytorch_ok = (
+                bool(caps.get("pytorch"))
+                if isinstance(caps, dict) and "pytorch" in caps
+                else True
+            )
             self._set_status(
                 True,
                 model_info.get("state", "unknown"),
                 model_info.get("model_key") or "",
+                pytorch_available=pytorch_ok,
             )
         except Exception:
             self._set_status(False, "unknown", "")
@@ -269,6 +286,34 @@ class InferenceServerClient:
                 f"{self.base_url}/tasks/{task}/active",
                 json={"model_key": model_key},
             )
+        return self._raise_for_json_error(resp)
+
+    # ── Managed runtimes (e.g. Windows Vulkan llama-server) ──────
+
+    async def fetch_runtime(self, name: str = "llama-server") -> dict[str, Any]:
+        """GET /runtimes/{name} to inspect runtime availability and download progress."""
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(f"{self.base_url}/runtimes/{name}")
+        return self._raise_for_json_error(resp)
+
+    async def download_runtime(self, name: str = "llama-server") -> dict[str, Any]:
+        """POST /runtimes/{name}/download to start downloading a managed runtime."""
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(f"{self.base_url}/runtimes/{name}/download")
+        return self._raise_for_json_error(resp)
+
+    async def cancel_runtime_download(
+        self, name: str = "llama-server"
+    ) -> dict[str, Any]:
+        """DELETE /runtimes/{name}/download to cancel an in-progress runtime download."""
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.delete(f"{self.base_url}/runtimes/{name}/download")
+        return self._raise_for_json_error(resp)
+
+    async def delete_runtime(self, name: str = "llama-server") -> dict[str, Any]:
+        """DELETE /runtimes/{name} to remove a managed runtime installation."""
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.delete(f"{self.base_url}/runtimes/{name}")
         return self._raise_for_json_error(resp)
 
     # ── Transcription ────────────────────────────────────────────

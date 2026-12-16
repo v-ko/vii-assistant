@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import importlib.util
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
 from typing import Any
@@ -34,7 +36,6 @@ from assistant.inference.backend_protocol import InferenceBackend
 from assistant.inference.context import ContextManager
 from assistant.inference.context_store import ContextStore
 from assistant.inference.llama_model_proxy import LlamaModelProxy
-from assistant.inference.model_manager import ModelManager
 from assistant.inference.model_registry import (
     ModelConflictError,
     ModelNotDownloadedError,
@@ -43,6 +44,12 @@ from assistant.inference.model_registry import (
     ModelRegistryService,
 )
 from assistant.inference.openai_api import router as openai_router
+from assistant.inference.runtime_manager import (
+    LLAMA_SERVER_RUNTIME_NAME,
+    LlamaRuntimeManager,
+    RuntimeConflictError,
+    RuntimeUnsupportedError,
+)
 from assistant.inference.service import InferenceService, generate_oneshot
 from assistant.inference.transcription_service import (
     TRANSCRIPTION_MODELS,
@@ -55,19 +62,50 @@ from assistant.model_configs import MODEL_SPECS
 log = logging.getLogger(__name__)
 
 
-def _backend_for_model(model_key: str) -> InferenceBackend:
+def _pytorch_available() -> bool:
+    """Return True if optional PyTorch + transformers inference deps are installed."""
+    return (
+        importlib.util.find_spec("torch") is not None
+        and importlib.util.find_spec("transformers") is not None
+    )
+
+
+def _onnxruntime_available() -> bool:
+    """Return True if onnxruntime is installed."""
+    return importlib.util.find_spec("onnxruntime") is not None
+
+
+def _is_pytorch_backend(backend: InferenceBackend) -> bool:
+    return type(backend).__name__ == "ModelManager"
+
+
+def _create_pytorch_backend() -> InferenceBackend:
+    if not _pytorch_available():
+        raise RuntimeError(
+            "PyTorch/transformers backend is not installed on this inference server. "
+            "Use a GGUF (llama.cpp) model or connect to a remote GPU server."
+        )
+    from assistant.inference.model_manager import ModelManager
+
+    return ModelManager()
+
+
+def _backend_for_model(
+    model_key: str, *, runtime_manager: LlamaRuntimeManager | None = None
+) -> InferenceBackend:
     """Create the appropriate backend instance for a given model key."""
     spec = MODEL_SPECS[model_key]
     if spec.get("backend") == "llama_cpp":
-        return LlamaModelProxy()
-    return ModelManager()
+        return LlamaModelProxy(runtime_manager=runtime_manager)
+    return _create_pytorch_backend()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_logging()
     set_main_loop(AsyncioMainLoop())
-    app.state.backend = ModelManager()
+    app.state.runtime_manager = LlamaRuntimeManager()
+    app.state.backend = LlamaModelProxy(runtime_manager=app.state.runtime_manager)
     app.state.model_registry = ModelRegistryService()
     app.state.transcription_service = TranscriptionService(
         registry=app.state.model_registry
@@ -96,12 +134,103 @@ class SetActiveTaskModelRequest(BaseModel):
 async def status() -> dict[str, Any]:
     backend: InferenceBackend = app.state.backend
     transcription_svc: TranscriptionService = app.state.transcription_service
+    runtime_mgr: LlamaRuntimeManager = app.state.runtime_manager
     return {
         "status": "ok",
         "service": "inference",
         "model": backend.get_state_dict(),
         "asr": transcription_svc.get_state_dict(),
+        "capabilities": {
+            "pytorch": _pytorch_available(),
+            "llama_cpp": True,
+            "onnx_asr": _onnxruntime_available(),
+        },
+        "runtimes": {
+            LLAMA_SERVER_RUNTIME_NAME: runtime_mgr.get_status(),
+        },
     }
+
+
+def _require_llama_runtime_name(runtime_name: str) -> None:
+    if runtime_name != LLAMA_SERVER_RUNTIME_NAME:
+        raise KeyError(
+            f"Unknown runtime: {runtime_name!r} (supported: {LLAMA_SERVER_RUNTIME_NAME!r})"
+        )
+
+
+@app.get("/runtimes/{runtime_name}")
+async def get_runtime_status(runtime_name: str) -> Response:
+    try:
+        _require_llama_runtime_name(runtime_name)
+    except KeyError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=404
+        )
+    runtime_mgr: LlamaRuntimeManager = app.state.runtime_manager
+    return JSONResponse({"status": "ok", "runtime": runtime_mgr.get_status()})
+
+
+@app.post("/runtimes/{runtime_name}/download")
+async def start_runtime_download(runtime_name: str) -> Response:
+    try:
+        _require_llama_runtime_name(runtime_name)
+    except KeyError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=404
+        )
+    runtime_mgr: LlamaRuntimeManager = app.state.runtime_manager
+    try:
+        entry = runtime_mgr.start_download()
+    except RuntimeUnsupportedError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=400
+        )
+    status_code = 200 if entry.get("state") == "installed" else 202
+    return JSONResponse({"status": "ok", "runtime": entry}, status_code=status_code)
+
+
+@app.delete("/runtimes/{runtime_name}/download")
+async def cancel_runtime_download(runtime_name: str) -> Response:
+    try:
+        _require_llama_runtime_name(runtime_name)
+    except KeyError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=404
+        )
+    runtime_mgr: LlamaRuntimeManager = app.state.runtime_manager
+    entry = runtime_mgr.cancel_download()
+    return JSONResponse({"status": "ok", "runtime": entry})
+
+
+@app.delete("/runtimes/{runtime_name}")
+async def delete_runtime(runtime_name: str) -> Response:
+    try:
+        _require_llama_runtime_name(runtime_name)
+    except KeyError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=404
+        )
+    backend: InferenceBackend = app.state.backend
+    if isinstance(backend, LlamaModelProxy) and backend.state != "unloaded":
+        return JSONResponse(
+            {
+                "status": "error",
+                "error_message": "Cannot delete llama-server while a VLM model is loaded; unload it first.",
+            },
+            status_code=409,
+        )
+    runtime_mgr: LlamaRuntimeManager = app.state.runtime_manager
+    try:
+        entry = runtime_mgr.delete_runtime()
+    except RuntimeUnsupportedError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=400
+        )
+    except RuntimeConflictError as exc:
+        return JSONResponse(
+            {"status": "error", "error_message": str(exc)}, status_code=409
+        )
+    return JSONResponse({"status": "ok", "runtime": entry})
 
 
 @app.get("/models")
@@ -218,32 +347,60 @@ async def set_active_task_model(task: str, body: SetActiveTaskModelRequest) -> R
 
 
 @app.post("/model")
-async def load_model(body: LoadModelRequest) -> dict[str, Any]:
+async def load_model(body: LoadModelRequest) -> Response:
     backend: InferenceBackend = app.state.backend
+    runtime_mgr: LlamaRuntimeManager = app.state.runtime_manager
     model_key = body.model_key
 
     if not model_key:
-        return {"status": "error", "message": "model_key is required"}
+        return JSONResponse(
+            {"status": "error", "message": "model_key is required"}, status_code=400
+        )
 
     if model_key not in MODEL_SPECS:
-        return {"status": "error", "message": f"Unknown model key: {model_key}"}
+        return JSONResponse(
+            {"status": "error", "message": f"Unknown model key: {model_key}"},
+            status_code=404,
+        )
 
     # Switch backend type if needed
     spec = MODEL_SPECS[model_key]
     needs_llama = spec.get("backend") == "llama_cpp"
     is_llama = isinstance(backend, LlamaModelProxy)
 
-    if needs_llama and not is_llama:
+    if needs_llama:
+        if runtime_mgr.resolve_executable() is None:
+            return JSONResponse(
+                {
+                    "status": "error",
+                    "error_message": runtime_mgr.missing_executable_message(),
+                    "model": backend.get_state_dict(),
+                },
+                status_code=409,
+            )
+        if not is_llama:
+            await backend.unload_model()
+            backend = LlamaModelProxy(runtime_manager=runtime_mgr)
+            app.state.backend = backend
+    elif is_llama:
+        if not _pytorch_available():
+            return JSONResponse(
+                {
+                    "status": "error",
+                    "error_message": (
+                        "PyTorch/transformers backend is not installed on this inference server. "
+                        "Select a GGUF (llama.cpp) model or connect to a remote GPU server."
+                    ),
+                    "model": backend.get_state_dict(),
+                },
+                status_code=400,
+            )
         await backend.unload_model()
-        backend = LlamaModelProxy()
-        app.state.backend = backend
-    elif not needs_llama and is_llama:
-        await backend.unload_model()
-        backend = ModelManager()
+        backend = _create_pytorch_backend()
         app.state.backend = backend
 
     asyncio.create_task(backend.load_model(model_key))
-    return {"status": "accepted", "model": backend.get_state_dict()}
+    return JSONResponse({"status": "accepted", "model": backend.get_state_dict()})
 
 
 @app.delete("/model")
@@ -303,7 +460,7 @@ async def create_vlm_checkpoint(body: VlmCheckpointRequest) -> Response:
         return JSONResponse(
             {"status": "error", "error_message": "No model loaded"}, status_code=503
         )
-    if not isinstance(backend, ModelManager):
+    if not _is_pytorch_backend(backend):
         return JSONResponse(
             {
                 "status": "unsupported",
@@ -330,7 +487,7 @@ async def create_vlm_checkpoint(body: VlmCheckpointRequest) -> Response:
 @app.get("/vlm/checkpoints")
 async def list_vlm_checkpoints() -> dict[str, Any]:
     backend: InferenceBackend = app.state.backend
-    if isinstance(backend, ModelManager):
+    if _is_pytorch_backend(backend):
         return {"status": "ok", **backend.kv_store.stats()}
     return {"status": "ok", "count": 0, "total_bytes": 0, "checkpoints": []}
 
@@ -338,7 +495,7 @@ async def list_vlm_checkpoints() -> dict[str, Any]:
 @app.delete("/vlm/checkpoints/{checkpoint_id}")
 async def delete_vlm_checkpoint(checkpoint_id: str) -> dict[str, Any]:
     backend: InferenceBackend = app.state.backend
-    if isinstance(backend, ModelManager):
+    if _is_pytorch_backend(backend):
         deleted = backend.kv_store.delete(checkpoint_id)
         return {"status": "ok", "deleted": deleted}
     return {"status": "ok", "deleted": False}
@@ -361,7 +518,7 @@ async def vlm_generate(body: VlmGenerateRequest) -> Response:
     gen_params = dict(body.generation_params or {})
     gen_params.setdefault("max_new_tokens", 512)
 
-    if isinstance(backend, ModelManager):
+    if _is_pytorch_backend(backend):
         result = await backend.generate_vlm(
             body.messages,
             images,
@@ -385,10 +542,12 @@ async def vlm_generate(body: VlmGenerateRequest) -> Response:
 
 @app.get("/adapters")
 async def list_adapters() -> dict[str, Any]:
+    backend: InferenceBackend = app.state.backend
+    if not _pytorch_available():
+        return {"status": "ok", "active": None, "adapters": []}
     from assistant.inference.lora import list_saved_adapters
 
-    backend: InferenceBackend = app.state.backend
-    active = backend.adapter_info if isinstance(backend, ModelManager) else None
+    active = backend.adapter_info if _is_pytorch_backend(backend) else None
     return {
         "status": "ok",
         "active": active,
@@ -399,7 +558,7 @@ async def list_adapters() -> dict[str, Any]:
 @app.post("/adapter/load")
 async def load_adapter(body: LoadAdapterRequest) -> Response:
     backend: InferenceBackend = app.state.backend
-    if not isinstance(backend, ModelManager) or backend.state != "loaded":
+    if not _is_pytorch_backend(backend) or backend.state != "loaded":
         return JSONResponse(
             {
                 "status": "error",
@@ -424,7 +583,7 @@ async def load_adapter(body: LoadAdapterRequest) -> Response:
 @app.delete("/adapter")
 async def unload_adapter() -> Response:
     backend: InferenceBackend = app.state.backend
-    if not isinstance(backend, ModelManager):
+    if not _is_pytorch_backend(backend):
         return JSONResponse({"status": "ok", "removed_modules": 0})
     res = await backend.unload_adapter()
     return JSONResponse({"status": "ok", **res})
@@ -483,7 +642,9 @@ async def get_raw_context(focus_mode: str) -> dict[str, Any]:
     # Apply chat template
     prompt_text: str | None = None
     try:
-        if isinstance(backend, ModelManager) and backend._processor is not None:
+        if _is_pytorch_backend(backend) and backend._processor is not None:
+            from assistant.inference.qwen_tokens import compile_qwen_context
+
             compiled = compile_qwen_context(
                 None, backend._processor, messages_override=batch
             )
@@ -900,11 +1061,16 @@ async def context_ws(websocket: WebSocket) -> None:
         log.info("WS session=%s ended", session_id)
 
 
+def run_server(host: str = "0.0.0.0", port: int = 8008) -> None:
+    """Run the inference FastAPI app via uvicorn (safe in frozen bundles)."""
+    import uvicorn
+
+    uvicorn.run(app, host=host, port=port)
+
+
 def main() -> None:
     """CLI entrypoint: run the inference server via uvicorn."""
     import argparse
-
-    import uvicorn
 
     parser = argparse.ArgumentParser(description="Run the VII inference server.")
     parser.add_argument(
@@ -914,12 +1080,7 @@ def main() -> None:
         "--port", type=int, default=8008, help="Bind port (default: 8008)"
     )
     args = parser.parse_args()
-
-    uvicorn.run(
-        "assistant.inference.server:app",
-        host=args.host,
-        port=args.port,
-    )
+    run_server(host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

@@ -8,15 +8,20 @@ import io
 import logging
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import AsyncIterator
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from PIL import Image
 
 from assistant.model_configs import MODEL_SPECS
+
+if TYPE_CHECKING:
+    from assistant.inference.runtime_manager import LlamaRuntimeManager
 
 log = logging.getLogger(__name__)
 
@@ -91,9 +96,16 @@ class LlamaModelProxy:
     Implements the InferenceBackend protocol.
     """
 
-    def __init__(self, port: int = 8081, host: str = "127.0.0.1"):
+    def __init__(
+        self,
+        port: int = 8081,
+        host: str = "127.0.0.1",
+        *,
+        runtime_manager: LlamaRuntimeManager | None = None,
+    ):
         self._port = port
         self._host = host
+        self._runtime_manager = runtime_manager
         self.base_url = f"http://{host}:{port}"
         self._process: subprocess.Popen[bytes] | None = None
         self._model_key: str | None = None
@@ -157,6 +169,18 @@ class LlamaModelProxy:
             # Kill existing process if any
             await self._kill_process()
 
+            # Resolve llama-server binary (managed Windows runtime first, then PATH)
+            executable: str | None = None
+            if self._runtime_manager is not None:
+                executable = self._runtime_manager.resolve_executable()
+                if not executable:
+                    self._state = "unloaded"
+                    raise RuntimeError(
+                        self._runtime_manager.missing_executable_message()
+                    )
+            else:
+                executable = "llama-server"
+
             # Build command
             model_id = spec["id"]
             extra_args = spec.get("llama_cpp_args", [])
@@ -165,7 +189,7 @@ class LlamaModelProxy:
                 for arg in extra_args
             )
             cmd = [
-                "llama-server",
+                executable,
                 "-hf",
                 model_id,
                 "--host",
@@ -192,11 +216,18 @@ class LlamaModelProxy:
             try:
                 self._log_file = open(self._log_path, "wb")
                 log.info("LlamaModelProxy: llama-server logs -> %s", self._log_path)
-                self._process = subprocess.Popen(
-                    cmd,
-                    stdout=self._log_file,
-                    stderr=subprocess.STDOUT,
-                )
+                popen_kwargs: dict[str, Any] = {
+                    "stdout": self._log_file,
+                    "stderr": subprocess.STDOUT,
+                }
+                if sys.platform == "win32":
+                    popen_kwargs["creationflags"] = getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0
+                    )
+                exe_parent = Path(executable).parent
+                if exe_parent.is_dir():
+                    popen_kwargs["cwd"] = str(exe_parent)
+                self._process = subprocess.Popen(cmd, **popen_kwargs)
 
                 # Wait for health
                 healthy = await self._wait_for_health()
