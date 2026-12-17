@@ -27,6 +27,7 @@ class AgentSession(Entity):
     pinned: bool = False
     settled: bool = False
     snoozed: bool = False
+    unread: bool = False
     is_subagent: bool = False
 
 

@@ -50,6 +50,7 @@ def test_screen_share_mcp_access_control_and_desktop_staging_workflow(
         sessions = AgentSessionService()
         voice = VoiceReplyService(sessions, blob_store, synthesizer=_FakeSynth())
         monkeypatch.setattr(routes, "PAGE_TOKEN", "secret")
+        monkeypatch.setattr(routes, "DESKTOP_CHAT_TOKEN", "desktop-secret")
         monkeypatch.setattr(vii, "_chat_blobs", blob_store)
         monkeypatch.setattr(vii, "_agent_sessions", sessions)
         monkeypatch.setattr(vii, "_voice_replies", voice)
@@ -134,9 +135,10 @@ def test_screen_share_mcp_access_control_and_desktop_staging_workflow(
         )
         assert revoked["isError"] is True
 
-        # 6. One-shot chat attach stores screenshot in BlobStore and pushes desktop.stage_attachment over /ws/agent-rpc.
+        # 6. One-shot chat attach stores screenshot in BlobStore and pushes desktop.stage_attachment over desktop /ws/agent-rpc.
         with client.websocket_connect(
-            "ws://127.0.0.1:51177/ws/agent-rpc", subprotocols=["vii-token", "secret"]
+            "ws://127.0.0.1:51177/ws/agent-rpc?desktop_token=desktop-secret",
+            subprotocols=["vii-token", "secret"],
         ) as ws:
             import asyncio
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 from typing import Any
 
@@ -64,6 +65,37 @@ def map_thread_status(thread: dict[str, Any]) -> str:
     return IDLE
 
 
+def _parse_iso_dt(raw: Any) -> datetime.datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt
+
+
+def _is_thread_unread(
+    thread: dict[str, Any], *, status: str, settled: bool, snoozed: bool
+) -> bool:
+    if settled or snoozed or status in (RUNNING, INPUT_NEEDED):
+        return False
+    completed_dt = _parse_iso_dt(thread.get("latestRunCompletedAt"))
+    if completed_dt is None:
+        return False
+    visited_dt = _parse_iso_dt(thread.get("lastVisitedAt"))
+    if visited_dt is None:
+        return True
+    return completed_dt > visited_dt
+
+
 def map_session_info(
     thread: dict[str, Any], project_roots: dict[str, str]
 ) -> SessionInfo:
@@ -75,17 +107,23 @@ def map_session_info(
         thread.get("worktreePath")
         or project_roots.get(str(thread.get("projectId") or ""), "")
     )
+    status = map_thread_status(thread)
+    settled = bool(thread.get("settled") or thread.get("settledAt"))
+    snoozed = bool(thread.get("snoozed") or thread.get("snoozedUntil"))
     return SessionInfo(
         external_id=str(thread["id"]),
         title=str(thread.get("title") or "New thread"),
-        status=map_thread_status(thread),
+        status=status,
         provider=provider,
         working_directory=work_dir,
         modified_at=str(thread.get("updatedAt") or thread.get("createdAt") or ""),
         capabilities=T3_CAPABILITIES,
-        pinned=bool(thread.get("pinned")),
-        settled=bool(thread.get("settled") or thread.get("settledAt")),
-        snoozed=bool(thread.get("snoozed") or thread.get("snoozedUntil")),
+        pinned=bool(thread.get("pinned") or thread.get("pinnedAt")),
+        settled=settled,
+        snoozed=snoozed,
+        unread=_is_thread_unread(
+            thread, status=status, settled=settled, snoozed=snoozed
+        ),
         is_subagent=bool(
             thread.get("parentThreadId")
             or thread.get("relationshipToParent") == "subagent"

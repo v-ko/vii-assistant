@@ -31,7 +31,7 @@ from assistant.server.mcp_server import (
     handle_mcp_rpc,
 )
 from assistant.services.fcm_push import FcmPushError
-from assistant.web.page_token import PAGE_TOKEN
+from assistant.web.page_token import DESKTOP_CHAT_TOKEN, PAGE_TOKEN
 
 # Create the FastAPI app
 router = APIRouter()
@@ -137,6 +137,69 @@ def toggle_terminal() -> CommandResponse:
 
     sivkit.call_delayed(terminal_actions.toggle_terminal, 0)
     return CommandResponse(success=True, message="Terminal toggled")
+
+
+class OpenSessionRequest(BaseModel):
+    session_id: str
+
+
+def _normalize_open_session_id(raw_sid: str) -> str:
+    prefix, sep, _rest = raw_sid.partition(":")
+    if sep and prefix:
+        svc = vii._agent_sessions
+        known_backends = (
+            set(svc._backends.keys())
+            if svc is not None and svc._backends
+            else {"t3", "ahp"}
+        )
+        if prefix in known_backends:
+            return raw_sid
+    return f"t3:{raw_sid}"
+
+
+@router.post(
+    "/sessions/open",
+    dependencies=[Depends(require_page_token)],
+)
+async def open_session(body: OpenSessionRequest) -> dict[str, Any]:
+    """Select an agent session in Vii and surface the chat window or drop-down terminal."""
+    raw_sid = (body.session_id or "").strip()
+    if not raw_sid:
+        raise HTTPException(status_code=400, detail="session_id is required")
+    session_id = _normalize_open_session_id(raw_sid)
+
+    app = vii._app
+    chat_state = getattr(app, "chat_state", None)
+    terminal_state = getattr(app, "terminal_state", None)
+    if chat_state is None:
+        raise HTTPException(
+            status_code=503, detail="Desktop chat UI is not available in this mode"
+        )
+
+    from assistant.components.chat_window.actions import open_chat_session
+
+    found = (
+        vii._agent_sessions is not None
+        and vii._agent_sessions.store.find_one(id=session_id) is not None
+    )
+    if vii._agent_sessions is not None and not found:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"Session {session_id} was not found in Vii "
+                "(it may be archived or Vii may still be connecting to T3)."
+            ),
+        )
+    popped_out = bool(chat_state.poppedOut)
+    sivkit.call_delayed(
+        open_chat_session, 0, args=[terminal_state, chat_state, session_id]
+    )
+    return {
+        "ok": True,
+        "session_id": session_id,
+        "found": found,
+        "popped_out": popped_out,
+    }
 
 
 @router.post(
@@ -387,12 +450,46 @@ async def agent_rpc_ws(websocket: WebSocket) -> None:
     async def send_event(event: str, params: dict[str, Any]) -> None:
         await send_json_safe({"event": event, "params": params})
 
-    if vii._screen_share is not None:
+    desktop_token = websocket.query_params.get("desktop_token", "")
+    is_desktop_client = bool(desktop_token) and hmac.compare_digest(
+        desktop_token.encode(), DESKTOP_CHAT_TOKEN.encode()
+    )
+
+    if vii._screen_share is not None and is_desktop_client:
         vii._screen_share.register_desktop_sender(conn_id, send_event)
+    if vii._desktop_chat_hub is not None and is_desktop_client:
+        vii._desktop_chat_hub.register_sender(conn_id, send_event)
+        await vii._desktop_chat_hub.send_initial_state(send_event)
 
     async def handle_one(payload: Any) -> None:
         method = payload.get("method") if isinstance(payload, dict) else None
-        if isinstance(method, str) and method.startswith("dictation."):
+        if isinstance(method, str) and method.startswith("desktop."):
+            if not is_desktop_client:
+                response = {
+                    "id": payload.get("id"),
+                    "error": {
+                        "code": "forbidden",
+                        "message": "Desktop RPCs require a desktop sessions client",
+                    },
+                }
+            elif vii._desktop_chat_hub is None:
+                response = {
+                    "id": payload.get("id"),
+                    "error": {
+                        "code": "unavailable",
+                        "message": "Desktop chat hub not initialized",
+                    },
+                }
+            else:
+                response = await vii._desktop_chat_hub.handle_rpc(
+                    payload,
+                    get_session_open_url=(
+                        vii.agent_sessions.get_session_open_url
+                        if vii._agent_sessions is not None
+                        else None
+                    ),
+                )
+        elif isinstance(method, str) and method.startswith("dictation."):
             response = await vii.phone_dictation.handle_rpc(
                 payload, conn_id=conn_id, send_event=send_event
             )
@@ -465,8 +562,10 @@ async def agent_rpc_ws(websocket: WebSocket) -> None:
             vii.phone_dictation.on_connection_closed(conn_id)
         if vii._voice_replies is not None:
             vii.voice_replies.on_connection_closed(conn_id)
-        if vii._screen_share is not None:
+        if vii._screen_share is not None and is_desktop_client:
             vii._screen_share.unregister_desktop_sender(conn_id)
+        if vii._desktop_chat_hub is not None and is_desktop_client:
+            vii._desktop_chat_hub.unregister_sender(conn_id)
 
 
 @router.websocket("/ws/call-audio")

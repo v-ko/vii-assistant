@@ -15,6 +15,34 @@ Window {
     color: "transparent"
     flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
 
+    property bool _zoomBadgeVisible: false
+    property int _zoomBadgePercent: 100
+
+    // Derive system dark mode from QML palette (same pattern as Pamet AppWindow.qml)
+    property bool paletteIsDark: {
+        var c = palette.window
+        return (c.r * 0.299 + c.g * 0.587 + c.b * 0.114) < 0.5
+    }
+
+    function _applyZoomFactor() {
+        if (chatState) {
+            sessionsView.zoomFactor = chatState.zoomFactor
+        }
+    }
+
+    function _pushThemeToSessionsView() {
+        let mode = root.paletteIsDark ? "dark" : "light"
+        sessionsView.runJavaScript("window.__viiSetTheme && window.__viiSetTheme(" + JSON.stringify(mode) + ");")
+    }
+
+    onPaletteIsDarkChanged: root._pushThemeToSessionsView()
+
+    Timer {
+        id: zoomBadgeTimer
+        interval: 1200
+        onTriggered: root._zoomBadgeVisible = false
+    }
+
     // Clip so nothing is visible outside the window area
     Item {
         id: clipper
@@ -39,26 +67,80 @@ Window {
                 spacing: 10
 
                 // Left pane: shared desktop chat interface
-                WebEngineView {
-                    id: sessionsView
+                Item {
+                    id: sessionsViewContainer
+                    objectName: "sessionsViewContainer"
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     Layout.preferredWidth: 1
                     Layout.minimumWidth: 0
-                    backgroundColor: "#111318"
-                    onNavigationRequested: function(request) {
-                        if (!request.url.toString().startsWith(terminalState.sessionsUrl)) {
-                            request.reject()
+
+                    WebEngineView {
+                        id: sessionsView
+                        anchors.fill: parent
+                        backgroundColor: root.paletteIsDark ? "#111318" : "#ffffff"
+                        settings.forceDarkMode: root.paletteIsDark
+                        settings.javascriptCanAccessClipboard: true
+                        settings.javascriptCanPaste: true
+                        onNavigationRequested: function(request) {
+                            let targetUrl = request.url.toString()
+                            if (request.isMainFrame && !targetUrl.startsWith(terminalState.sessionsUrl)) {
+                                request.reject()
+                                if (chatController) chatController.openInSystemBrowser(targetUrl)
+                            }
+                        }
+                        onNewWindowRequested: function(request) {
+                            if (chatController) {
+                                chatController.openInSystemBrowser(request.requestedUrl.toString())
+                            }
+                        }
+                        onLoadingChanged: function(loadReq) {
+                            if (loadReq.status === WebEngineView.LoadSucceededStatus) {
+                                root._applyZoomFactor()
+                                root._pushThemeToSessionsView()
+                            }
+                        }
+                        Component.onCompleted: {
+                            root._applyZoomFactor()
+                            var cfg = WebEngine.script()
+                            cfg.name = "viiSessionsConfig"
+                            cfg.sourceCode = terminalState.dockedSessionsConfigScript(root.paletteIsDark)
+                            cfg.injectionPoint = WebEngineScript.DocumentCreation
+                            cfg.worldId = WebEngineScript.MainWorld
+                            sessionsView.userScripts.insert(cfg)
+                            sessionsView.url = terminalState.sessionsUrl
                         }
                     }
-                    Component.onCompleted: {
-                        var cfg = WebEngine.script()
-                        cfg.name = "viiSessionsConfig"
-                        cfg.sourceCode = terminalState.sessionsConfigScript
-                        cfg.injectionPoint = WebEngineScript.DocumentCreation
-                        cfg.worldId = WebEngineScript.MainWorld
-                        sessionsView.userScripts.insert(cfg)
-                        sessionsView.url = terminalState.sessionsUrl
+
+                    Rectangle {
+                        id: zoomBadge
+                        anchors.top: parent.top
+                        anchors.right: parent.right
+                        anchors.topMargin: 12
+                        anchors.rightMargin: 12
+                        z: 10
+                        enabled: false
+                        radius: 6
+                        color: Qt.rgba(0.09, 0.11, 0.14, 0.88)
+                        border.width: 1
+                        border.color: Qt.rgba(1, 1, 1, 0.16)
+                        implicitWidth: zoomBadgeLabel.implicitWidth + 18
+                        implicitHeight: zoomBadgeLabel.implicitHeight + 10
+                        opacity: root._zoomBadgeVisible ? 1.0 : 0.0
+                        visible: opacity > 0
+
+                        Behavior on opacity {
+                            NumberAnimation { duration: 150 }
+                        }
+
+                        Label {
+                            id: zoomBadgeLabel
+                            anchors.centerIn: parent
+                            text: root._zoomBadgePercent + "%"
+                            color: "#f3f4f6"
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                        }
                     }
                 }
 
@@ -80,14 +162,14 @@ Window {
                     Layout.preferredWidth: 1
                     Layout.minimumWidth: 0
                     radius: 4
-                    color: "#111318"
+                    color: root.paletteIsDark ? "#111318" : "#f7f8fa"
                     border.color: palette.mid
                     border.width: 1
 
                     Label {
                         anchors.centerIn: parent
                         text: "Agent Vision"
-                        color: "#555b66"
+                        color: root.paletteIsDark ? "#555b66" : "#8b949e"
                         font.pixelSize: 13
                     }
                 }
@@ -138,7 +220,38 @@ Window {
         onActivated: appVM.hideTerminal()
     }
 
-    // ── React to view state visibility changes ──────────────────
+    Shortcut {
+        sequences: ["Ctrl++", "Ctrl+=", "Ctrl+Shift+=", "Ctrl+Shift++"]
+        onActivated: if (chatController) chatController.zoomIn()
+    }
+
+    Shortcut {
+        sequences: ["Ctrl+-", "Ctrl+Shift+-", "Ctrl+Shift+_"]
+        onActivated: if (chatController) chatController.zoomOut()
+    }
+
+    Shortcut {
+        sequences: ["Ctrl+0"]
+        autoRepeat: false
+        onActivated: if (chatController) chatController.resetZoom()
+    }
+
+    // ── React to view state changes ─────────────────────────────
+    Connections {
+        target: chatState ?? null
+
+        function onZoomFactorChanged() {
+            root._applyZoomFactor()
+        }
+
+        function onZoomFeedbackRequested(factor) {
+            if (!root.visible) return
+            root._zoomBadgePercent = Math.round(factor * 100)
+            root._zoomBadgeVisible = true
+            zoomBadgeTimer.restart()
+        }
+    }
+
     Connections {
         target: terminalState
         function onVisible_changed(vis) {

@@ -2,8 +2,17 @@ import logging
 import os
 import sys
 
-from PySide6.QtCore import QObject, Qt, QUrl
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap, QScreen
+from PySide6.QtCore import QObject, QSettings, Qt, QUrl
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFont,
+    QIcon,
+    QPainter,
+    QPixmap,
+    QScreen,
+    QWindow,
+)
 from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
@@ -14,6 +23,12 @@ from assistant.actions.terminal import toggle_terminal
 from assistant.app.screen_info import ScreenInfoData
 from assistant.app.view_model import AppViewModel
 from assistant.app.view_state import AppViewState
+from assistant.components.chat_window.actions import set_zoom_factor
+from assistant.components.chat_window.controller import (
+    ChatWindowController,
+    load_saved_zoom_factor,
+)
+from assistant.components.chat_window.view_state import ChatWindowViewState
 from assistant.components.context_viewer.list_model import ContextListModel
 from assistant.components.recording_overlay.view_model import RecordingOverlayViewModel
 from assistant.components.settings_modal.view_model import SettingsModalViewModel
@@ -39,10 +54,24 @@ class ViiQmlApp(QApplication):
         super().__init__(sys.argv)
         self.styleHints().colorSchemeChanged.connect(self._on_color_scheme_changed)
         set_main_loop(QtMainLoop(self))
+        self.setOrganizationName("Vii")
+        self.setApplicationName("Vii Assistant")
         self.setQuitOnLastWindowClosed(False)
 
         self.view_state = view_state
         self.terminal_state = TerminalViewState(self.view_state)
+        self.chat_state = ChatWindowViewState(parent=self)
+        self._chat_settings = QSettings()
+        set_zoom_factor(
+            self.chat_state,
+            load_saved_zoom_factor(self._chat_settings),
+            show_feedback=False,
+        )
+        self.chat_controller = ChatWindowController(
+            self.chat_state,
+            settings=self._chat_settings,
+            parent=self,
+        )
 
         # View models (only need app_state, no QML engine)
         self.app_view_model = AppViewModel(parent=self)
@@ -54,6 +83,8 @@ class ViiQmlApp(QApplication):
         # Will be initialized in init_ui()
         self._engine: QQmlApplicationEngine | None = None
         self._root_window = None
+        self._chat_window_component = None
+        self._chat_window = None
         self._recording_overlay_component = None
         self._recording_overlay_windows: list[QObject] = []
         self.overlay: ModelVisionOverlay | None = None
@@ -73,6 +104,8 @@ class ViiQmlApp(QApplication):
         ctx.setContextProperty("contextState", self.view_state.context_VS)
         ctx.setContextProperty("contextModel", self.context_model)
         ctx.setContextProperty("terminalState", self.terminal_state)
+        ctx.setContextProperty("chatState", self.chat_state)
+        ctx.setContextProperty("chatController", self.chat_controller)
         ctx.setContextProperty("appVM", self.app_view_model)
         ctx.setContextProperty("recordingOverlayVM", self.recording_overlay_view_model)
         ctx.setContextProperty("settingsModalVM", self.settings_modal_view_model)
@@ -91,6 +124,13 @@ class ViiQmlApp(QApplication):
             sys.exit(1)
 
         self._root_window = self.engine.rootObjects()[0]
+        if isinstance(self._root_window, QWindow):
+            self.chat_controller.install_zoom_filter(
+                self._root_window, target_object_name="sessionsViewContainer"
+            )
+
+        # Load detached chat window QML
+        self._create_chat_window()
 
         # Load recording overlay QML (one window per screen)
         self._create_recording_overlays()
@@ -148,6 +188,29 @@ class ViiQmlApp(QApplication):
     def _on_color_scheme_changed(self, _scheme=None) -> None:
         if hasattr(self, "tray_icon"):
             self.tray_icon.setIcon(self._glyph_icon(TRAY_ICON_GLYPH))
+
+    def _create_chat_window(self) -> None:
+        """Create the detached desktop ChatWindow QML window (initially hidden)."""
+        chat_qml = QML_DIR / "chat_window" / "ChatWindow.qml"
+        self._chat_window_component = QQmlComponent(
+            self.engine, QUrl.fromLocalFile(str(chat_qml))
+        )
+        if self._chat_window_component.isError():
+            log.error("ChatWindow QML errors: %s", self._chat_window_component.errors())
+            return
+        obj = self._chat_window_component.create(self.engine.rootContext())
+        if obj is None:
+            log.error("Failed to create ChatWindow from %s", chat_qml)
+            return
+        self._chat_window = obj
+        if isinstance(obj, QWindow):
+            self.chat_controller.attach_window_geometry(obj)
+            self.aboutToQuit.connect(
+                lambda: self.chat_controller.save_window_geometry_now(sync=True)
+            )
+            self.chat_controller.install_zoom_filter(
+                obj, target_object_name="chatViewContainer"
+            )
 
     def bind_screen_overlay(self, initial_screen_name: str):
         if self.overlay is None:

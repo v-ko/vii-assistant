@@ -64,6 +64,7 @@ def _upsert_session_entity(
         pinned=info.pinned,
         settled=info.settled,
         snoozed=info.snoozed,
+        unread=info.unread,
         is_subagent=info.is_subagent,
     )
     if existing is None:

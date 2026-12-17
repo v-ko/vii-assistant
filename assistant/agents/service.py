@@ -520,6 +520,27 @@ class AgentSessionService:
             session.external_id, req.request_id, approved, note
         )
 
+    async def update_session_state(
+        self,
+        session_id: str,
+        action: str,
+        *,
+        snoozed_until: str | None = None,
+    ) -> None:
+        session = self._require_session(session_id)
+        backend = self._require_backend_for(session)
+        updater = getattr(backend, "update_thread_state", None)
+        if updater is None:
+            raise PermissionError(
+                f"Session {session_id} backend {session.backend!r} does not support state updates"
+            )
+        await updater(session.external_id, action, snoozed_until=snoozed_until)
+
+    def get_session_open_url(self, session_id: str) -> str:
+        session = self._require_session(session_id)
+        backend = self._require_backend_for(session)
+        return backend.open_url(session.external_id)
+
     # --- Thin JSON-RPC dispatcher ----------------------------------------
 
     async def handle_rpc(self, payload: Any) -> dict[str, Any]:
@@ -641,6 +662,19 @@ class AgentSessionService:
                     updates[key] = val.strip()
             defaults = self.update_agent_defaults(updates)
             return {"defaults": defaults}
+
+        if method == "set_session_state":
+            session_id = _require_str(params, "session_id")
+            state_action = _require_str(params, "action")
+            snoozed_until = _optional_str(params, "snoozed_until")
+            await self.update_session_state(
+                session_id, state_action, snoozed_until=snoozed_until
+            )
+            return {"ok": True}
+
+        if method == "get_session_open_url":
+            session_id = _require_str(params, "session_id")
+            return {"url": self.get_session_open_url(session_id)}
 
         raise ValueError(f"Unknown RPC method: {method}")
 

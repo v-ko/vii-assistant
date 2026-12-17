@@ -3,46 +3,154 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
     <title>Vii Sessions</title>
+    <script>
+      (function () {
+        var cfgTheme = window.VII_SESSIONS_CONFIG && window.VII_SESSIONS_CONFIG.theme;
+        var mode =
+          cfgTheme === "light" || cfgTheme === "dark"
+            ? cfgTheme
+            : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light";
+        document.documentElement.dataset.theme = mode;
+        document.documentElement.style.colorScheme = mode;
+      })();
+    </script>
     <style>
-      :root {
+      /* Coherent Light theme matching TriageTree / Pamet tokens */
+      :root,
+      :root[data-theme="light"] {
+        color-scheme: light;
+        --bg: #ffffff;
+        --sidebar-bg: #fafbfc;
+        --surface: #f7f8fa;
+        --surface-2: #f0f3f7;
+        --surface-hover: #e6ecf4;
+        --border: #dcdfe4;
+        --border-strong: #b8c2d0;
+        --text: #272b30;
+        --text-strong: #181c22;
+        --muted: #5f6773;
+        --accent: #2563eb;
+        --accent-hover: #1d4ed8;
+        --green: #217d4f;
+        --green-bg: #eaf7f0;
+        --green-border: #a7dfc0;
+        --green-text: #1e5e40;
+        --blue-bg: #eef4fc;
+        --blue-border: #b8d1ee;
+        --blue-text: #1f5ca8;
+        --amber: #b45309;
+        --amber-bg: #fef7e6;
+        --amber-border: #f3c878;
+        --red: #dc2626;
+
+        /* Composer & chat tokens for elements outside .mchat-thread */
+        --chat-bg: #ffffff;
+        --chat-surface: #f8f9fb;
+        --chat-hover: #f0f3f7;
+        --chat-border: #dcdfe4;
+        --chat-border-strong: #b8c2d0;
+        --chat-text: #272b30;
+        --chat-accent: #2563eb;
+        --chat-accent-hover: #1d4ed8;
+        --chat-danger: #dc2626;
+      }
+
+      /* Cool-Slate Dark theme matching Vii / TriageTree dark mode */
+      :root[data-theme="dark"] {
         color-scheme: dark;
         --bg: #111318;
+        --sidebar-bg: #14171f;
         --surface: #1a1e26;
         --surface-2: #232936;
+        --surface-hover: #2c3445;
         --border: #2e3545;
+        --border-strong: #3b4459;
         --text: #eef1f7;
+        --text-strong: #ffffff;
         --muted: #9aa3b2;
         --accent: #4c8dff;
+        --accent-hover: #3a7af0;
         --green: #32c48d;
+        --green-bg: rgba(50, 196, 141, 0.14);
+        --green-border: rgba(50, 196, 141, 0.42);
+        --green-text: #5eead4;
+        --blue-bg: rgba(76, 141, 255, 0.16);
+        --blue-border: rgba(76, 141, 255, 0.44);
+        --blue-text: #93c5fd;
         --amber: #f5a524;
-        --red: #f05252;
+        --amber-bg: #221d14;
+        --amber-border: #8a5a14;
+        --red: #f87171;
+
+        --chat-bg: #111318;
+        --chat-surface: #1a1e26;
+        --chat-hover: #232936;
+        --chat-border: #2e3545;
+        --chat-border-strong: #3b4459;
+        --chat-text: #eef1f7;
+        --chat-accent: #4c8dff;
+        --chat-accent-hover: #3a7af0;
+        --chat-danger: #f87171;
       }
+
       * { box-sizing: border-box; }
       html, body, #root { height: 100%; margin: 0; }
       body {
         background: var(--bg);
         color: var(--text);
-        font-family: system-ui, -apple-system, sans-serif;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
         font-size: 14px;
         line-height: 1.45;
       }
+
       .desktop-shell {
         height: 100%;
-        display: grid;
-        grid-template-columns: minmax(190px, 240px) minmax(0, 1fr);
+        display: flex;
         min-height: 0;
+        min-width: 0;
+        overflow: hidden;
       }
+
       .sidebar {
-        border-right: 1px solid var(--border);
-        background: #14171f;
+        flex: 0 0 auto;
+        background: var(--sidebar-bg);
         display: flex;
         flex-direction: column;
         min-height: 0;
-        min-width: 0;
+        min-width: 180px;
         padding: 10px;
         gap: 10px;
       }
+
+      .sidebar-resizer {
+        flex: 0 0 5px;
+        cursor: col-resize;
+        position: relative;
+        background: transparent;
+        user-select: none;
+        touch-action: none;
+      }
+      .sidebar-resizer::before {
+        content: "";
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: 2px;
+        width: 1px;
+        background: var(--border);
+        transition: background 120ms ease, width 120ms ease, left 120ms ease;
+      }
+      .sidebar-resizer:hover::before,
+      .sidebar-resizer.dragging::before {
+        left: 1px;
+        width: 3px;
+        background: var(--accent);
+      }
+
       .sidebar-header {
         display: flex;
         align-items: center;
@@ -54,7 +162,8 @@
         align-items: center;
         gap: 8px;
         font-weight: 700;
-        font-size: 16px;
+        font-size: 15px;
+        color: var(--text-strong);
       }
       .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
       .dot.online { background: var(--green); }
@@ -64,30 +173,146 @@
         min-height: 0;
         overflow-y: auto;
       }
+
       .main-pane {
+        flex: 1;
         display: flex;
         flex-direction: column;
         min-height: 0;
         min-width: 0;
-        padding: 12px 16px;
-        gap: 10px;
+        padding: 10px 14px 12px;
+        gap: 8px;
+        background: var(--bg);
       }
+      .desktop-shell.is-window-mode .main-pane {
+        padding: 0;
+        gap: 0;
+      }
+
       .main-header {
         flex-shrink: 0;
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
-        gap: 10px;
+        gap: 6px 10px;
         padding-bottom: 8px;
         border-bottom: 1px solid var(--border);
       }
+      .desktop-shell.is-window-mode .main-header {
+        padding: 8px 12px;
+        background: var(--sidebar-bg);
+      }
+      .main-heading {
+        min-width: 120px;
+        flex: 1 1 160px;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
       .main-title {
         font-weight: 700;
-        font-size: 15px;
+        font-size: 14px;
+        color: var(--text-strong);
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
+      .main-subtitle {
+        font-size: 11.5px;
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .main-header-controls {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 5px;
+        flex: 0 1 auto;
+        min-width: 0;
+        max-width: 100%;
+        flex-wrap: wrap;
+      }
+
+      .chat-hdr-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 26px;
+        padding: 0 9px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .chat-hdr-pill svg {
+        width: 13px;
+        height: 13px;
+        flex-shrink: 0;
+      }
+      .chat-hdr-pill:hover:not(:disabled) {
+        background: var(--surface-2);
+        color: var(--text);
+      }
+      .chat-hdr-pill:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      .chat-hdr-pill.settled {
+        background: var(--green-bg);
+        border-color: var(--green-border);
+        color: var(--green-text);
+      }
+      .chat-hdr-pill.frozen,
+      .chat-hdr-pill.unread {
+        background: var(--blue-bg);
+        border-color: var(--blue-border);
+        color: var(--blue-text);
+      }
+      .chat-hdr-icon-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 26px;
+        height: 26px;
+        padding: 0;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--muted);
+        cursor: pointer;
+      }
+      .chat-hdr-icon-btn:hover:not(:disabled) {
+        background: var(--surface-2);
+        color: var(--text);
+      }
+      .chat-hdr-icon-btn svg {
+        width: 13px;
+        height: 13px;
+      }
+
+      .chat-popped-placeholder {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        padding: 24px;
+        text-align: center;
+      }
+      .chat-popped-caption {
+        font-size: 12.5px;
+        color: var(--muted);
+        max-width: 340px;
+      }
+
       .muted { color: var(--muted); font-size: 12.5px; }
       .card {
         background: var(--surface);
@@ -96,7 +321,7 @@
         padding: 10px;
         margin-bottom: 8px;
       }
-      .perm-card { border-color: var(--amber); background: #221d14; }
+      .perm-card { border-color: var(--amber-border); background: var(--amber-bg); }
       .perm-card h3 { margin: 0 0 6px; font-size: 14px; color: var(--amber); }
       .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
       button {
@@ -109,8 +334,12 @@
         font-weight: 600;
         cursor: pointer;
       }
+      button:hover:not(:disabled) {
+        background: var(--surface-hover);
+      }
       button:disabled { opacity: 0.45; cursor: default; }
       button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      button.primary:hover:not(:disabled) { background: var(--accent-hover); }
       button.approve { background: #1c6b4e; border-color: var(--green); color: #fff; }
       button.deny { background: #6b2020; border-color: var(--red); color: #fff; }
       button.warn { background: #7a4b10; border-color: var(--amber); color: #fff; }
@@ -146,9 +375,13 @@
         border-radius: 9px;
         margin-bottom: 6px;
       }
+      .session-item:hover {
+        background: var(--surface-2);
+      }
       .session-title {
         font-weight: 600;
         font-size: 13.5px;
+        color: var(--text-strong);
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;

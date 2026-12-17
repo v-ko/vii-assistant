@@ -12,6 +12,7 @@ import type { ReactNode } from "react";
 export interface ChatTranscriptProps {
   messages: readonly ChatMessage[];
   isRunning: boolean;
+  theme?: "light" | "dark" | "inherit";
   compact?: boolean;
   showComposer?: boolean;
   canPrompt?: boolean;
@@ -31,6 +32,7 @@ export interface ChatTranscriptProps {
 export function ChatTranscript({
   messages,
   isRunning,
+  theme = "dark",
   compact = false,
   showComposer = false,
   canPrompt = true,
@@ -49,7 +51,7 @@ export function ChatTranscript({
   return (
     <ChatThread
       messages={messages}
-      theme="dark"
+      theme={theme}
       compact={compact}
       autoScroll={true}
       isRunning={isRunning}

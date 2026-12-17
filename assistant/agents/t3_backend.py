@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import logging
 import mimetypes
 import re
@@ -11,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from sivkit.storage.base_store import Store
@@ -91,6 +93,7 @@ class T3Backend:
 
         self._endpoint: T3ServerEndpoint | None = None
         self._connection: T3Connection | None = None
+        self._environment_id: str | None = None
         self._projects: dict[str, dict[str, Any]] = {}
         self._providers: list[dict[str, Any]] = []
         self._threads: dict[str, dict[str, Any]] = {}
@@ -948,10 +951,130 @@ class T3Backend:
             self._pending_permissions.pop(external_id, None)
         self._events.permission_cleared(external_id, request_id)
 
+    async def update_thread_state(
+        self,
+        external_id: str,
+        action: str,
+        *,
+        snoozed_until: str | None = None,
+    ) -> None:
+        """Dispatch a T3 thread state update command (settle/snooze/visit/mark_unread)."""
+        conn = self._require_connection()
+        cmd_id = str(uuid.uuid4())
+        if action == "settle":
+            cmd: dict[str, Any] = {
+                "type": "thread.settle",
+                "commandId": cmd_id,
+                "threadId": external_id,
+            }
+        elif action == "unsettle":
+            cmd = {
+                "type": "thread.unsettle",
+                "commandId": cmd_id,
+                "threadId": external_id,
+                "reason": "user",
+            }
+        elif action == "snooze":
+            if snoozed_until is not None and snoozed_until.strip():
+                text = snoozed_until.strip()
+                if text.endswith("Z"):
+                    text = text[:-1] + "+00:00"
+                try:
+                    parsed = datetime.datetime.fromisoformat(text)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid snoozed_until ISO timestamp: {snoozed_until!r}"
+                    ) from exc
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+                until_iso = (
+                    parsed.astimezone(datetime.timezone.utc)
+                    .isoformat(timespec="milliseconds")
+                    .replace("+00:00", "Z")
+                )
+            else:
+                until_dt = datetime.datetime.now(
+                    datetime.timezone.utc
+                ) + datetime.timedelta(days=3650)
+                until_iso = until_dt.isoformat(timespec="milliseconds").replace(
+                    "+00:00", "Z"
+                )
+            cmd = {
+                "type": "thread.snooze",
+                "commandId": cmd_id,
+                "threadId": external_id,
+                "snoozedUntil": until_iso,
+            }
+        elif action == "unsnooze":
+            cmd = {
+                "type": "thread.unsnooze",
+                "commandId": cmd_id,
+                "threadId": external_id,
+                "reason": "user",
+            }
+        elif action == "visit":
+            now_dt = datetime.datetime.now(datetime.timezone.utc)
+            raw_completed = (self._threads.get(external_id) or {}).get(
+                "latestRunCompletedAt"
+            )
+            completed_dt: datetime.datetime | None = None
+            if isinstance(raw_completed, str) and raw_completed.strip():
+                c_text = raw_completed.strip()
+                if c_text.endswith("Z"):
+                    c_text = c_text[:-1] + "+00:00"
+                try:
+                    completed_dt = datetime.datetime.fromisoformat(c_text)
+                    if completed_dt.tzinfo is None:
+                        completed_dt = completed_dt.replace(
+                            tzinfo=datetime.timezone.utc
+                        )
+                except ValueError:
+                    completed_dt = None
+            visited_dt = (
+                max(now_dt, completed_dt) if completed_dt is not None else now_dt
+            )
+            visited_iso = visited_dt.isoformat(timespec="milliseconds").replace(
+                "+00:00", "Z"
+            )
+            cmd = {
+                "type": "thread.visit",
+                "commandId": cmd_id,
+                "threadId": external_id,
+                "visitedAt": visited_iso,
+            }
+        elif action == "mark_unread":
+            cmd = {
+                "type": "thread.mark-unread",
+                "commandId": cmd_id,
+                "threadId": external_id,
+            }
+        else:
+            raise ValueError(
+                f"Unsupported T3 thread state action {action!r}; "
+                "expected settle|unsettle|snooze|unsnooze|visit|mark_unread"
+            )
+        await conn.request("orchestration.dispatchCommand", cmd)
+
+    def _read_environment_id(self) -> str | None:
+        if self._environment_id:
+            return self._environment_id
+        env_file = (self._t3_home or default_t3_home()) / "userdata" / "environment-id"
+        try:
+            raw = env_file.read_text(encoding="utf-8").strip()
+            if raw:
+                self._environment_id = raw
+                return raw
+        except OSError:
+            pass
+        return None
+
     def open_url(self, external_id: str) -> str:
+        env_id = self._read_environment_id()
+        if env_id:
+            return f"t3code://threads/{quote(env_id, safe='')}/{quote(external_id, safe='')}"
         if self._endpoint is not None:
-            return f"{self._endpoint.origin}/threads/{external_id}"
-        return f"t3code://threads/{external_id}"
+            return f"{self._endpoint.origin}/threads/{quote(external_id, safe='')}"
+        return f"t3code://threads/{quote(external_id, safe='')}"
 
     def _match_project_id(self, resolved_dir: str) -> str | None:
         best_id: str | None = None
@@ -975,6 +1098,12 @@ class T3Backend:
             log.debug("T3 server.getConfig unavailable: %s", exc)
             self._providers = []
             return
+        if isinstance(cfg, dict):
+            env = cfg.get("environment")
+            if isinstance(env, dict):
+                env_id = env.get("environmentId")
+                if isinstance(env_id, str) and env_id.strip():
+                    self._environment_id = env_id.strip()
         self._providers = _extract_providers_from_config(cfg)
 
     def _emit_catalog(self) -> None:

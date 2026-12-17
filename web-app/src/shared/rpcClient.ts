@@ -240,6 +240,50 @@ export class AgentRpcClient {
     );
   }
 
+  setSessionState(
+    sessionId: string,
+    action: "settle" | "unsettle" | "snooze" | "unsnooze" | "visit" | "mark_unread",
+    snoozedUntil?: string,
+  ): Promise<{ ok: boolean }> {
+    const params: Record<string, unknown> = { session_id: sessionId, action };
+    if (snoozedUntil) params.snoozed_until = snoozedUntil;
+    return this.call<{ ok: boolean }>("set_session_state", params);
+  }
+
+  getDesktopChatState(): Promise<{ selected_session_id: string | null; popped_out: boolean }> {
+    return this.call<{ selected_session_id: string | null; popped_out: boolean }>(
+      "desktop.get_chat_state",
+      {},
+    );
+  }
+
+  selectDesktopSession(
+    sessionId: string | null,
+  ): Promise<{ selected_session_id: string | null; popped_out: boolean }> {
+    return this.call<{ selected_session_id: string | null; popped_out: boolean }>(
+      "desktop.select_session",
+      { session_id: sessionId },
+    );
+  }
+
+  setDesktopPoppedOut(
+    poppedOut: boolean,
+    sessionId?: string | null,
+  ): Promise<{ selected_session_id: string | null; popped_out: boolean }> {
+    const params: Record<string, unknown> = { popped_out: poppedOut };
+    if (sessionId) params.session_id = sessionId;
+    return this.call<{ selected_session_id: string | null; popped_out: boolean }>(
+      "desktop.set_popped_out",
+      params,
+    );
+  }
+
+  openSessionExternal(sessionId: string): Promise<{ ok: boolean; url: string }> {
+    return this.call<{ ok: boolean; url: string }>("desktop.open_session_external", {
+      session_id: sessionId,
+    });
+  }
+
   startDictation(): Promise<{ dictation_id: string }> {
     return this.call<{ dictation_id: string }>("dictation.start", {});
   }

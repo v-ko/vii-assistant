@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from assistant.agents.service import AgentSessionService
     from assistant.agents.voice_replies import VoiceReplyService
     from assistant.app.qml_app import ViiQmlApp
+    from assistant.components.chat_window.hub import DesktopChatHub
     from assistant.services.audio_recording import AudioRecordingService
     from assistant.services.experiments_manager import ExperimentsManager
     from assistant.services.fcm_push import FcmPushService
@@ -55,6 +56,7 @@ class Facade:
     _phone_dictation: PhoneDictationService | None = None
     _voice_replies: VoiceReplyService | None = None
     _screen_share: ScreenShareService | None = None
+    _desktop_chat_hub: DesktopChatHub | None = None
     _fcm_push: FcmPushService | None = None
     _chat_blobs: BlobStore | None = None
 

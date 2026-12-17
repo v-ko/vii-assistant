@@ -19,6 +19,7 @@ from assistant.agents.voice_replies import (
 from assistant.app.headless_app import ViiHeadlessApp
 from assistant.app.qml_app import ViiQmlApp
 from assistant.app.view_state import AppViewState
+from assistant.components.chat_window.hub import DesktopChatHub
 from assistant.constants import MAX_SAVED_RECORDINGS, RECORDINGS_DIR
 from assistant.procedures.recording import toggle_recording
 from assistant.procedures.snippet import handle_snippet_result, start_snippet
@@ -161,6 +162,10 @@ def init_app(facade) -> ViiQmlApp:
     screen_share = ScreenShareService(initial_screen=cfg.capture_screen)
     facade._screen_share = screen_share
     app_state.settings_VS.capture_screen_changed.connect(screen_share.set_screen)
+    facade._desktop_chat_hub = DesktopChatHub(
+        qt_app.chat_state,
+        open_url_fn=qt_app.chat_controller.openInSystemBrowser,
+    )
 
     def _prepare_voice_prompt(
         sid: str, text: str, voice: bool, interrupted_tail: str | None

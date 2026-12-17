@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Signal, Slot
 from sivkit.platform.qt_widgets import Property
 
 from assistant.app.view_state import AppViewState
-from assistant.web.page_token import PAGE_TOKEN
+from assistant.web.page_token import DESKTOP_CHAT_TOKEN, PAGE_TOKEN
 
 DEFAULT_SESSIONS_PORT = 51177
 
@@ -62,6 +62,10 @@ class TerminalViewState(QObject):
     def sessionsUrl(self) -> str:
         return self._sessions_url
 
+    @Property(str, notify=sessions_url_changed)
+    def sessionsWindowUrl(self) -> str:
+        return f"{self._sessions_url}?mode=window"
+
     def set_sessions_port(self, port: int) -> None:
         url = f"http://127.0.0.1:{port}/sessions/"
         if self._sessions_url == url:
@@ -69,12 +73,32 @@ class TerminalViewState(QObject):
         self._sessions_url = url
         self.sessions_url_changed.emit(url)
 
-    @Property(str, notify=sessions_url_changed)
-    def sessionsConfigScript(self) -> str:
+    def _build_sessions_config_script(
+        self, *, mode: str = "docked", is_dark: bool | None = None
+    ) -> str:
         origin = self._sessions_url.removesuffix("/sessions/")
-        payload = json.dumps({"apiToken": PAGE_TOKEN})
+        payload_dict: dict[str, str] = {
+            "apiToken": PAGE_TOKEN,
+            "desktopToken": DESKTOP_CHAT_TOKEN,
+            "mode": mode,
+        }
+        if is_dark is not None:
+            payload_dict["theme"] = "dark" if is_dark else "light"
+        payload = json.dumps(payload_dict)
         return (
             f"if (window.location.origin === {json.dumps(origin)} "
             f"&& window.location.pathname.startsWith('/sessions')) {{"
             f" window.VII_SESSIONS_CONFIG = {payload}; }}"
         )
+
+    @Property(str, notify=sessions_url_changed)
+    def sessionsConfigScript(self) -> str:
+        return self._build_sessions_config_script(mode="docked")
+
+    @Slot(bool, result=str)
+    def dockedSessionsConfigScript(self, is_dark: bool) -> str:
+        return self._build_sessions_config_script(mode="docked", is_dark=is_dark)
+
+    @Slot(bool, result=str)
+    def windowSessionsConfigScript(self, is_dark: bool) -> str:
+        return self._build_sessions_config_script(mode="window", is_dark=is_dark)

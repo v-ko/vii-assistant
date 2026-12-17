@@ -19,6 +19,7 @@ export interface AgentSessionData extends EntityData {
   pinned: boolean;
   settled: boolean;
   snoozed: boolean;
+  unread: boolean;
   is_subagent: boolean;
 }
 
@@ -43,6 +44,7 @@ export class AgentSession extends Entity<AgentSessionData> {
       pinned: data.pinned ?? false,
       settled: data.settled ?? false,
       snoozed: data.snoozed ?? false,
+      unread: data.unread ?? false,
       is_subagent: data.is_subagent ?? false,
     });
   }
@@ -62,6 +64,7 @@ export class AgentSession extends Entity<AgentSessionData> {
   get pinned(): boolean { return this._data.pinned; }
   get settled(): boolean { return this._data.settled; }
   get snoozed(): boolean { return this._data.snoozed; }
+  get unread(): boolean { return this._data.unread; }
   get is_subagent(): boolean { return this._data.is_subagent; }
 }
 
@@ -124,6 +127,7 @@ export class AgentSessionVS extends ProjectedViewState {
   get pinned(): boolean { return this._data.pinned; }
   get settled(): boolean { return this._data.settled; }
   get snoozed(): boolean { return this._data.snoozed; }
+  get unread(): boolean { return this._data.unread; }
   get is_subagent(): boolean { return this._data.is_subagent; }
 }
 

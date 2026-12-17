@@ -11,6 +11,7 @@ import { observer } from "mobx-react-lite";
 import {
   type ClipboardEvent,
   type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   StrictMode,
   useCallback,
   useEffect,
@@ -48,11 +49,17 @@ import { SessionRoster } from "../../shared/SessionRoster";
 import type { MediaRef } from "../../shared/trajectory";
 import { WsBlobClient } from "./wsBlobs";
 
+type ResolvedTheme = "light" | "dark";
+
 declare global {
   interface Window {
     VII_SESSIONS_CONFIG?: {
       apiToken?: string;
+      desktopToken?: string;
+      mode?: "docked" | "window";
+      theme?: ResolvedTheme;
     };
+    __viiSetTheme?: (mode: ResolvedTheme) => void;
   }
 }
 
@@ -65,15 +72,138 @@ interface PendingAttachment {
   error?: string;
 }
 
+const DEFAULT_SIDEBAR_WIDTH = 250;
+const MIN_SIDEBAR_WIDTH = 180;
+const MAX_SIDEBAR_WIDTH = 560;
+const MIN_MAIN_PANE_WIDTH = 220;
+const SIDEBAR_WIDTH_STORAGE_KEY = "vii.sidebarWidth";
+const DRAFT_STORAGE_PREFIX = "vii.draft:";
+
+function loadSessionDraft(sessionId: string | null): string {
+  if (!sessionId) return "";
+  try {
+    return localStorage.getItem(`${DRAFT_STORAGE_PREFIX}${sessionId}`) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveSessionDraft(sessionId: string | null, text: string): void {
+  if (!sessionId) return;
+  try {
+    const key = `${DRAFT_STORAGE_PREFIX}${sessionId}`;
+    if (text) localStorage.setItem(key, text);
+    else localStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function resolveApiToken(): string {
   const fromInjected = window.VII_SESSIONS_CONFIG?.apiToken;
   if (fromInjected) return fromInjected;
   return new URLSearchParams(location.search).get("token") ?? "";
 }
 
+function resolveDesktopToken(): string {
+  return window.VII_SESSIONS_CONFIG?.desktopToken ?? "";
+}
+
+function resolveWindowMode(): boolean {
+  if (window.VII_SESSIONS_CONFIG?.mode === "window") return true;
+  return new URLSearchParams(location.search).get("mode") === "window";
+}
+
+function resolveInitialTheme(): ResolvedTheme {
+  const injected = window.VII_SESSIONS_CONFIG?.theme;
+  if (injected === "light" || injected === "dark") return injected;
+  const fromDoc = document.documentElement.dataset.theme;
+  if (fromDoc === "light" || fromDoc === "dark") return fromDoc;
+  if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+    return "dark";
+  }
+  return "light";
+}
+
+function clampSidebarWidth(width: number, containerWidth?: number): number {
+  const maxByContainer =
+    containerWidth && containerWidth > MIN_SIDEBAR_WIDTH + MIN_MAIN_PANE_WIDTH
+      ? containerWidth - MIN_MAIN_PANE_WIDTH
+      : MAX_SIDEBAR_WIDTH;
+  const maxWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, maxByContainer));
+  return Math.round(Math.min(maxWidth, Math.max(MIN_SIDEBAR_WIDTH, width)));
+}
+
+function loadSidebarWidth(): number {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    if (raw) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) return clampSidebarWidth(parsed);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_SIDEBAR_WIDTH;
+}
+
+function saveSidebarWidth(width: number): void {
+  try {
+    localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(Math.round(width)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function wsUrl(path: string): string {
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
   return `${protocol}//${location.host}${path}`;
+}
+
+function SnowflakeIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+      <path d="M8 2v12M2.8 5l10.4 6M13.2 5L2.8 11" />
+    </svg>
+  );
+}
+
+function CheckCircleIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="8" cy="8" r="6" />
+      <path d="M5.5 8.2L7.2 9.9L10.7 6.3" />
+    </svg>
+  );
+}
+
+function ExternalLinkIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M6.5 3.5H3.5v9h9v-3" />
+      <path d="M9.5 2.5h4v4" />
+      <path d="M13.5 2.5L7.5 8.5" />
+    </svg>
+  );
+}
+
+function PopOutIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="2.5" y="4.5" width="9" height="9" rx="1.5" />
+      <path d="M7.5 2.5h6v6" />
+      <path d="M13.5 2.5L8.5 7.5" />
+    </svg>
+  );
+}
+
+function DockBackIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+      <path d="M6 2.5v11" />
+    </svg>
+  );
 }
 
 class DesktopSessionsViewState {
@@ -85,6 +215,7 @@ class DesktopSessionsViewState {
   rpcReady = false;
   rpcError = "";
   selectedSessionId: string | null = null;
+  poppedOut = false;
 
   constructor() {
     makeObservable(this, {
@@ -96,6 +227,7 @@ class DesktopSessionsViewState {
       rpcReady: observable,
       rpcError: observable,
       selectedSessionId: observable,
+      poppedOut: observable,
       selectedSession: computed,
       pendingPermissions: computed,
       selectedPermissions: computed,
@@ -183,21 +315,106 @@ const DesktopApp = observer(function DesktopApp({
   state: DesktopSessionsViewState;
 }) {
   const apiToken = useMemo(() => resolveApiToken(), []);
+  const desktopToken = useMemo(() => resolveDesktopToken(), []);
+  const isWindowMode = useMemo(() => resolveWindowMode(), []);
+  const [theme, setTheme] = useState<ResolvedTheme>(resolveInitialTheme);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(loadSidebarWidth);
+  const [draggingSidebar, setDraggingSidebar] = useState(false);
   const [showNewChat, setShowNewChat] = useState(false);
   const [creatingChat, setCreatingChat] = useState(false);
   const [createError, setCreateError] = useState("");
   const [activeChatLink, setActiveChatLink] = useState<SessionChatLink | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [stateActionBusy, setStateActionBusy] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
   pendingAttachmentsRef.current = pendingAttachments;
+
+  const chatVisibleHereRef = useRef(isWindowMode || !state.poppedOut);
+  chatVisibleHereRef.current = isWindowMode || !state.poppedOut;
+
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
+  const dragStartRef = useRef<{ x: number; width: number } | null>(null);
 
   const rpcRef = useRef<AgentRpcClient | null>(null);
   const blobClientRef = useRef<WsBlobClient | null>(null);
   const attachSeqRef = useRef(0);
   const imageCacheRef = useRef<Map<string, Promise<string | null>>>(new Map());
   const imageUrlsRef = useRef<string[]>([]);
+
+  // Live system theme sync (Qt palette push + matchMedia fallback)
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    window.__viiSetTheme = (next: ResolvedTheme) => {
+      if (next === "light" || next === "dark") {
+        setTheme(next);
+      }
+    };
+    const mql = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    const onMediaChange = (e: MediaQueryListEvent) => {
+      setTheme(e.matches ? "dark" : "light");
+    };
+    mql?.addEventListener("change", onMediaChange);
+
+    // Prevent Ctrl+S / Cmd+S from triggering browser Save dialog in WebEngineView
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+
+    return () => {
+      delete window.__viiSetTheme;
+      mql?.removeEventListener("change", onMediaChange);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
+
+  // Keep sidebar width valid when the window shrinks
+  useEffect(() => {
+    if (isWindowMode) return;
+    const onResize = () => {
+      const containerW = shellRef.current?.clientWidth;
+      if (containerW) {
+        setSidebarWidth((w) => clampSidebarWidth(w, containerW));
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [isWindowMode]);
+
+  const handleResizerPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragStartRef.current = { x: e.clientX, width: sidebarWidthRef.current };
+    setDraggingSidebar(true);
+  };
+
+  const handleResizerPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const start = dragStartRef.current;
+    if (!start) return;
+    const containerW = shellRef.current?.clientWidth;
+    const next = clampSidebarWidth(start.width + (e.clientX - start.x), containerW);
+    setSidebarWidth(next);
+  };
+
+  const handleResizerPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragStartRef.current) return;
+    dragStartRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setDraggingSidebar(false);
+    saveSidebarWidth(sidebarWidthRef.current);
+  };
 
   // Maintain a WebSocket blob client for pasting images, staging screenshots, and rendering images.
   useEffect(() => {
@@ -249,6 +466,21 @@ const DesktopApp = observer(function DesktopApp({
     }
   }, []);
 
+  const applyDesktopChatState = useCallback(
+    (params: Record<string, unknown>) => {
+      runInAction(() => {
+        if (typeof params.popped_out === "boolean") {
+          state.poppedOut = params.popped_out;
+        }
+        if (typeof params.selected_session_id === "string" && params.selected_session_id) {
+          state.selectedSessionId = params.selected_session_id;
+          state.rpcError = "";
+        }
+      });
+    },
+    [state],
+  );
+
   // Connect roster store (/ws/agent-sync) and JSON-RPC (/ws/agent-rpc) with automatic retry.
   useEffect(() => {
     if (!apiToken) return;
@@ -296,7 +528,10 @@ const DesktopApp = observer(function DesktopApp({
 
     const connectRpc = () => {
       if (disposed) return;
-      const transport = webSocketRpcTransport(wsUrl("/ws/agent-rpc"), apiToken);
+      const rpcPath = desktopToken
+        ? `/ws/agent-rpc?desktop_token=${encodeURIComponent(desktopToken)}`
+        : "/ws/agent-rpc";
+      const transport = webSocketRpcTransport(wsUrl(rpcPath), apiToken);
       const client = new AgentRpcClient(transport, () => {
         if (disposed) return;
         if (rpcRef.current === client) {
@@ -308,9 +543,12 @@ const DesktopApp = observer(function DesktopApp({
       });
       client.onEvent((event, params) => {
         if (event === "desktop.stage_attachment" && params.attachment) {
+          if (!chatVisibleHereRef.current) return;
           const att = params.attachment as MediaRef;
           const name = typeof params.name === "string" && params.name ? params.name : "screenshot.png";
           stageExternalAttachment(att, name);
+        } else if (event === "desktop.chat_state") {
+          applyDesktopChatState(params);
         }
       });
       transport.onOpen(() => {
@@ -318,6 +556,16 @@ const DesktopApp = observer(function DesktopApp({
         runInAction(() => {
           state.rpcReady = true;
         });
+        if (desktopToken) {
+          client
+            .getDesktopChatState()
+            .then((res) => {
+              if (!disposed) applyDesktopChatState(res as Record<string, unknown>);
+            })
+            .catch(() => {
+              // Optional when desktop chat hub is not active
+            });
+        }
       });
       rpcRef.current?.close();
       rpcRef.current = client;
@@ -339,20 +587,40 @@ const DesktopApp = observer(function DesktopApp({
         state.rpcReady = false;
       });
     };
-  }, [apiToken, state, stageExternalAttachment]);
+  }, [apiToken, desktopToken, state, stageExternalAttachment, applyDesktopChatState]);
 
   const selectedSession = state.selectedSession;
   const selectedSessionId = selectedSession?.id ?? null;
   const selectedHasHistory = selectedSession?.has_history ?? false;
+  const chatVisibleHere = isWindowMode || !state.poppedOut;
 
-  // Clear staged attachments when switching sessions.
+  // Keep OS window title synced in detached window mode
   useEffect(() => {
+    if (!isWindowMode) return;
+    if (selectedSession) {
+      document.title = `${selectedSession.title || "New session"} — Vii Chat`;
+    } else {
+      document.title = "Vii Chat";
+    }
+  }, [isWindowMode, selectedSession, selectedSession?.title]);
+
+  // Restore per-session draft and clear staged attachments on session switch or dock/undock handoff.
+  useEffect(() => {
+    setDraft(loadSessionDraft(selectedSessionId));
     clearPendingAttachments();
-  }, [selectedSessionId, clearPendingAttachments]);
+  }, [selectedSessionId, chatVisibleHere, clearPendingAttachments]);
 
-  // Open an on-demand un-truncated trajectory store when a session is selected, retrying on drop.
+  const updateDraft = useCallback(
+    (next: string) => {
+      setDraft(next);
+      saveSessionDraft(selectedSessionId, next);
+    },
+    [selectedSessionId],
+  );
+
+  // Open an on-demand un-truncated trajectory store only when the chat is rendered in this view.
   useEffect(() => {
-    if (!apiToken || !selectedSessionId || !selectedHasHistory) {
+    if (!apiToken || !chatVisibleHere || !selectedSessionId || !selectedHasHistory) {
       setActiveChatLink(null);
       return;
     }
@@ -384,7 +652,7 @@ const DesktopApp = observer(function DesktopApp({
       currentLink?.close();
       setActiveChatLink((prev) => (prev === currentLink ? null : prev));
     };
-  }, [apiToken, selectedSessionId, selectedHasHistory]);
+  }, [apiToken, chatVisibleHere, selectedSessionId, selectedHasHistory]);
 
   const resolveImageUrl = useCallback((part: ChatImagePart): Promise<string | null> => {
     const blobs = blobClientRef.current;
@@ -437,6 +705,49 @@ const DesktopApp = observer(function DesktopApp({
     runInAction(() => {
       state.rpcError = msg;
     });
+
+  const handleSelectSession = (id: string) => {
+    runInAction(() => {
+      state.selectedSessionId = id;
+      state.rpcError = "";
+    });
+    rpcRef.current?.selectDesktopSession(id).catch(() => {
+      // Non-fatal if desktop chat hub isn't connected
+    });
+  };
+
+  const handleSetPoppedOut = (next: boolean) => {
+    setRpcError("");
+    rpcRef.current
+      ?.setDesktopPoppedOut(next, next ? selectedSessionId : null)
+      .then((res) => applyDesktopChatState(res as Record<string, unknown>))
+      .catch((err: any) => setRpcError(String(err?.message || err)));
+  };
+
+  const handleThreadStateAction = async (
+    action: "settle" | "unsettle" | "snooze" | "unsnooze" | "visit" | "mark_unread",
+  ) => {
+    if (!selectedSession || !rpcRef.current || stateActionBusy) return;
+    setStateActionBusy(true);
+    setRpcError("");
+    try {
+      await rpcRef.current.setSessionState(selectedSession.id, action);
+    } catch (err: any) {
+      setRpcError(String(err?.message || err));
+    } finally {
+      setStateActionBusy(false);
+    }
+  };
+
+  const handleOpenExternal = async () => {
+    if (!selectedSession || !rpcRef.current) return;
+    setRpcError("");
+    try {
+      await rpcRef.current.openSessionExternal(selectedSession.id);
+    } catch (err: any) {
+      setRpcError(String(err?.message || err));
+    }
+  };
 
   const attachBlobs = async (files: Blob[], fallbackName: string) => {
     const blobs = blobClientRef.current;
@@ -513,22 +824,27 @@ const DesktopApp = observer(function DesktopApp({
 
   const handleSend = async () => {
     if (!selectedSession || !canPrompt || sending || uploadingAttachments) return;
+    const targetSessionId = selectedSession.id;
     const text = draft.trim();
     const attachments = readyAttachments;
     if (!text && attachments.length === 0) return;
 
     setRpcError("");
     setSending(true);
+    saveSessionDraft(targetSessionId, "");
     setDraft("");
     try {
       await rpcRef.current?.sendPrompt(
-        selectedSession.id,
+        targetSessionId,
         text,
         attachments.length > 0 ? attachments : undefined,
       );
       clearPendingAttachments();
     } catch (err: any) {
-      setDraft(text);
+      saveSessionDraft(targetSessionId, text);
+      if (state.selectedSessionId === targetSessionId) {
+        setDraft(text);
+      }
       setRpcError(String(err?.message || err));
     } finally {
       setSending(false);
@@ -573,9 +889,7 @@ const DesktopApp = observer(function DesktopApp({
       const res = await rpcRef.current.createSession(opts);
       setShowNewChat(false);
       if (res?.session_id) {
-        runInAction(() => {
-          state.selectedSessionId = res.session_id;
-        });
+        handleSelectSession(res.session_id);
       }
     } catch (err: any) {
       setCreateError(String(err?.message || err));
@@ -594,80 +908,219 @@ const DesktopApp = observer(function DesktopApp({
     );
   }
 
+  const isT3Session = selectedSession?.backend === "t3";
+
   return (
-    <div className="desktop-shell">
-      <aside className="sidebar">
-        <div className="sidebar-header">
-          <div className="brand">
-            <span className={`dot ${state.synced ? "online" : "connecting"}`} />
-            <span>Vii Sessions</span>
-          </div>
-          <div className="row" style={{ gap: 6 }}>
-            {state.pendingPermissions.length > 0 && (
-              <span className="pill inputNeeded">
-                {state.pendingPermissions.length} pending
-              </span>
+    <div
+      ref={shellRef}
+      className={`desktop-shell${isWindowMode ? " is-window-mode" : ""}`}
+    >
+      {!isWindowMode && (
+        <>
+          <aside className="sidebar" style={{ width: `${sidebarWidth}px` }}>
+            <div className="sidebar-header">
+              <div className="brand">
+                <span className={`dot ${state.synced ? "online" : "connecting"}`} />
+                <span>Vii Sessions</span>
+              </div>
+              <div className="row" style={{ gap: 6 }}>
+                {state.pendingPermissions.length > 0 && (
+                  <span className="pill inputNeeded">
+                    {state.pendingPermissions.length} pending
+                  </span>
+                )}
+                <button
+                  className="primary"
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  disabled={!state.rpcReady}
+                  onClick={() => {
+                    setCreateError("");
+                    setShowNewChat((v) => !v);
+                  }}
+                >
+                  {showNewChat ? "Close" : "+ New"}
+                </button>
+              </div>
+            </div>
+
+            {showNewChat && (
+              <NewChatSheet
+                settings={state.agentSettings}
+                rpcReady={state.rpcReady}
+                busy={creatingChat}
+                error={createError}
+                onCreate={handleCreateSession}
+                onCancel={() => setShowNewChat(false)}
+              />
             )}
-            <button
-              className="primary"
-              style={{ padding: "4px 10px", fontSize: 12 }}
-              disabled={!state.rpcReady}
-              onClick={() => {
-                setCreateError("");
-                setShowNewChat((v) => !v);
-              }}
-            >
-              {showNewChat ? "Close" : "+ New"}
-            </button>
-          </div>
-        </div>
 
-        {showNewChat && (
-          <NewChatSheet
-            settings={state.agentSettings}
-            rpcReady={state.rpcReady}
-            busy={creatingChat}
-            error={createError}
-            onCreate={handleCreateSession}
-            onCancel={() => setShowNewChat(false)}
-          />
-        )}
+            <div className="sidebar-scroll">
+              <SessionRoster
+                sessionsByWorkspace={state.sessionsByWorkspace}
+                pendingPermissions={state.pendingPermissions}
+                selectedSessionId={state.selectedSessionId}
+                onSelect={handleSelectSession}
+                emptyMessage={
+                  state.synced ? "No active agent sessions." : "Connecting to Vii…"
+                }
+              />
+            </div>
+          </aside>
 
-        <div className="sidebar-scroll">
-          <SessionRoster
-            sessionsByWorkspace={state.sessionsByWorkspace}
-            pendingPermissions={state.pendingPermissions}
-            selectedSessionId={state.selectedSessionId}
-            onSelect={(id) =>
-              runInAction(() => {
-                state.selectedSessionId = id;
-                state.rpcError = "";
-              })
-            }
-            emptyMessage={
-              state.synced ? "No active agent sessions." : "Connecting to Vii…"
-            }
+          <div
+            className={`sidebar-resizer${draggingSidebar ? " dragging" : ""}`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize sessions sidebar"
+            title="Drag to resize sidebar (double-click to reset)"
+            onPointerDown={handleResizerPointerDown}
+            onPointerMove={handleResizerPointerMove}
+            onPointerUp={handleResizerPointerUp}
+            onPointerCancel={handleResizerPointerUp}
+            onDoubleClick={() => {
+              const resetW = clampSidebarWidth(DEFAULT_SIDEBAR_WIDTH, shellRef.current?.clientWidth);
+              setSidebarWidth(resetW);
+              saveSidebarWidth(resetW);
+            }}
           />
-        </div>
-      </aside>
+        </>
+      )}
 
       <section className="main-pane">
-        {selectedSession ? (
+        {!chatVisibleHere ? (
+          <div className="chat-popped-placeholder">
+            <button
+              type="button"
+              className="primary"
+              disabled={!state.rpcReady}
+              onClick={() => handleSetPoppedOut(false)}
+            >
+              Return chat here
+            </button>
+            {selectedSession && (
+              <div className="chat-popped-caption">
+                Open in Chat window: {selectedSession.title || "New session"}
+              </div>
+            )}
+          </div>
+        ) : selectedSession ? (
           <>
             <header className="main-header">
-              <div style={{ minWidth: 0 }}>
-                <div className="main-title">
+              <div className="main-heading">
+                <div className="main-title" title={selectedSession.title || "New session"}>
                   {selectedSession.title || "New session"}
                 </div>
-                <div className="muted">{selectedSession.working_directory}</div>
+                {selectedSession.working_directory && (
+                  <div className="main-subtitle" title={selectedSession.working_directory}>
+                    {selectedSession.working_directory}
+                  </div>
+                )}
               </div>
-              <div className="row">
+              <div className="main-header-controls">
                 {selectedSession.provider && (
                   <span className="pill">{selectedSession.provider}</span>
                 )}
                 <span className={`pill ${selectedSession.status}`}>
                   {selectedSession.status}
                 </span>
+
+                {isT3Session && (
+                  <>
+                    <button
+                      type="button"
+                      className={`chat-hdr-pill${selectedSession.snoozed ? " frozen" : ""}`}
+                      disabled={stateActionBusy || !state.rpcReady}
+                      title={
+                        selectedSession.snoozed
+                          ? "Frozen (snoozed) in T3 — click to unfreeze"
+                          : "Freeze (snooze in T3)"
+                      }
+                      onClick={() =>
+                        void handleThreadStateAction(
+                          selectedSession.snoozed ? "unsnooze" : "snooze",
+                        )
+                      }
+                    >
+                      <SnowflakeIcon />
+                      <span>{selectedSession.snoozed ? "Frozen" : "Freeze"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`chat-hdr-pill${selectedSession.settled ? " settled" : ""}`}
+                      disabled={stateActionBusy || !state.rpcReady}
+                      title={
+                        selectedSession.settled
+                          ? "Settled in T3 — click to unsettle"
+                          : "Settle thread in T3"
+                      }
+                      onClick={() =>
+                        void handleThreadStateAction(
+                          selectedSession.settled ? "unsettle" : "settle",
+                        )
+                      }
+                    >
+                      <CheckCircleIcon />
+                      <span>{selectedSession.settled ? "Settled" : "Settle"}</span>
+                    </button>
+
+                    {selectedSession.unread ? (
+                      <button
+                        type="button"
+                        className="chat-hdr-pill unread"
+                        disabled={stateActionBusy || !state.rpcReady}
+                        title="Unread in T3 — click to mark read"
+                        onClick={() => void handleThreadStateAction("visit")}
+                      >
+                        Mark read
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="chat-hdr-pill"
+                        disabled={stateActionBusy || !state.rpcReady}
+                        title="Mark unread in T3"
+                        onClick={() => void handleThreadStateAction("mark_unread")}
+                      >
+                        Unread
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className="chat-hdr-icon-btn"
+                      disabled={!state.rpcReady}
+                      title="Open thread in T3 Code"
+                      onClick={() => void handleOpenExternal()}
+                    >
+                      <ExternalLinkIcon />
+                    </button>
+                  </>
+                )}
+
+                {isWindowMode ? (
+                  <button
+                    type="button"
+                    className="chat-hdr-pill"
+                    disabled={!state.rpcReady}
+                    title="Dock chat back into Vii terminal"
+                    onClick={() => handleSetPoppedOut(false)}
+                  >
+                    <DockBackIcon />
+                    <span>Dock in Vii</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="chat-hdr-pill"
+                    disabled={!state.rpcReady}
+                    title="Open chat in a separate window"
+                    onClick={() => handleSetPoppedOut(true)}
+                  >
+                    <PopOutIcon />
+                    <span>Open in window</span>
+                  </button>
+                )}
               </div>
             </header>
 
@@ -683,7 +1136,7 @@ const DesktopApp = observer(function DesktopApp({
             ))}
 
             {state.rpcError && (
-              <div className="muted" style={{ color: "var(--red)" }}>
+              <div className="muted" style={{ color: "var(--red)", padding: isWindowMode ? "4px 12px" : 0 }}>
                 {state.rpcError}
               </div>
             )}
@@ -691,6 +1144,7 @@ const DesktopApp = observer(function DesktopApp({
             <ChatTranscript
               key={selectedSession.id}
               messages={transcriptMessages}
+              theme={theme}
               isRunning={isRunning}
               showComposer={false}
               resolveImageUrl={resolveImageUrl}
@@ -733,7 +1187,7 @@ const DesktopApp = observer(function DesktopApp({
                 <textarea
                   className="mchat-composer-input"
                   value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
+                  onChange={(e) => updateDraft(e.target.value)}
                   onKeyDown={handleComposerKeyDown}
                   onPaste={handlePaste}
                   placeholder={
@@ -774,7 +1228,11 @@ const DesktopApp = observer(function DesktopApp({
           </>
         ) : (
           <div className="vii-empty muted">
-            {state.synced ? "Select a session from the sidebar." : "Connecting to Vii…"}
+            {state.synced
+              ? isWindowMode
+                ? "No session selected. Pick a session in Vii or open one from TriageTree."
+                : "Select a session from the sidebar."
+              : "Connecting to Vii…"}
           </div>
         )}
       </section>
