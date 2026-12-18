@@ -432,6 +432,9 @@ def test_curator_bridge_queues_offline_and_flushes_via_integrations_api(
         title="Small VLM post",
         body_text="Visual extraction test",
         url="https://www.reddit.com/r/LocalLLaMA/comments/abc123/small_vlm/",
+        is_ad=False,
+        vote_count="1.4k",
+        vote_count_num=1400,
         media_crops=[
             MediaCrop(
                 bbox_0_1000=(0, 0, 100, 100),
@@ -522,7 +525,7 @@ def test_curator_bridge_queues_offline_and_flushes_via_integrations_api(
         assert second["metadata"]["text_format"] == "plain"
 
         first = received["items"][1]
-        assert first["entry_id"] == "abc123"
+        assert first["entry_id"] == "reddit:abc123"
         assert first["content"]["title"] == "Small VLM post"
         assert first["content"]["text"] == "Visual extraction test"
         assert first["content"]["url"].endswith("/small_vlm/")
@@ -530,6 +533,12 @@ def test_curator_bridge_queues_offline_and_flushes_via_integrations_api(
         assert len(first["content"]["images"]) == 2
         assert first["metadata"]["subreddit"] == "r/LocalLLaMA"
         assert first["metadata"]["author"] == ""
+        assert first["metadata"]["post_id"] == "abc123"
+        assert first["metadata"]["is_ad"] is False
+        assert first["metadata"]["published"]
+        assert first["metadata"]["posted_at"] == first["metadata"]["published"]
+        assert first["metadata"]["vote_count"] == "1.4k"
+        assert first["metadata"]["vote_count_num"] == 1400
         assert first["metadata"]["text_format"] == "plain"
         assert first["metadata"]["media_dimensions"] == [
             {"width": 200, "height": 150},
@@ -544,3 +553,61 @@ def test_curator_bridge_queues_offline_and_flushes_via_integrations_api(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_post_metadata_parsers_id_time_votes_and_ad() -> None:
+    from datetime import datetime, timezone
+
+    from assistant.visual.models import (
+        compute_post_key,
+        extract_post_id_from_url,
+        parse_relative_posted_at,
+        parse_vote_count,
+    )
+    from assistant.visual.subtasks import parse_extract_post
+
+    # 1. Post ID extraction + canonical key
+    pid = extract_post_id_from_url(
+        "https://www.reddit.com/r/LocalLLaMA/comments/1a2B3c/some_slug/",
+        platform="reddit",
+    )
+    assert pid == "1a2b3c"
+    assert (
+        compute_post_key("r/LocalLLaMA", "t", "b", platform="reddit", post_id=pid)
+        == "reddit:1a2b3c"
+    )
+    assert (
+        extract_post_id_from_url("https://redd.it/9xyz8", platform="reddit") == "9xyz8"
+    )
+
+    # 2. Relative posted_at parsing
+    ref = datetime(2026, 12, 18, 10, 0, 0, tzinfo=timezone.utc)
+    assert parse_relative_posted_at("5 hr. ago", now=ref) == "2026-12-18T05:00:00+00:00"
+    assert (
+        parse_relative_posted_at("+ 1 day ago", now=ref) == "2026-12-17T10:00:00+00:00"
+    )
+    assert parse_relative_posted_at("Ad", now=ref) == ""
+
+    # 3. Vote count parsing
+    assert parse_vote_count("1.4k") == ("1.4k", 1400)
+    assert parse_vote_count("1,234") == ("1,234", 1234)
+    assert parse_vote_count("Vote") == ("", None)
+
+    # 4. Explicit is_ad + legacy "Ad" in timestamp_text normalization
+    p, ok = parse_extract_post(
+        json.dumps(
+            {
+                "is_ad": False,
+                "author": "u/airbnb",
+                "timestamp_text": "Ad",
+                "vote_count": "2.1k",
+                "title": "Book now",
+                "body_text": "",
+            }
+        )
+    )
+    assert ok and p is not None
+    assert p["is_ad"] is True
+    assert p["timestamp_text"] == ""
+    assert p["vote_count"] == "2.1k"
+    assert p["vote_count_num"] == 2100

@@ -38,6 +38,10 @@ def _is_duplicate_post(
     """Detect exact or fuzzy cross-scroll duplicate posts (e.g. clipped vs full view)."""
     if candidate.post_key in seen_keys:
         return True
+    if candidate.post_id and any(
+        prev.post_id and prev.post_id == candidate.post_id for prev in existing
+    ):
+        return True
     cand_toks = set(
         normalize_for_key(
             f"{candidate.author} {candidate.title} {candidate.body_text}"
@@ -62,11 +66,9 @@ def _is_duplicate_post(
     return False
 
 
+from assistant.visual.registry import PolicyVersion
 from assistant.visual.scroll import CalibratedVisualScroller
 from assistant.visual.steps import (
-    DETECT_POSTS_QUESTION,
-    EXTRACT_POST_QUESTION,
-    STATE_GATE_QUESTION,
     GuardedSurface,
     HumanInterventionRequired,
     assess_page_state,
@@ -75,6 +77,12 @@ from assistant.visual.steps import (
     extract_post_from_region,
     locate_element,
 )
+from assistant.visual.subtasks import (
+    SHARED_VISUAL_SYSTEM_PROMPT,
+    default_subtask_prompts,
+    get_subtask_spec,
+)
+from assistant.visual.supervision import LiveSupervisionGate, replay_step_privileged
 from assistant.visual.vlm_client import VlmClient, resize_for_vlm
 
 log = logging.getLogger(__name__)
@@ -120,6 +128,8 @@ class VisualWorkflowRunner:
         bridge: CuratorBridge,
         vision_state: AgentVisionState | None = None,
         model_key: str = "gui_owl_1_5_4b",
+        policy: PolicyVersion | None = None,
+        supervision_gate: LiveSupervisionGate | None = None,
         interactive_human_resume: bool = False,
         human_resume_timeout_s: float = 300.0,
         use_kv_checkpoints: bool = True,
@@ -130,7 +140,20 @@ class VisualWorkflowRunner:
         self.archive = archive
         self.bridge = bridge
         self.vision_state = vision_state or AgentVisionState()
-        self.model_key = model_key
+        self.policy = policy or PolicyVersion(
+            version_id="v0001_baseline",
+            parent_version_id=None,
+            kind="baseline",
+            model_key=model_key,
+            adapter_name=None,
+            system_prompt=SHARED_VISUAL_SYSTEM_PROMPT,
+            subtask_prompts=default_subtask_prompts(),
+            status="active",
+        )
+        self.model_key = policy.model_key if policy is not None else model_key
+        self.supervision_gate = supervision_gate or LiveSupervisionGate(
+            mode="off", vision_state=self.vision_state
+        )
         self.interactive_human_resume = interactive_human_resume
         self.human_resume_timeout_s = human_resume_timeout_s
         self.use_kv_checkpoints = use_kv_checkpoints
@@ -141,6 +164,10 @@ class VisualWorkflowRunner:
         self._kv_attempts = 0
         self.guarded = GuardedSurface(surface, reassess_fn=self._reassess_frame)
 
+    @property
+    def _use_adapter(self) -> bool:
+        return bool(self.policy.adapter_name)
+
     def _reset_run_counters(self) -> None:
         self._seq = 0
         self._kv_hits = 0
@@ -149,7 +176,14 @@ class VisualWorkflowRunner:
     async def _reassess_frame(self, frame: CapturedFrame) -> PageStateAssessment:
         """Fresh fail-closed reassessment triggered automatically if screen changed before input."""
         vlm_img = resize_for_vlm(frame.to_pil(), max_width=self.max_vlm_width)
-        assessment, _ = await assess_page_state(self.vlm, frame, vlm_image=vlm_img)
+        assessment, _ = await assess_page_state(
+            self.vlm,
+            frame,
+            vlm_image=vlm_img,
+            system_prompt=self.policy.system_prompt,
+            question_prompt=self.policy.prompt_for("assess_page_state"),
+            use_adapter=self._use_adapter,
+        )
         return assessment
 
     def _next_seq(self) -> int:
@@ -164,7 +198,10 @@ class VisualWorkflowRunner:
             return vlm_img, None
         try:
             cp_res = await self.vlm.create_checkpoint(
-                cp_id, build_shared_image_prefix(), [vlm_img]
+                cp_id,
+                build_shared_image_prefix(self.policy.system_prompt),
+                [vlm_img],
+                use_adapter=self._use_adapter,
             )
             if cp_res.get("status") == "ok" and cp_res.get("stored"):
                 return vlm_img, cp_id
@@ -189,8 +226,15 @@ class VisualWorkflowRunner:
         )
         if cp_id:
             self._kv_attempts += 1
+        gate_prompt = self.policy.prompt_for("assess_page_state")
         assessment, raw_res = await assess_page_state(
-            self.vlm, frame, vlm_image=vlm_img, checkpoint_id=cp_id
+            self.vlm,
+            frame,
+            vlm_image=vlm_img,
+            checkpoint_id=cp_id,
+            system_prompt=self.policy.system_prompt,
+            question_prompt=gate_prompt,
+            use_adapter=self._use_adapter,
         )
         if raw_res.get("cache_hit"):
             self._kv_hits += 1
@@ -203,9 +247,12 @@ class VisualWorkflowRunner:
             run_id=run_id,
             seq=seq,
             step_name="assess_page_state",
-            prompt_text=STATE_GATE_QUESTION,
+            prompt_text=gate_prompt,
             response_text=assessment.raw_response,
-            tool_arguments={"checkpoint_id": cp_id},
+            tool_arguments={
+                "checkpoint_id": cp_id,
+                "policy_version": self.policy.version_id,
+            },
             result_text=f"{assessment.state.value} ({assessment.confidence:.2f}): {assessment.reason}",
             is_error=not assessment.parse_ok,
             input_attachments=[shot_ref],
@@ -331,8 +378,15 @@ class VisualWorkflowRunner:
                 # Step 2: Detect visible posts (reusing shared image KV checkpoint!)
                 if active_cp:
                     self._kv_attempts += 1
+                detect_prompt = self.policy.prompt_for("detect_visible_posts")
                 regions, det_res = await detect_visible_posts(
-                    self.vlm, frame, vlm_image=vlm_img, checkpoint_id=active_cp
+                    self.vlm,
+                    frame,
+                    vlm_image=vlm_img,
+                    checkpoint_id=active_cp,
+                    system_prompt=self.policy.system_prompt,
+                    question_prompt=detect_prompt,
+                    use_adapter=self._use_adapter,
                 )
                 if det_res.get("cache_hit"):
                     self._kv_hits += 1
@@ -344,16 +398,18 @@ class VisualWorkflowRunner:
                     height=frame.raw_height,
                 )
                 det_seq = self._next_seq()
+                det_raw = str(det_res.get("text", ""))
                 det_ids = self.archive.record_step(
                     branch,
                     run_id=run_id,
                     seq=det_seq,
                     step_name="detect_visible_posts",
-                    prompt_text=DETECT_POSTS_QUESTION,
-                    response_text=str(det_res.get("text", "")),
+                    prompt_text=detect_prompt,
+                    response_text=det_raw,
                     tool_arguments={
                         "checkpoint_id": active_cp,
                         "cache_hit": det_res.get("cache_hit", False),
+                        "policy_version": self.policy.version_id,
                     },
                     result_text=f"Detected {len(regions)} post regions",
                     input_attachments=[shot_ref],
@@ -366,6 +422,30 @@ class VisualWorkflowRunner:
                         "target_id": det_ids.get("assistant_message_id", ""),
                     }
                 )
+                if self.supervision_gate.mode != "off":
+                    det_spec = get_subtask_spec("detect_visible_posts")
+                    det_parsed, _ = det_spec.parser(det_raw)
+                    det_anoms = det_spec.anomaly_detector(det_parsed, det_raw, {})
+                    shot_abs = self.archive.resolve_blob_path(shot_ref["path"])
+                    dec = await self.supervision_gate.check_step(
+                        branch=branch,
+                        seq=det_seq,
+                        subtask="detect_visible_posts",
+                        image_path=str(shot_abs) if shot_abs else "",
+                        crop_bbox_0_1000=None,
+                        parsed_result=det_parsed,
+                        anomalies=det_anoms,
+                    )
+                    if dec.action == "retry_privileged" and dec.privileged_hint:
+                        await replay_step_privileged(
+                            self.archive,
+                            self.vlm,
+                            branch,
+                            det_seq,
+                            privileged_hint=dec.privileged_hint,
+                            mask_bbox_0_1000=dec.mask_bbox_0_1000,
+                            policy=self.policy,
+                        )
 
                 # Step 3: Human-like framing & two-stage extraction
                 # - Skip clipped_top tails of posts we already read; if an unseen post was
@@ -402,6 +482,7 @@ class VisualWorkflowRunner:
                         )
                         continue
 
+                    extract_prompt = self.policy.prompt_for("extract_post")
                     post, ext_res = await extract_post_from_region(
                         self.vlm,
                         frame,
@@ -411,12 +492,84 @@ class VisualWorkflowRunner:
                         surface=self.guarded,
                         archive=self.archive,
                         screenshot_blob_path=shot_ref["path"],
+                        system_prompt=self.policy.system_prompt,
+                        question_prompt=extract_prompt,
+                        use_adapter=self._use_adapter,
                     )
                     if post is None:
                         continue
                     lowest_processed_y2_raw = max(lowest_processed_y2_raw, py2)
                     if _is_duplicate_post(post, collected, seen_keys):
                         continue
+
+                    ext_seq = self._next_seq()
+                    ext_raw = str(ext_res.get("text", ""))
+                    ext_ids = self.archive.record_step(
+                        branch,
+                        run_id=run_id,
+                        seq=ext_seq,
+                        step_name="extract_post",
+                        prompt_text=extract_prompt,
+                        response_text=ext_raw,
+                        tool_arguments={
+                            "post_bbox": list(reg.bbox_0_1000),
+                            "policy_version": self.policy.version_id,
+                        },
+                        result_text=(
+                            f"author={post.author!r} ad={post.is_ad} votes={post.vote_count!r} "
+                            f"id={post.post_id or post.post_key} media={len(post.media_crops)}"
+                        ),
+                        input_attachments=[shot_ref],
+                    )
+                    skip_post = False
+                    if self.supervision_gate.mode != "off":
+                        ext_spec = get_subtask_spec("extract_post")
+                        ext_parsed, _ = ext_spec.parser(ext_raw)
+                        ext_anoms = ext_spec.anomaly_detector(ext_parsed, ext_raw, {})
+                        shot_abs = self.archive.resolve_blob_path(shot_ref["path"])
+                        dec = await self.supervision_gate.check_step(
+                            branch=branch,
+                            seq=ext_seq,
+                            subtask="extract_post",
+                            image_path=str(shot_abs) if shot_abs else "",
+                            crop_bbox_0_1000=reg.bbox_0_1000,
+                            parsed_result=ext_parsed,
+                            anomalies=ext_anoms,
+                        )
+                        if dec.action == "reject_skip":
+                            skip_post = True
+                            if ext_ids.get("assistant_message_id"):
+                                self.archive.record_review(
+                                    branch,
+                                    target_id=ext_ids["assistant_message_id"],
+                                    verdict="error",
+                                    correction=dec.note
+                                    or "Rejected by live supervisor",
+                                    reward=0.0,
+                                )
+                        elif dec.action == "retry_privileged" and dec.privileged_hint:
+                            rep = await replay_step_privileged(
+                                self.archive,
+                                self.vlm,
+                                branch,
+                                ext_seq,
+                                privileged_hint=dec.privileged_hint,
+                                mask_bbox_0_1000=dec.mask_bbox_0_1000,
+                                policy=self.policy,
+                            )
+                            priv_p = rep["privileged"].get("parsed")
+                            if rep["privileged"]["passed"] and isinstance(priv_p, dict):
+                                post.author = str(priv_p.get("author", post.author))
+                                post.timestamp_text = str(
+                                    priv_p.get("timestamp_text", post.timestamp_text)
+                                )
+                                post.title = str(priv_p.get("title", post.title))
+                                post.body_text = str(
+                                    priv_p.get("body_text", post.body_text)
+                                )
+                    if skip_post:
+                        continue
+
                     seen_keys.add(post.post_key)
                     collected.append(post)
                     extracted_any_this_frame = True
@@ -425,18 +578,6 @@ class VisualWorkflowRunner:
 
                     await self.bridge.emit_post(post, blob_root=self.archive.blobs_dir)
                     self.vision_state.add_post(post)
-                    ext_seq = self._next_seq()
-                    self.archive.record_step(
-                        branch,
-                        run_id=run_id,
-                        seq=ext_seq,
-                        step_name="extract_post",
-                        prompt_text=EXTRACT_POST_QUESTION,
-                        response_text=str(ext_res.get("text", "")),
-                        tool_arguments={"post_bbox": list(reg.bbox_0_1000)},
-                        result_text=f"author={post.author!r} media={len(post.media_crops)}",
-                        input_attachments=[shot_ref],
-                    )
 
                 self.vision_state.update_frame(
                     frame,
@@ -537,6 +678,8 @@ class VisualWorkflowRunner:
                     "kv_cache_hits": self._kv_hits,
                     "kv_cache_attempts": self._kv_attempts,
                     "elapsed_s": round(elapsed, 2),
+                    "policy_version": self.policy.version_id,
+                    "adapter_name": self.policy.adapter_name,
                 },
                 error=stop_reason if status in ("error", "paused_for_human") else None,
             )

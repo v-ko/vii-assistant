@@ -26,18 +26,22 @@ from assistant.visual.models import (
     PageState,
     PageStateAssessment,
     compute_post_key,
+    extract_post_id_from_url,
+    parse_relative_posted_at,
 )
 from assistant.visual.scroll import frame_pixel_diff, is_blank_or_uniform_frame
+from assistant.visual.subtasks import (
+    DETECT_POSTS_QUESTION,
+    EXTRACT_POST_QUESTION,
+    SHARED_VISUAL_SYSTEM_PROMPT,
+    STATE_GATE_QUESTION,
+    coerce_bbox as _coerce_bbox,
+    extract_json_obj as _extract_json_obj,
+    parse_extract_post,
+)
 from assistant.visual.vlm_client import VlmClient, resize_for_vlm
 
 log = logging.getLogger(__name__)
-
-SHARED_VISUAL_SYSTEM_PROMPT = (
-    "You are Vii, an assistive visual GUI reader operating strictly on screenshots. "
-    "Always reply with valid JSON only (no markdown fences, no commentary outside JSON). "
-    "All bounding boxes use [x1, y1, x2, y2] normalized integers on a 0..1000 grid "
-    "where (0,0) is top-left and (1000,1000) is bottom-right."
-)
 
 
 def build_shared_image_prefix(
@@ -59,51 +63,6 @@ def build_question_messages(
     return build_shared_image_prefix(system_prompt) + [
         {"role": "user", "content": [{"type": "text", "text": question}]}
     ]
-
-
-def _extract_json_obj(raw_text: str) -> dict[str, Any] | None:
-    """Parse JSON object from raw model output (handling optional markdown fences)."""
-    text = raw_text.strip()
-    if not text:
-        return None
-    # Strip fenced ```json ... ```
-    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.IGNORECASE)
-    if fence:
-        text = fence.group(1).strip()
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    # Fallback: locate outermost {...}
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        try:
-            parsed = json.loads(text[start : end + 1])
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-    return None
-
-
-def _coerce_bbox(raw: Any) -> tuple[int, int, int, int] | None:
-    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
-        return None
-    try:
-        vals = [int(round(float(v))) for v in raw]
-    except (TypeError, ValueError):
-        return None
-    x1, y1, x2, y2 = vals
-    x1 = max(0, min(1000, x1))
-    y1 = max(0, min(1000, y1))
-    x2 = max(0, min(1000, x2))
-    y2 = max(0, min(1000, y2))
-    if x2 <= x1 or y2 <= y1:
-        return None
-    return (x1, y1, x2, y2)
 
 
 class HumanInterventionRequired(RuntimeError):
@@ -255,43 +214,6 @@ class GuardedSurface:
 
 # ── Single-focus VLM Steps ──────────────────────────────────────────────────
 
-STATE_GATE_QUESTION = (
-    "Classify the current browser screenshot into EXACTLY ONE state:\n"
-    '- "feed_ready": social posts, feed items, or notification items are clearly visible\n'
-    '- "modal_popup": a dismissible cookie banner or overlay modal blocks the feed\n'
-    '- "loading": loading spinner, skeleton placeholders, or blank loading screen\n'
-    '- "login_required": sign-in or login form asking for password/credentials\n'
-    '- "captcha_or_bot_check": CAPTCHA, human verification, puzzle, "verify you are human", '
-    '"unusual activity", or bot-detection challenge\n'
-    '- "network_error": connection error, 404/500 error, or "something went wrong"\n'
-    '- "end_of_feed": explicit "You are all caught up" / "No more posts" banner\n'
-    '- "unknown": anything else unclear\n'
-    'Reply JSON: {"state": "...", "confidence": 0.0..1.0, "reason": "short explanation", '
-    '"suggested_action_bbox": [x1,y1,x2,y2] or null}'
-)
-
-DETECT_POSTS_QUESTION = (
-    "Identify every visible social post / feed card in this screenshot (top to bottom). "
-    "Exclude navigation headers, sidebars, promoted ads (#ad / Sponsored), and comment input boxes. "
-    "For each post return its full bounding box [x1,y1,x2,y2] (0-1000 grid), completeness:\n"
-    '- "complete": BOTH the top author/subreddit header AND the bottom edge/action bar are fully visible\n'
-    '- "clipped_top": the author/title header is scrolled off above the top bar (only body, chart, or footer remains)\n'
-    '- "clipped_bottom": the author/title header is visible, but the bottom of the post or image is cut off at the bottom edge\n'
-    "Also include any inner embedded photo/chart bounding boxes (excluding header/title/footer) and a 3-6 word hint.\n"
-    'Reply JSON: {"posts": [{"bbox": [x1,y1,x2,y2], "completeness": "complete", '
-    '"media_bboxes": [[x1,y1,x2,y2]], "hint": "..."}]}'
-)
-
-EXTRACT_POST_QUESTION = (
-    "This image is a close-up crop of ONE social post. Transcribe ONLY text literally visible in the image; "
-    'leave any missing field as empty string "" and NEVER repeat prompt instructions. '
-    "Also return title_bbox [x1,y1,x2,y2] (0-1000 relative to THIS crop) around the clickable post title "
-    "(or timestamp link if there is no title), and media_bboxes around ONLY inner embedded photos, charts, "
-    "or videos — exclude the author header, post title, and upvote/comment footer.\n"
-    'Reply JSON: {"author": "", "timestamp_text": "", "title": "", '
-    '"body_text": "", "title_bbox": [x1,y1,x2,y2] or null, "media_bboxes": []}'
-)
-
 
 async def assess_page_state(
     vlm: VlmClient,
@@ -299,6 +221,9 @@ async def assess_page_state(
     *,
     vlm_image: Image.Image | None = None,
     checkpoint_id: str | None = None,
+    system_prompt: str = SHARED_VISUAL_SYSTEM_PROMPT,
+    question_prompt: str = STATE_GATE_QUESTION,
+    use_adapter: bool = False,
 ) -> tuple[PageStateAssessment, dict[str, Any]]:
     """Run the fail-closed State Assessment Gate on ``frame``."""
     now = time.monotonic()
@@ -316,12 +241,13 @@ async def assess_page_state(
         )
 
     img = vlm_image if vlm_image is not None else resize_for_vlm(frame.to_pil())
-    msgs = build_question_messages(STATE_GATE_QUESTION)
+    msgs = build_question_messages(question_prompt, system_prompt=system_prompt)
     res = await vlm.generate(
         msgs,
         [img],
         generation_params={"max_new_tokens": 160, "temperature": 0.0},
         checkpoint_id=checkpoint_id,
+        use_adapter=use_adapter,
     )
     if res.get("status") != "success":
         return (
@@ -383,15 +309,19 @@ async def detect_visible_posts(
     *,
     vlm_image: Image.Image | None = None,
     checkpoint_id: str | None = None,
+    system_prompt: str = SHARED_VISUAL_SYSTEM_PROMPT,
+    question_prompt: str = DETECT_POSTS_QUESTION,
+    use_adapter: bool = False,
 ) -> tuple[list[DetectedPostRegion], dict[str, Any]]:
     """Detect visible post cards on ``frame`` (reuses shared image KV checkpoint)."""
     img = vlm_image if vlm_image is not None else resize_for_vlm(frame.to_pil())
-    msgs = build_question_messages(DETECT_POSTS_QUESTION)
+    msgs = build_question_messages(question_prompt, system_prompt=system_prompt)
     res = await vlm.generate(
         msgs,
         [img],
         generation_params={"max_new_tokens": 512, "temperature": 0.0},
         checkpoint_id=checkpoint_id,
+        use_adapter=use_adapter,
     )
     if res.get("status") != "success":
         return [], res
@@ -435,6 +365,9 @@ async def extract_post_from_region(
     surface=None,
     archive: TrajectoryArchive | None = None,
     screenshot_blob_path: str = "",
+    system_prompt: str = SHARED_VISUAL_SYSTEM_PROMPT,
+    question_prompt: str = EXTRACT_POST_QUESTION,
+    use_adapter: bool = False,
 ) -> tuple[ExtractedPost | None, dict[str, Any]]:
     """Two-stage focused post extraction: PIL crop -> VLM OCR + PIL media crops."""
     raw_pil = frame.to_pil()
@@ -444,25 +377,30 @@ async def extract_post_from_region(
 
     post_crop = raw_pil.crop((px1, py1, px2, py2))
     crop_for_vlm = resize_for_vlm(post_crop, max_width=1024)
-    msgs = build_question_messages(EXTRACT_POST_QUESTION)
+    msgs = build_question_messages(question_prompt, system_prompt=system_prompt)
     res = await vlm.generate(
         msgs,
         [crop_for_vlm],
         generation_params={"max_new_tokens": 512, "temperature": 0.0},
+        use_adapter=use_adapter,
     )
     if res.get("status") != "success":
         return None, res
 
-    parsed = _extract_json_obj(str(res.get("text", "")))
+    parsed, _ = parse_extract_post(str(res.get("text", "")))
     if parsed is None:
         return None, res
 
+    is_ad = bool(parsed.get("is_ad", False))
     author = str(parsed.get("author", "")).strip()
     ts_text = str(parsed.get("timestamp_text", "")).strip()
+    vote_label = str(parsed.get("vote_count", "")).strip()
+    vote_num = parsed.get("vote_count_num")
     title = str(parsed.get("title", "")).strip()
     body = str(parsed.get("body_text", "")).strip()
     if not (author or title or body):
         return None, res
+    posted_at = "" if is_ad else parse_relative_posted_at(ts_text)
 
     # Crop embedded media purely via PIL from the post crop (zero JS/DOM).
     # Reject degenerate full-card [0,0,1000,1000] boxes when the detector already
@@ -576,8 +514,11 @@ async def extract_post_from_region(
                 probed_url = u
                 break
 
+    post_id = extract_post_id_from_url(probed_url, platform=platform)
     post = ExtractedPost(
-        post_key=compute_post_key(author, title, body),
+        post_key=compute_post_key(
+            author, title, body, platform=platform, post_id=post_id
+        ),
         platform=platform,
         source_name=source_name,
         author=author,
@@ -585,6 +526,11 @@ async def extract_post_from_region(
         title=title,
         body_text=body,
         url=probed_url,
+        post_id=post_id,
+        posted_at=posted_at,
+        is_ad=is_ad,
+        vote_count=vote_label,
+        vote_count_num=vote_num,
         media_crops=media_crops,
         post_bbox_0_1000=region.bbox_0_1000,
         screenshot_sha256=frame.sha256,
@@ -600,18 +546,25 @@ async def locate_element(
     *,
     vlm_image: Image.Image | None = None,
     checkpoint_id: str | None = None,
+    system_prompt: str = SHARED_VISUAL_SYSTEM_PROMPT,
+    question_template: str | None = None,
+    use_adapter: bool = False,
 ) -> tuple[tuple[int, int, int, int] | None, dict[str, Any]]:
     """Single-focus visual localization returning a 0..1000 xyxy bbox."""
     img = vlm_image if vlm_image is not None else resize_for_vlm(frame.to_pil())
-    question = (
-        f"Locate the UI element matching: {target_description!r}.\n"
-        'Reply JSON: {"bbox": [x1, y1, x2, y2], "found": true/false}'
-    )
+    if question_template:
+        question = question_template.format(target_description=target_description)
+    else:
+        question = (
+            f"Locate the UI element matching: {target_description!r}.\n"
+            'Reply JSON: {"bbox": [x1, y1, x2, y2], "found": true/false}'
+        )
     res = await vlm.generate(
-        build_question_messages(question),
+        build_question_messages(question, system_prompt=system_prompt),
         [img],
         generation_params={"max_new_tokens": 96, "temperature": 0.0},
         checkpoint_id=checkpoint_id,
+        use_adapter=use_adapter,
     )
     if res.get("status") != "success":
         return None, res

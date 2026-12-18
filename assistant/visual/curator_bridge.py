@@ -20,7 +20,13 @@ from typing import Any
 import httpx
 
 from assistant.curator_client import CURATOR_SERVER_URL, push_item
-from assistant.visual.models import ExtractedPost
+from assistant.visual.models import (
+    ExtractedPost,
+    extract_post_id_from_url,
+    is_ad_label_text,
+    parse_relative_posted_at,
+    parse_vote_count,
+)
 
 log = logging.getLogger(__name__)
 
@@ -181,6 +187,26 @@ class CuratorBridge:
         platform = str(post_dict.get("platform") or "").strip()
         extra = dict(post_dict.get("extra") or {})
 
+        is_ad = bool(post_dict.get("is_ad", False))
+        if is_ad_label_text(ts):
+            is_ad = True
+            ts = ""
+
+        posted_at = str(post_dict.get("posted_at") or "").strip()
+        if not posted_at and not is_ad and ts:
+            posted_at = parse_relative_posted_at(ts)
+
+        post_id = str(post_dict.get("post_id") or "").strip()
+        if not post_id and url:
+            post_id = extract_post_id_from_url(url, platform=platform)
+
+        vote_label, parsed_vote_num = parse_vote_count(post_dict.get("vote_count"))
+        vote_num = (
+            post_dict.get("vote_count_num")
+            if isinstance(post_dict.get("vote_count_num"), int)
+            else parsed_vote_num
+        )
+
         subreddit = ""
         author = raw_author
         if platform.lower() == "reddit" or _SUBREDDIT_RE.match(raw_author):
@@ -216,6 +242,7 @@ class CuratorBridge:
             "source_name": post_dict.get("source_name", ""),
             "author": author,
             "timestamp_text": ts,
+            "is_ad": is_ad,
             "post_key": post_dict.get("post_key", ""),
             "confidence": post_dict.get("confidence", 1.0),
             "media_count": len(post_dict.get("media_crops") or []),
@@ -223,6 +250,15 @@ class CuratorBridge:
             "text_format": "plain",
             **extra,
         }
+        if posted_at:
+            metadata["posted_at"] = posted_at
+            metadata["published"] = posted_at
+        if post_id:
+            metadata["post_id"] = post_id
+        if vote_label:
+            metadata["vote_count"] = vote_label
+        if vote_num is not None:
+            metadata["vote_count_num"] = vote_num
         if subreddit:
             metadata["subreddit"] = subreddit
         if media_dimensions:
@@ -276,12 +312,17 @@ class CuratorBridge:
                     uploaded_image_paths=uploaded_paths or None,
                     media_dimensions=dims_to_store,
                 )
+                entry_id = (
+                    f"{metadata['platform'].lower() or 'post'}:{metadata['post_id']}"
+                    if metadata.get("post_id")
+                    else (post_dict.get("post_key") or None)
+                )
                 resp = await client.post(
                     f"{self.curator_url}/integrations/{INTEGRATION_NAME}/feeds/{feed_key}/items",
                     json={
                         "items": [
                             {
-                                "entry_id": post_dict.get("post_key") or None,
+                                "entry_id": entry_id,
                                 "content": content,
                                 "metadata": metadata,
                             }

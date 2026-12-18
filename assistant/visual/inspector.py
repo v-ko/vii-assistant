@@ -121,10 +121,42 @@ class AgentVisionState:
     resume_event: asyncio.Event = field(default_factory=asyncio.Event)
     api_token: str = field(default_factory=lambda: secrets.token_urlsafe(18))
     _loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
+    pending_supervision: dict[str, Any] | None = None
+    _supervision_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    _supervision_decision: dict[str, Any] | None = field(default=None, repr=False)
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Bind the workflow's event loop so cross-thread Resume wakes it safely."""
         self._loop = loop
+
+    async def await_supervision_decision(
+        self, payload: dict[str, Any], *, timeout_s: float = 120.0
+    ) -> dict[str, Any] | None:
+        """Block the workflow until an external supervisor resolves ``payload`` or times out."""
+        self._supervision_decision = None
+        self._supervision_event.clear()
+        self.pending_supervision = dict(payload)
+        self.updated_at = time.time()
+        try:
+            await asyncio.wait_for(self._supervision_event.wait(), timeout=timeout_s)
+            return self._supervision_decision
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self.pending_supervision = None
+            self.updated_at = time.time()
+
+    def resolve_supervision_decision(self, decision: dict[str, Any]) -> bool:
+        """Thread-safely deliver a supervisor's decision and wake the blocked workflow."""
+        if self.pending_supervision is None:
+            return False
+        self._supervision_decision = dict(decision)
+        self.updated_at = time.time()
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._supervision_event.set)
+        else:
+            self._supervision_event.set()
+        return True
 
     def update_frame(
         self,
@@ -190,6 +222,13 @@ class ReviewPayload(BaseModel):
     verdict: str
     correction: str | None = None
     reward: float | None = None
+
+
+class SupervisionDecisionPayload(BaseModel):
+    action: str = "approve"  # approve | retry_privileged | reject_skip
+    privileged_hint: str = ""
+    mask_bbox_0_1000: list[int] | None = None
+    note: str = ""
 
 
 _DASHBOARD_HTML = """<!doctype html>
@@ -516,6 +555,31 @@ def create_inspector_app(
             reward=payload.reward,
         )
         return JSONResponse({"status": "ok", **res})
+
+    @app.get("/api/supervision/pending")
+    async def api_supervision_pending() -> dict[str, Any]:
+        return {
+            "pending": state.pending_supervision,
+            "status": state.status,
+            "branch": state.branch,
+        }
+
+    @app.post("/api/supervision/resolve")
+    async def api_supervision_resolve(
+        payload: SupervisionDecisionPayload,
+        x_vii_token: str | None = Header(default=None),
+    ) -> Response:
+        if not _check_token(x_vii_token):
+            return JSONResponse(
+                {"status": "error", "error_message": "Invalid token"}, status_code=403
+            )
+        ok = state.resolve_supervision_decision(payload.model_dump())
+        if not ok:
+            return JSONResponse(
+                {"status": "error", "error_message": "No pending supervision check"},
+                status_code=409,
+            )
+        return JSONResponse({"status": "ok"})
 
     @app.get("/api/branches")
     async def api_branches() -> dict[str, Any]:

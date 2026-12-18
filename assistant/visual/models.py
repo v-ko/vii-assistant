@@ -6,6 +6,7 @@ import hashlib
 import io
 import re
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any
 
@@ -148,12 +149,155 @@ class MediaCrop:
         return asdict(self)
 
 
+_REDDIT_POST_ID_RE = re.compile(
+    r"(?:reddit\.com(?:/r/[A-Za-z0-9_]+)?/comments/|redd\.it/)([A-Za-z0-9]+)",
+    re.IGNORECASE,
+)
+_FB_POST_ID_RE = re.compile(
+    r"(?:/posts/|/permalink/|story_fbid=)(pfbid[A-Za-z0-9]+|\d+)",
+    re.IGNORECASE,
+)
+_X_POST_ID_RE = re.compile(r"/status/(\d+)", re.IGNORECASE)
+_YT_POST_ID_RE = re.compile(r"(?:[?&]v=|youtu\.be/)([A-Za-z0-9_-]{11})")
+_AD_LABEL_RE = re.compile(
+    r"^\s*(?:ad|promoted|sponsored)(?:\s*[·•|-].*)?$", re.IGNORECASE
+)
+_REL_TIME_RE = re.compile(
+    r"(?P<num>\d+)\s*"
+    r"(?P<unit>s|sec|secs|second|seconds|m|min|mins|minute|minutes|"
+    r"h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|"
+    r"mo|mos|month|months|y|yr|yrs|year|years)\.?\s*(?:ago)?\b",
+    re.IGNORECASE,
+)
+_VOTE_NUM_RE = re.compile(r"^\s*([+-]?\d+(?:[.,]\d+)?)\s*([kmb])?\s*$", re.IGNORECASE)
+
+
 def normalize_for_key(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", "", text.lower())).strip()
 
 
-def compute_post_key(author: str, title: str, body_text: str) -> str:
-    """Stable content-based fingerprint for cross-scroll deduplication."""
+def extract_post_id_from_url(url: str, platform: str = "") -> str:
+    """Extract a canonical platform post ID from a permalink URL (empty if unknown)."""
+    clean = (url or "").strip()
+    if not clean:
+        return ""
+    plat = platform.strip().lower()
+    if plat == "reddit" or "reddit.com" in clean.lower() or "redd.it" in clean.lower():
+        m = _REDDIT_POST_ID_RE.search(clean)
+        if m:
+            return m.group(1).lower()
+    if plat == "facebook" or "facebook.com" in clean.lower():
+        m = _FB_POST_ID_RE.search(clean)
+        if m:
+            return m.group(1)
+    if (
+        plat in ("x", "twitter")
+        or "x.com" in clean.lower()
+        or "twitter.com" in clean.lower()
+    ):
+        m = _X_POST_ID_RE.search(clean)
+        if m:
+            return m.group(1)
+    if (
+        plat == "youtube"
+        or "youtube.com" in clean.lower()
+        or "youtu.be" in clean.lower()
+    ):
+        m = _YT_POST_ID_RE.search(clean)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def is_ad_label_text(text: str) -> bool:
+    return bool(text and _AD_LABEL_RE.match(text.strip()))
+
+
+def parse_relative_posted_at(
+    timestamp_text: str, *, now: datetime | None = None
+) -> str:
+    """Resolve a scraped relative post time (e.g. '5 hr. ago') into UTC ISO-8601."""
+    raw = (timestamp_text or "").strip()
+    if not raw or is_ad_label_text(raw):
+        return ""
+    ref = now or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+
+    # Strip leading '+' artifacts or trailing '· Join' suffixes
+    cleaned = re.sub(r"^[+•·\-\s]+", "", raw)
+    cleaned = re.split(r"[·•|]", cleaned, maxsplit=1)[0].strip()
+    low = cleaned.lower()
+    if low in ("just now", "now", "moments ago"):
+        return ref.replace(microsecond=0).isoformat()
+    if low == "yesterday":
+        return (ref - timedelta(days=1)).replace(microsecond=0).isoformat()
+
+    m = _REL_TIME_RE.search(cleaned)
+    if not m:
+        return ""
+    n = int(m.group("num"))
+    unit = m.group("unit").lower()
+    if unit.startswith("s"):
+        delta = timedelta(seconds=n)
+    elif unit in ("m", "min", "mins", "minute", "minutes"):
+        delta = timedelta(minutes=n)
+    elif unit.startswith("h"):
+        delta = timedelta(hours=n)
+    elif unit.startswith("d"):
+        delta = timedelta(days=n)
+    elif unit.startswith("w"):
+        delta = timedelta(weeks=n)
+    elif unit.startswith("mo"):
+        delta = timedelta(days=n * 30)
+    elif unit.startswith("y"):
+        delta = timedelta(days=n * 365)
+    else:
+        return ""
+    return (ref - delta).replace(microsecond=0).isoformat()
+
+
+def parse_vote_count(raw: Any) -> tuple[str, int | None]:
+    """Normalize a scraped vote label (e.g. '1.4k', '42', 'Vote') to (label, int|None)."""
+    if raw is None or isinstance(raw, bool):
+        return "", None
+    if isinstance(raw, (int, float)):
+        val = int(round(raw))
+        return str(val), val
+    text = str(raw).strip()
+    if not text or text.lower() in (
+        "vote",
+        "votes",
+        "hidden",
+        "none",
+        "null",
+        "•",
+        "-",
+    ):
+        return "", None
+    # Handle comma-grouped integers like "1,234"
+    compact = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    m = _VOTE_NUM_RE.match(compact)
+    if not m:
+        return "", None
+    num = float(m.group(1).replace(",", "."))
+    suffix = (m.group(2) or "").lower()
+    mult = {"": 1, "k": 1_000, "m": 1_000_000, "b": 1_000_000_000}[suffix]
+    return text, int(round(num * mult))
+
+
+def compute_post_key(
+    author: str,
+    title: str,
+    body_text: str,
+    *,
+    platform: str = "",
+    post_id: str = "",
+) -> str:
+    """Stable post identifier: prefers platform post_id from URL, else content hash."""
+    if post_id:
+        prefix = platform.strip().lower() or "post"
+        return f"{prefix}:{post_id.strip()}"
     norm_author = normalize_for_key(author)[:64]
     norm_body = normalize_for_key(f"{title} {body_text}")[:180]
     raw = f"{norm_author}|{norm_body}".encode("utf-8")
@@ -170,6 +314,11 @@ class ExtractedPost:
     title: str
     body_text: str
     url: str = ""
+    post_id: str = ""
+    posted_at: str = ""
+    is_ad: bool = False
+    vote_count: str = ""
+    vote_count_num: int | None = None
     media_crops: list[MediaCrop] = field(default_factory=list)
     post_bbox_0_1000: tuple[int, int, int, int] = (0, 0, 1000, 1000)
     screenshot_sha256: str = ""
