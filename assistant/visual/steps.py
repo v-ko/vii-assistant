@@ -643,6 +643,8 @@ async def plan_frame_action(
             bbox_0_1000=tuple(bb) if bb else None,
             direction=str(parsed.get("direction", "down")),
             fraction=float(parsed.get("fraction", 0.40)),
+            anchor_y_0_1000=parsed.get("anchor_y"),
+            target_y_0_1000=parsed.get("target_y"),
             point_0_1000=tuple(pt) if pt else None,
             key=str(parsed.get("key", "")),
             reason=str(parsed.get("reason", "")),

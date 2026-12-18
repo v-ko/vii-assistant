@@ -827,7 +827,7 @@ class VisualWorkflowRunner:
 
         collected: list[ExtractedPost] = []
         seen_keys: set[str] = set()
-        scroller = CalibratedVisualScroller(max_step_viewport_ratio=0.60)
+        scroller = CalibratedVisualScroller(max_step_viewport_ratio=0.80)
         memory = CompactMemoryState(
             goal=f"Collect {target_posts} posts from {source_name} (keep & mark ads with is_ad)",
             target_posts=target_posts,
@@ -926,14 +926,20 @@ class VisualWorkflowRunner:
                     "policy_version": self.policy.version_id,
                     "memory_snapshot": memory.render_prompt_block(),
                 }
-                plan_summary = (
-                    f"{action.action}"
-                    + (
-                        f" {action.direction} {int(action.fraction * 100)}%"
-                        if action.action == "scroll"
-                        else ""
-                    )
-                    + (f" ({action.reason[:50]})" if action.reason else "")
+                if action.action == "scroll":
+                    if (
+                        action.anchor_y_0_1000 is not None
+                        and action.target_y_0_1000 is not None
+                    ):
+                        scroll_desc = f" y={action.anchor_y_0_1000}→{action.target_y_0_1000} ({action.direction})"
+                    else:
+                        scroll_desc = (
+                            f" {action.direction} {int(action.fraction * 100)}%"
+                        )
+                else:
+                    scroll_desc = ""
+                plan_summary = f"{action.action}{scroll_desc}" + (
+                    f" ({action.reason[:50]})" if action.reason else ""
                 )
                 plan_ids = self.archive.record_step(
                     branch,
@@ -1089,7 +1095,7 @@ class VisualWorkflowRunner:
                                 post, blob_root=self.archive.blobs_dir
                             )
                             self.vision_state.add_post(post)
-                            memory.record_extracted_post(post)
+                            memory.record_extracted_post(post, bbox_0_1000=bb)
                             memory.last_action = f"extract({list(bb)})"
                             memory.last_outcome = (
                                 f"Collected #{len(collected)} ({'AD' if post.is_ad else 'post'}: "
@@ -1100,8 +1106,23 @@ class VisualWorkflowRunner:
                 elif action.action == "scroll":
                     if self.pace_delay_s > 0:
                         await asyncio.sleep(self.pace_delay_s)
-                    desired_px = max(120.0, frame.raw_height * action.fraction)
-                    if action.direction == "up":
+                    if (
+                        action.anchor_y_0_1000 is not None
+                        and action.target_y_0_1000 is not None
+                    ):
+                        delta_grid = action.anchor_y_0_1000 - action.target_y_0_1000
+                        planned_dy_px = (delta_grid / 1000.0) * frame.raw_height
+                        desired_px = max(60.0, abs(planned_dy_px))
+                        scroll_dir = "down" if planned_dy_px >= 0 else "up"
+                    else:
+                        desired_px = max(120.0, frame.raw_height * action.fraction)
+                        scroll_dir = action.direction
+                        planned_dy_px = (
+                            desired_px if scroll_dir == "down" else -desired_px
+                        )
+
+                    frame_h_before = frame.raw_height
+                    if scroll_dir == "up":
                         scroll_out = await scroller.scroll_up(
                             self.guarded, frame, desired_px=desired_px
                         )
@@ -1114,19 +1135,27 @@ class VisualWorkflowRunner:
                     self.vision_state.update_frame(
                         frame, scroll_estimate=scroll_out.estimate
                     )
+                    tracking_err_px = round(
+                        abs(scroll_out.estimate.dy_px - planned_dy_px), 1
+                    )
                     sc_seq = self._next_seq()
                     sc_args = {
-                        "direction": action.direction,
+                        "direction": scroll_dir,
                         "fraction": action.fraction,
+                        "anchor_y": action.anchor_y_0_1000,
+                        "target_y": action.target_y_0_1000,
+                        "planned_dy_px": round(planned_dy_px, 1),
                         "desired_px": round(desired_px, 1),
                         "dy_px": scroll_out.estimate.dy_px,
+                        "motor_tracking_error_px": tracking_err_px,
                         "status": scroll_out.estimate.status,
                         "requested_delta_y": scroll_out.requested_delta_y,
                         "px_per_unit": scroll_out.calibrated_px_per_unit,
                     }
                     sc_result = (
                         f"{scroll_out.estimate.status} dy={scroll_out.estimate.dy_px}px "
-                        f"(bands={scroll_out.estimate.band_agreement}/{scroll_out.estimate.bands_tested})"
+                        f"(planned={planned_dy_px:+.0f}px err={tracking_err_px}px "
+                        f"bands={scroll_out.estimate.band_agreement}/{scroll_out.estimate.bands_tested})"
                     )
                     self.archive.record_step(
                         branch,
@@ -1146,16 +1175,22 @@ class VisualWorkflowRunner:
                         },
                         frame_png=frame.png_bytes,
                     )
-                    memory.last_action = (
-                        f"scroll({action.direction}, {action.fraction:.2f})"
-                    )
-                    memory.last_scroll_dy_px = scroll_out.estimate.dy_px
+                    if (
+                        action.anchor_y_0_1000 is not None
+                        and action.target_y_0_1000 is not None
+                    ):
+                        memory.last_action = f"scroll(anchor_y={action.anchor_y_0_1000} -> target_y={action.target_y_0_1000})"
+                    else:
+                        memory.last_action = (
+                            f"scroll({scroll_dir}, {action.fraction:.2f})"
+                        )
+                    memory.apply_scroll_shift(scroll_out.estimate.dy_px, frame_h_before)
                     memory.last_outcome = sc_result
                     if abs(scroll_out.estimate.dy_px) >= 12.0:
                         progress_made = True
                     else:
                         no_progress_reason = (
-                            f"Scroll {action.direction} moved {scroll_out.estimate.dy_px:.0f}px "
+                            f"Scroll {scroll_dir} moved {scroll_out.estimate.dy_px:.0f}px "
                             f"({scroll_out.estimate.status}) — page may be blocked by an overlay "
                             "or at end of feed."
                         )

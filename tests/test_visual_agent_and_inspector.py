@@ -583,3 +583,52 @@ def test_pick_available_port_falls_back_when_occupied():
         assert picked is not None
         assert picked != busy_port
         assert picked > busy_port
+
+
+def test_anchor_y_scroll_parsing_landing_scorer_and_spatial_memory():
+    # Downward anchored scroll: bring y=755 up to y=90
+    parsed, ok = parse_plan_frame_action(
+        '{"action": "scroll", "anchor_y": 755, "target_y": 90, "reason": "frame clipped card"}'
+    )
+    assert ok and parsed is not None
+    assert parsed["direction"] == "down"
+    assert parsed["anchor_y"] == 755 and parsed["target_y"] == 90
+    assert abs(parsed["fraction"] - 0.665) < 0.005
+
+    # Geometric landing validation passes when next header at y=755 lands at y=90
+    ok_land, score, msg = score_plan_frame_action(
+        parsed,
+        {
+            "expected_action": "scroll",
+            "expected_direction": "down",
+            "next_header_y_0_1000": 755,
+            "target_landing_y_range": [60, 180],
+        },
+    )
+    assert ok_land and score == 1.0 and "landed_y=90" in msg
+
+    # Upward anchored scroll: anchor_y < target_y
+    up_parsed, up_ok = parse_plan_frame_action(
+        '{"action": "scroll", "anchor_y": 120, "target_y": 480, "reason": "recover overshot header"}'
+    )
+    assert up_ok and up_parsed is not None
+    assert up_parsed["direction"] == "up"
+
+    # Spatial memory projects consumed y-bottom across OpenCV scroll shift
+    mem = CompactMemoryState(goal="test", target_posts=5)
+    mem.extracted_bboxes_this_frame.append([200, 150, 800, 897])
+    assert "[200, 150, 800, 897]" in mem.render_prompt_block()
+    mem.apply_scroll_shift(dy_px=400.0, frame_height_px=1000)
+    assert mem.extracted_bboxes_this_frame == []
+    assert mem.already_read_above_y_0_1000 == 497
+    assert "above y≈497" in mem.render_prompt_block()
+
+    # SVG tool viz exposes anchor_y and target_y
+    viz = build_tool_viz(
+        "plan_frame_action",
+        {},
+        "scroll",
+        '{"action": "scroll", "anchor_y": 755, "target_y": 90}',
+    )
+    assert viz["scroll"]["anchor_y"] == 755
+    assert viz["scroll"]["target_y"] == 90

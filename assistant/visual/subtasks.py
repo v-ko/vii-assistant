@@ -77,17 +77,20 @@ LOCATE_ELEMENT_TEMPLATE = (
 )
 
 PLAN_FRAME_ACTION_QUESTION = (
-    "You are steering a visual feed reader one viewport at a time. Using the current screenshot "
-    "and the COMPACT MEMORY STATE below, choose EXACTLY ONE next action:\n"
+    "You are steering a visual feed reader one viewport at a time (0..1000 grid, y=0 top, y=1000 bottom). "
+    "Using the current screenshot and COMPACT MEMORY STATE below, choose EXACTLY ONE next action:\n"
     '- "extract": pick the topmost full-width post card (including Promoted/Ad cards so they are '
-    "recorded with is_ad=true) whose header and main content are mostly visible and NOT already in "
-    '"Recently extracted". Ignore side-by-side carousel strips and bottom-clipped cards whose body is cut off.\n'
-    '  JSON: {"action": "extract", "bbox": [x1,y1,x2,y2], "reason": "short reason"}\n'
-    '- "scroll": advance the feed cleanly ("down" or "up", fraction 0.20..0.55) to bring the next '
-    "clipped or unseen post into view without overshooting.\n"
-    '  JSON: {"action": "scroll", "direction": "down", "fraction": 0.40, "reason": "short reason"}\n'
-    '- "click": click a benign UI control like "See more" or a dismiss close button (NEVER click ads, login, or CAPTCHAs).\n'
-    '  JSON: {"action": "click", "point": [x,y], "reason": "short reason"}\n'
+    "recorded with is_ad=true) whose author/title header AND main content are visible, NOT already "
+    "extracted on this screenshot or in Recently extracted. NEVER extract a bottom-clipped card starting "
+    "low on screen (y2 near 1000) whose header/body is cut off — scroll to frame it cleanly first.\n"
+    '  JSON: {"action": "extract", "bbox": [x1, y1, x2, y2], "reason": "short reason"}\n'
+    '- "scroll": move a specific visual point `anchor_y` (0..1000) to land at `target_y` (0..1000). '
+    "To bring the next unread/clipped post cleanly below the top nav bar, set `anchor_y` to that post's "
+    "top header y (or the bottom edge y of the last extracted post) and `target_y` just below the top "
+    "nav bar (~80..110). To scroll UP if a header was overshot, set `anchor_y` < `target_y`.\n"
+    '  JSON: {"action": "scroll", "anchor_y": <int 0..1000>, "target_y": <int 0..1000>, "reason": "short reason"}\n'
+    '- "click": click a benign UI control like "See more" or a close button (NEVER ads, login, or CAPTCHAs).\n'
+    '  JSON: {"action": "click", "point": [x, y], "reason": "short reason"}\n'
     '- "press_key": send a key like "Escape" to dismiss an overlay.\n'
     '  JSON: {"action": "press_key", "key": "Escape", "reason": "short reason"}\n'
     '- "done": stop when target count is reached or feed clearly ends.\n'
@@ -662,6 +665,15 @@ def parse_plan_frame_action(raw_text: str) -> tuple[dict[str, Any] | None, bool]
         except (TypeError, ValueError):
             point = None
 
+    anchor_y: int | None = None
+    target_y: int | None = None
+    if parsed.get("anchor_y") is not None and parsed.get("target_y") is not None:
+        try:
+            anchor_y = max(0, min(1000, int(round(float(parsed["anchor_y"])))))
+            target_y = max(0, min(1000, int(round(float(parsed["target_y"])))))
+        except (TypeError, ValueError):
+            anchor_y, target_y = None, None
+
     direction = str(parsed.get("direction", "down")).strip().lower()
     if direction not in ("down", "up"):
         direction = "down"
@@ -669,7 +681,12 @@ def parse_plan_frame_action(raw_text: str) -> tuple[dict[str, Any] | None, bool]
         frac = float(parsed.get("fraction", 0.40))
     except (TypeError, ValueError):
         frac = 0.40
-    frac = max(0.10, min(0.75, frac))
+
+    if anchor_y is not None and target_y is not None:
+        delta_grid = anchor_y - target_y
+        direction = "down" if delta_grid >= 0 else "up"
+        frac = abs(delta_grid) / 1000.0
+    frac = max(0.08, min(0.85, frac))
 
     key = str(parsed.get("key", "")).strip()
     reason = str(parsed.get("reason", "")).strip()
@@ -681,12 +698,17 @@ def parse_plan_frame_action(raw_text: str) -> tuple[dict[str, Any] | None, bool]
         valid = False
     elif action == "press_key" and not key:
         valid = False
+    elif action == "scroll" and anchor_y is not None and target_y is not None:
+        if abs(anchor_y - target_y) < 30:
+            valid = False
 
     out = {
         "action": action,
         "bbox": list(bbox) if bbox is not None else None,
         "direction": direction,
         "fraction": round(frac, 3),
+        "anchor_y": anchor_y,
+        "target_y": target_y,
         "point": point,
         "key": key,
         "reason": reason,
@@ -721,7 +743,10 @@ def anomalies_plan_frame_action(
         if not parsed.get("point"):
             flags.append("click_missing_point")
     elif action == "scroll":
-        if float(parsed.get("fraction", 0.40)) > 0.65:
+        if parsed.get("anchor_y") is not None and parsed.get("target_y") is not None:
+            if abs(int(parsed["anchor_y"]) - int(parsed["target_y"])) > 850:
+                flags.append("scroll_oversized_fraction")
+        elif float(parsed.get("fraction", 0.40)) > 0.70:
             flags.append("scroll_oversized_fraction")
     elif action == "press_key":
         if not parsed.get("key"):
@@ -742,11 +767,28 @@ def score_plan_frame_action(
     if allowed and action not in allowed:
         return False, 0.0, f"expected={allowed} got={action}"
 
-    if action == "scroll" and reference.get("expected_direction"):
-        exp_dir = str(reference["expected_direction"]).strip().lower()
-        got_dir = str(parsed.get("direction", "")).strip().lower()
-        if got_dir != exp_dir:
-            return False, 0.0, f"direction expected={exp_dir} got={got_dir}"
+    if action == "scroll":
+        if reference.get("expected_direction"):
+            exp_dir = str(reference["expected_direction"]).strip().lower()
+            got_dir = str(parsed.get("direction", "")).strip().lower()
+            if got_dir != exp_dir:
+                return False, 0.0, f"direction expected={exp_dir} got={got_dir}"
+        if reference.get("next_header_y_0_1000") is not None:
+            next_y = int(reference["next_header_y_0_1000"])
+            if (
+                parsed.get("anchor_y") is not None
+                and parsed.get("target_y") is not None
+            ):
+                shift = int(parsed["anchor_y"]) - int(parsed["target_y"])
+            else:
+                sgn = 1 if parsed.get("direction", "down") == "down" else -1
+                shift = int(round(sgn * float(parsed.get("fraction", 0.4)) * 1000.0))
+            landed_y = next_y - shift
+            lo, hi = reference.get("target_landing_y_range") or [55, 240]
+            ok = lo <= landed_y <= hi
+            dist = 0 if ok else min(abs(landed_y - lo), abs(landed_y - hi))
+            score = max(0.0, 1.0 - dist / 400.0)
+            return ok, round(score, 3), f"landed_y={landed_y} target=[{lo},{hi}]"
 
     if action == "extract":
         bb = parsed.get("bbox")
@@ -832,7 +874,7 @@ SUBTASK_SPECS: dict[str, SubtaskSpec] = {
     "plan_frame_action": SubtaskSpec(
         name="plan_frame_action",
         default_prompt=PLAN_FRAME_ACTION_QUESTION,
-        max_prompt_chars=1650,
+        max_prompt_chars=1850,
         max_new_tokens=180,
         parser=parse_plan_frame_action,
         anomaly_detector=anomalies_plan_frame_action,

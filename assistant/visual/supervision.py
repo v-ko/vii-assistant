@@ -180,6 +180,19 @@ def audit_branch(archive: TrajectoryArchive, branch_name: str) -> dict[str, Any]
     scroll_low_agree = sum(
         1 for s in scroll_events if "scroll_low_agreement" in s["anomalies"]
     )
+    tracking_errs = [
+        float(s["arguments"]["motor_tracking_error_px"])
+        for s in scroll_events
+        if isinstance(s.get("arguments"), dict)
+        and s["arguments"].get("motor_tracking_error_px") is not None
+    ]
+    mean_tracking_err = (
+        round(sum(tracking_errs) / len(tracking_errs), 1) if tracking_errs else None
+    )
+    posts_collected = int((run_meta.get("metrics") or {}).get("posts_collected") or 0)
+    scrolls_per_post = (
+        round(len(scroll_events) / posts_collected, 2) if posts_collected > 0 else None
+    )
 
     total_u = len(units)
     clean_u = total_u - len(flagged)
@@ -210,6 +223,8 @@ def audit_branch(archive: TrajectoryArchive, branch_name: str) -> dict[str, Any]
             "uncertain": scroll_uncertain,
             "stalled": scroll_stalled,
             "low_agreement": scroll_low_agree,
+            "scrolls_per_post": scrolls_per_post,
+            "mean_motor_tracking_error_px": mean_tracking_err,
         },
         "anomalies_by_tag": dict(
             sorted(anomalies_by_tag.items(), key=lambda kv: -kv[1])
@@ -239,7 +254,12 @@ def compare_run_branches(
             "step_acceptance_rate": a["step_acceptance_rate"],
             "post_acceptance_rate": a["post_acceptance_rate"],
             "flagged_model_steps": a["flagged_model_steps"],
+            "stall_warnings": ma.get("stall_warnings", 0),
             "stall_escalations": ma.get("stall_escalations", 0),
+            "scrolls_per_post": a["scroll_summary"].get("scrolls_per_post"),
+            "mean_motor_tracking_error_px": a["scroll_summary"].get(
+                "mean_motor_tracking_error_px"
+            ),
         },
         "branch_b": {
             "branch": branch_b,
@@ -252,7 +272,12 @@ def compare_run_branches(
             "step_acceptance_rate": b["step_acceptance_rate"],
             "post_acceptance_rate": b["post_acceptance_rate"],
             "flagged_model_steps": b["flagged_model_steps"],
+            "stall_warnings": mb.get("stall_warnings", 0),
             "stall_escalations": mb.get("stall_escalations", 0),
+            "scrolls_per_post": b["scroll_summary"].get("scrolls_per_post"),
+            "mean_motor_tracking_error_px": b["scroll_summary"].get(
+                "mean_motor_tracking_error_px"
+            ),
         },
         "delta_b_minus_a": {
             "posts_collected": int(mb.get("posts_collected", 0))

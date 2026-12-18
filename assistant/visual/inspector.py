@@ -309,9 +309,21 @@ def build_tool_viz(
                     }
                 )
         elif action_name == "scroll":
+            ay = act.get("anchor_y", args.get("anchor_y"))
+            ty = act.get("target_y", args.get("target_y"))
+            direction = str(act.get("direction") or args.get("direction") or "down")
+            if ay is not None and ty is not None:
+                try:
+                    ay = max(0, min(1000, int(round(float(ay)))))
+                    ty = max(0, min(1000, int(round(float(ty)))))
+                    direction = "down" if ay >= ty else "up"
+                except Exception:  # noqa: BLE001
+                    ay, ty = None, None
             viz["scroll"] = {
-                "direction": str(act.get("direction", "down")),
-                "fraction": float(act.get("fraction", 0.45) or 0.45),
+                "direction": direction,
+                "fraction": float(act.get("fraction") or args.get("fraction") or 0.40),
+                "anchor_y": ay,
+                "target_y": ty,
                 "dy_px": None,
                 "status": "planned",
             }
@@ -355,6 +367,8 @@ def build_tool_viz(
             "direction": direction,
             "dy_px": dy_px,
             "fraction": args.get("fraction"),
+            "anchor_y": args.get("anchor_y"),
+            "target_y": args.get("target_y"),
             "status": status or "moved",
         }
         return viz
@@ -1282,20 +1296,47 @@ function renderOverlaysForStep(step) {
     }
   }
 
-  // Scroll odometry / planned scroll vector arrow
+  // Scroll odometry / planned scroll vector arrow (anchor_y -> target_y when grounded)
   if (viz.scroll) {
     const sc = viz.scroll;
     const up = sc.direction === "up";
     const col = (sc.status === "stalled" || sc.dy_px === 0) ? "#ef4444" : (sc.status === "planned" ? "#f59e0b" : "#14b8a6");
-    const yStart = up ? 640 : 360;
-    const yEnd = up ? 360 : 640;
+    const hasAnchors = typeof sc.anchor_y === "number" && typeof sc.target_y === "number";
+    const yStart = hasAnchors ? sc.anchor_y : (up ? 640 : 360);
+    const yEnd = hasAnchors ? sc.target_y : (up ? 360 : 640);
+    if (hasAnchors) {
+      // Draw horizontal guide lines at anchor_y (source) and target_y (destination)
+      svg.appendChild(svgEl("line", {
+        x1: 180, y1: yStart, x2: 820, y2: yStart,
+        stroke: col, "stroke-width": 3, "vector-effect": "non-scaling-stroke"
+      }));
+      svg.appendChild(svgEl("line", {
+        x1: 180, y1: yEnd, x2: 820, y2: yEnd,
+        stroke: col, "stroke-width": 3, "stroke-dasharray": "10 8", "vector-effect": "non-scaling-stroke"
+      }));
+      const aLbl = svgEl("text", {
+        x: 186, y: Math.max(22, yStart - 8), fill: "#ffffff", stroke: "#0f172a",
+        "stroke-width": 3, "paint-order": "stroke", "font-size": 15, "font-weight": "700"
+      });
+      aLbl.textContent = `anchor y=${yStart}`;
+      svg.appendChild(aLbl);
+      const tLbl = svgEl("text", {
+        x: 186, y: Math.max(22, yEnd - 8), fill: "#ffffff", stroke: "#0f172a",
+        "stroke-width": 3, "paint-order": "stroke", "font-size": 15, "font-weight": "700"
+      });
+      tLbl.textContent = `target y=${yEnd}`;
+      svg.appendChild(tLbl);
+    }
     svg.appendChild(svgEl("line", {
       x1: 500, y1: yStart, x2: 500, y2: yEnd,
-      stroke: col, "stroke-width": 8, "stroke-linecap": "round",
-      "stroke-dasharray": sc.status === "planned" ? "16 10" : "none",
+      stroke: col, "stroke-width": 7, "stroke-linecap": "round",
+      "stroke-dasharray": sc.status === "planned" ? "14 10" : "none",
       "vector-effect": "non-scaling-stroke"
     }));
-    const head = up ? "478,395 500,348 522,395" : "478,605 500,652 522,605";
+    const movingUp = yEnd < yStart;
+    const head = movingUp
+      ? `480,${yEnd + 34} 500,${yEnd} 520,${yEnd + 34}`
+      : `480,${yEnd - 34} 500,${yEnd} 520,${yEnd - 34}`;
     svg.appendChild(svgEl("polygon", { points: head, fill: col }));
   }
 }

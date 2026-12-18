@@ -355,6 +355,8 @@ class FrameAction:
     bbox_0_1000: tuple[int, int, int, int] | None = None
     direction: str = "down"  # down | up
     fraction: float = 0.40
+    anchor_y_0_1000: int | None = None
+    target_y_0_1000: int | None = None
     point_0_1000: tuple[int, int] | None = None
     key: str = ""
     reason: str = ""
@@ -367,6 +369,8 @@ class FrameAction:
             "bbox": list(self.bbox_0_1000) if self.bbox_0_1000 else None,
             "direction": self.direction,
             "fraction": round(self.fraction, 3),
+            "anchor_y": self.anchor_y_0_1000,
+            "target_y": self.target_y_0_1000,
             "point": list(self.point_0_1000) if self.point_0_1000 else None,
             "key": self.key,
             "reason": self.reason,
@@ -376,12 +380,15 @@ class FrameAction:
 
 @dataclass
 class CompactMemoryState:
-    """~150-token rolling text memory for the conservative 1-frame VLM steering loop."""
+    """~180-token rolling text & spatial memory for conservative 1-frame VLM steering."""
 
     goal: str
     target_posts: int
     collected_count: int = 0
     recent_posts: list[dict[str, str]] = field(default_factory=list)
+    extracted_bboxes_this_frame: list[list[int]] = field(default_factory=list)
+    already_read_above_y_0_1000: int | None = None
+    last_scroll_shift_0_1000: int | None = None
     last_action: str = "open_url"
     last_outcome: str = "Feed loaded and settled."
     last_scroll_dy_px: float | None = None
@@ -389,8 +396,16 @@ class CompactMemoryState:
     supervisor_hint: str = ""
     max_recent: int = 5
 
-    def record_extracted_post(self, post: ExtractedPost) -> None:
+    def record_extracted_post(
+        self,
+        post: ExtractedPost,
+        *,
+        bbox_0_1000: tuple[int, int, int, int] | None = None,
+    ) -> None:
         self.collected_count += 1
+        bb = list(bbox_0_1000 or post.post_bbox_0_1000)
+        if bb and len(bb) == 4:
+            self.extracted_bboxes_this_frame.append(bb)
         title_snippet = (
             (post.title or post.body_text or "")[:64].replace("\n", " ").strip()
         )
@@ -405,22 +420,55 @@ class CompactMemoryState:
         if len(self.recent_posts) > self.max_recent:
             self.recent_posts = self.recent_posts[-self.max_recent :]
 
-    def render_prompt_block(self, max_chars: int = 780) -> str:
+    def apply_scroll_shift(self, dy_px: float, frame_height_px: int) -> None:
+        """Project consumed y-region across a measured OpenCV scroll into the new frame."""
+        shift_0_1000 = (
+            int(round((dy_px / float(max(1, frame_height_px))) * 1000.0))
+            if frame_height_px > 0
+            else 0
+        )
+        self.last_scroll_dy_px = dy_px
+        self.last_scroll_shift_0_1000 = shift_0_1000
+        prev_bottoms = [b[3] for b in self.extracted_bboxes_this_frame if len(b) == 4]
+        if self.already_read_above_y_0_1000 is not None:
+            prev_bottoms.append(self.already_read_above_y_0_1000)
+        if prev_bottoms:
+            shifted = max(prev_bottoms) - shift_0_1000
+            self.already_read_above_y_0_1000 = (
+                max(0, min(1000, shifted)) if shifted > 70 else None
+            )
+        else:
+            self.already_read_above_y_0_1000 = None
+        self.extracted_bboxes_this_frame = []
+
+    def render_prompt_block(self, max_chars: int = 960) -> str:
         lines = [
-            "COMPACT MEMORY STATE (1-frame steering — no prior screenshots):",
+            "COMPACT MEMORY STATE (1-frame steering — 0..1000 vertical grid):",
             f"- Goal: {self.goal} ({self.collected_count}/{self.target_posts} collected)",
             f"- Last action: {self.last_action} -> {self.last_outcome}",
         ]
         if self.last_scroll_dy_px is not None:
+            sh = self.last_scroll_shift_0_1000 or 0
             lines.append(
-                f"- Last measured scroll: dy_px={self.last_scroll_dy_px:+.0f}px"
+                f"- Last measured scroll: dy_px={self.last_scroll_dy_px:+.0f}px "
+                f"(content shifted {sh:+d} grid units upward)"
+            )
+        if self.extracted_bboxes_this_frame:
+            bb_txt = ", ".join(str(b) for b in self.extracted_bboxes_this_frame)
+            lines.append(
+                f"- Already extracted on THIS screenshot (do NOT re-extract): {bb_txt}"
+            )
+        if self.already_read_above_y_0_1000 is not None:
+            lines.append(
+                f"- Prior-frame content above y≈{self.already_read_above_y_0_1000} "
+                "was already read (skip partial tails above it)."
             )
         if self.recent_posts:
             recent_txt = "; ".join(
                 f"[{p['is_ad']}:{p['id']}] {p['author']} - {p['title']}"
                 for p in self.recent_posts
             )
-            lines.append(f"- Recently extracted (do NOT re-extract): {recent_txt}")
+            lines.append(f"- Recently extracted: {recent_txt}")
         else:
             lines.append("- Recently extracted: none yet")
         if self.stall_warning:
