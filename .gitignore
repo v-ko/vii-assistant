@@ -36,3 +36,7 @@ thesis/**
 scripts/fetch_citation_graph.py
 scripts/peek_dataset.py
 experiments/**
+
+# Local untracked plans & Guided Review walkthroughs
+/planning-docs/
+/reviews/
