@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -233,6 +234,11 @@ def _run_espeak_lines(
     if not segments:
         return []
     cmd = [espeak_bin, "-v", espeak_voice, "-q", "--ipa", "--tie=^"]
+    win_kwargs: dict[str, Any] = (
+        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        if sys.platform == "win32"
+        else {}
+    )
     proc = subprocess.run(
         cmd,
         input="\n".join(segments) + "\n",
@@ -240,6 +246,7 @@ def _run_espeak_lines(
         text=True,
         check=True,
         timeout=15,
+        **win_kwargs,
     )
     lines = proc.stdout.splitlines()
     if len(lines) == len(segments):
@@ -254,6 +261,7 @@ def _run_espeak_lines(
             text=True,
             check=True,
             timeout=10,
+            **win_kwargs,
         )
         out.append(
             " ".join(ln.strip() for ln in single.stdout.splitlines() if ln.strip())

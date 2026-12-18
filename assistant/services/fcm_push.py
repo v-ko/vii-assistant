@@ -54,6 +54,7 @@ def _sign_rs256_sync(signing_input: bytes, private_key_pem: str) -> bytes:
         pass
 
     import subprocess
+    import sys
 
     key_path: str | None = None
     try:
@@ -63,11 +64,16 @@ def _sign_rs256_sync(signing_input: bytes, private_key_pem: str) -> bytes:
             os.chmod(tmp.name, 0o600)
             tmp.write(private_key_pem)
             key_path = tmp.name
+        run_kwargs: dict[str, Any] = {
+            "input": signing_input,
+            "capture_output": True,
+            "check": False,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.run(
             ["openssl", "dgst", "-sha256", "-sign", key_path],
-            input=signing_input,
-            capture_output=True,
-            check=False,
+            **run_kwargs,
         )
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()

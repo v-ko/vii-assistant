@@ -1047,3 +1047,35 @@ async def _run_t3_workflow(tmp_path: Path):
     finally:
         await service.stop()
         server.stop()
+
+
+def test_t3_token_issue_uses_create_no_window_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issuing a T3 bearer token on Windows must not flash a console window."""
+    import assistant.agents.t3_connection as t3_conn
+
+    captured: list[dict[str, Any]] = []
+
+    def fake_check_output(cmd: list[str], **kwargs: Any) -> str:
+        captured.append({"cmd": cmd, "kwargs": kwargs})
+        return json.dumps({"token": "tok-win", "sessionId": "sid-1"})
+
+    monkeypatch.setattr(t3_conn.subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(t3_conn.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(t3_conn.sys, "platform", "win32")
+
+    provider = T3TokenProvider(
+        cache_path=tmp_path / "t3-session.json",
+        t3_cli=r"C:\Users\me\.t3\bin\t3.cmd",
+    )
+    assert provider.get_token("http://127.0.0.1:3773", force_refresh=True) == "tok-win"
+    assert len(captured) == 1
+    assert captured[0]["kwargs"].get("creationflags") == 0x08000000
+    assert captured[0]["kwargs"].get("stdin") == t3_conn.subprocess.DEVNULL
+
+    monkeypatch.setattr(t3_conn.sys, "platform", "linux")
+    assert provider.get_token("http://127.0.0.1:3773", force_refresh=True) == "tok-win"
+    assert len(captured) == 2
+    assert "creationflags" not in captured[1]["kwargs"]
+

@@ -195,7 +195,14 @@ class T3TokenProvider:
         for scope in TOKEN_SCOPES:
             cmd.extend(["--scope", scope])
         cmd.extend(["--ttl", "30d", "--label", "vii-assistant", "--json"])
-        raw = subprocess.check_output(cmd, text=True, timeout=15)
+        run_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "text": True,
+            "timeout": 15,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        raw = subprocess.check_output(cmd, **run_kwargs)
         issued = json.loads(raw)
         token = issued["token"]
         payload = {
