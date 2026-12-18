@@ -600,6 +600,7 @@ async def plan_frame_action(
     system_prompt: str = SHARED_VISUAL_SYSTEM_PROMPT,
     question_prompt: str = PLAN_FRAME_ACTION_QUESTION,
     use_adapter: bool = False,
+    temperature: float = 0.0,
 ) -> tuple[FrameAction, dict[str, Any]]:
     """Step 6 (Row B): 1-frame KV-cached VLM steering planner given compact text memory."""
     img = vlm_image if vlm_image is not None else resize_for_vlm(frame.to_pil())
@@ -607,7 +608,7 @@ async def plan_frame_action(
     res = await vlm.generate(
         build_question_messages(full_question, system_prompt=system_prompt),
         [img],
-        generation_params={"max_new_tokens": 180, "temperature": 0.0},
+        generation_params={"max_new_tokens": 180, "temperature": temperature},
         checkpoint_id=checkpoint_id,
         use_adapter=use_adapter,
     )
@@ -625,10 +626,27 @@ async def plan_frame_action(
     raw_text = str(res.get("text", ""))
     parsed, valid = parse_plan_frame_action(raw_text)
     if parsed is None or not valid:
+        err_reason = "Malformed or incomplete planner action JSON"
+        raw_obj = _extract_json_obj(raw_text)
+        if (
+            isinstance(raw_obj, dict)
+            and str(raw_obj.get("action", "")).lower() == "extract"
+        ):
+            raw_bb = raw_obj.get("bbox") or raw_obj.get("bbox_2d")
+            if isinstance(raw_bb, (list, tuple)) and len(raw_bb) == 4:
+                try:
+                    x1, y1, x2, y2 = (int(round(float(v))) for v in raw_bb)
+                    if x2 <= x1 or y2 <= y1:
+                        err_reason = (
+                            f"Degenerate zero-area bbox [{x1},{y1},{x2},{y2}] "
+                            "(y2<=y1 or x2<=x1) — do NOT extract here; scroll down instead."
+                        )
+                except (TypeError, ValueError):
+                    pass
         return (
             FrameAction(
                 action=str(parsed.get("action", "invalid")) if parsed else "invalid",
-                reason="Malformed or incomplete planner action JSON",
+                reason=err_reason,
                 raw_response=raw_text,
                 parse_ok=False,
             ),

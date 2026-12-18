@@ -632,3 +632,47 @@ def test_anchor_y_scroll_parsing_landing_scorer_and_spatial_memory():
     )
     assert viz["scroll"]["anchor_y"] == 755
     assert viz["scroll"]["target_y"] == 90
+
+
+@pytest.mark.asyncio
+async def test_supervisor_hint_never_truncated_and_degenerate_bbox_diagnosed():
+    from assistant.visual.steps import plan_frame_action
+
+    mem = CompactMemoryState(goal="Collect 30 posts", target_posts=30)
+    for i in range(5):
+        mem.recent_posts.append(
+            {
+                "id": f"id_{i}",
+                "author": f"r/subreddit_with_long_name_{i}",
+                "title": "A fairly verbose title to push total length way over max_chars "
+                + str(i),
+                "is_ad": "post",
+            }
+        )
+    mem.stall_warning = "Retry 1/2: Degenerate zero-area bbox [238,340,700,340]"
+    mem.supervisor_hint = 'SCROLL DOWN NOW: {"action":"scroll","anchor_y":360,"target_y":80,"reason":"reveal next"}'
+    rendered = mem.render_prompt_block(max_chars=360)
+    assert mem.stall_warning in rendered
+    assert mem.supervisor_hint in rendered
+
+    seen_temps: list[float] = []
+
+    class _DegenerateVlm:
+        async def generate(self, messages, images, **kwargs):
+            seen_temps.append(
+                kwargs.get("generation_params", {}).get("temperature", -1)
+            )
+            return {
+                "status": "success",
+                "text": '{"action": "extract", "bbox": [238, 340, 700, 340], "reason": "bad"}',
+            }
+
+    act, _ = await plan_frame_action(
+        _DegenerateVlm(),
+        _make_textured_frame(0),
+        mem,
+        temperature=0.25,
+    )
+    assert not act.parse_ok
+    assert "Degenerate zero-area bbox" in act.reason
+    assert seen_temps == [0.25]

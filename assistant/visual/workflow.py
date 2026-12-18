@@ -827,7 +827,9 @@ class VisualWorkflowRunner:
 
         collected: list[ExtractedPost] = []
         seen_keys: set[str] = set()
-        scroller = CalibratedVisualScroller(max_step_viewport_ratio=0.80)
+        scroller = CalibratedVisualScroller(
+            max_step_viewport_ratio=0.80, max_delta_y=1600
+        )
         memory = CompactMemoryState(
             goal=f"Collect {target_posts} posts from {source_name} (keep & mark ads with is_ad)",
             target_posts=target_posts,
@@ -904,6 +906,9 @@ class VisualWorkflowRunner:
                 if active_cp:
                     self._kv_attempts += 1
                 planner_prompt = self.policy.prompt_for("plan_frame_action")
+                retry_temp = (
+                    0.25 if (memory.stall_warning or memory.supervisor_hint) else 0.0
+                )
                 action, plan_res = await plan_frame_action(
                     self.vlm,
                     frame,
@@ -913,6 +918,7 @@ class VisualWorkflowRunner:
                     system_prompt=self.policy.system_prompt,
                     question_prompt=planner_prompt,
                     use_adapter=self._use_adapter,
+                    temperature=retry_temp,
                 )
                 if plan_res.get("cache_hit"):
                     self._kv_hits += 1
@@ -975,8 +981,8 @@ class VisualWorkflowRunner:
 
                 if not action.parse_ok:
                     memory.last_action = "invalid"
-                    memory.last_outcome = "Malformed action JSON"
-                    no_progress_reason = (
+                    memory.last_outcome = action.reason or "Malformed action JSON"
+                    no_progress_reason = action.reason or (
                         "Planner emitted malformed or incomplete JSON — reply with one valid "
                         "extract, scroll, click, press_key, or done JSON object."
                     )

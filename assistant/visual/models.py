@@ -441,39 +441,54 @@ class CompactMemoryState:
             self.already_read_above_y_0_1000 = None
         self.extracted_bboxes_this_frame = []
 
-    def render_prompt_block(self, max_chars: int = 960) -> str:
-        lines = [
+    def render_prompt_block(self, max_chars: int = 1100) -> str:
+        header = [
             "COMPACT MEMORY STATE (1-frame steering — 0..1000 vertical grid):",
             f"- Goal: {self.goal} ({self.collected_count}/{self.target_posts} collected)",
             f"- Last action: {self.last_action} -> {self.last_outcome}",
         ]
         if self.last_scroll_dy_px is not None:
             sh = self.last_scroll_shift_0_1000 or 0
-            lines.append(
+            header.append(
                 f"- Last measured scroll: dy_px={self.last_scroll_dy_px:+.0f}px "
                 f"(content shifted {sh:+d} grid units upward)"
             )
         if self.extracted_bboxes_this_frame:
             bb_txt = ", ".join(str(b) for b in self.extracted_bboxes_this_frame)
-            lines.append(
+            header.append(
                 f"- Already extracted on THIS screenshot (do NOT re-extract): {bb_txt}"
             )
         if self.already_read_above_y_0_1000 is not None:
-            lines.append(
+            header.append(
                 f"- Prior-frame content above y≈{self.already_read_above_y_0_1000} "
                 "was already read (skip partial tails above it)."
             )
+
+        # High-priority recovery lines are NEVER truncated.
+        priority: list[str] = []
+        if self.stall_warning:
+            priority.append(f"- STALL WARNING: {self.stall_warning}")
+        if self.supervisor_hint:
+            priority.append(f"- SUPERVISOR HINT: {self.supervisor_hint}")
+
+        # Trim older recent_posts first so priority guidance stays completely intact.
+        recent_line = "- Recently extracted: none yet"
         if self.recent_posts:
-            recent_txt = "; ".join(
+            fixed_len = sum(len(s) + 1 for s in header + priority)
+            avail = max(80, max_chars - fixed_len - 25)
+            items = [
                 f"[{p['is_ad']}:{p['id']}] {p['author']} - {p['title']}"
                 for p in self.recent_posts
-            )
-            lines.append(f"- Recently extracted: {recent_txt}")
-        else:
-            lines.append("- Recently extracted: none yet")
-        if self.stall_warning:
-            lines.append(f"- STALL WARNING: {self.stall_warning}")
-        if self.supervisor_hint:
-            lines.append(f"- SUPERVISOR HINT: {self.supervisor_hint}")
-        block = "\n".join(lines)
-        return block[:max_chars]
+            ]
+            kept: list[str] = []
+            used = 0
+            for item in reversed(items):
+                add_len = len(item) + (2 if kept else 0)
+                if kept and used + add_len > avail:
+                    break
+                kept.append(item)
+                used += add_len
+            kept.reverse()
+            recent_line = f"- Recently extracted: {'; '.join(kept)}"
+
+        return "\n".join(header + [recent_line] + priority)
