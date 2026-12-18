@@ -76,6 +76,24 @@ LOCATE_ELEMENT_TEMPLATE = (
     'Reply JSON: {{"bbox": [x1, y1, x2, y2], "found": true/false}}'
 )
 
+PLAN_FRAME_ACTION_QUESTION = (
+    "You are steering a visual feed reader one viewport at a time. Using the current screenshot "
+    "and the COMPACT MEMORY STATE below, choose EXACTLY ONE next action:\n"
+    '- "extract": pick the topmost full-width post card (including Promoted/Ad cards so they are '
+    "recorded with is_ad=true) whose header and main content are mostly visible and NOT already in "
+    '"Recently extracted". Ignore side-by-side carousel strips and bottom-clipped cards whose body is cut off.\n'
+    '  JSON: {"action": "extract", "bbox": [x1,y1,x2,y2], "reason": "short reason"}\n'
+    '- "scroll": advance the feed cleanly ("down" or "up", fraction 0.20..0.55) to bring the next '
+    "clipped or unseen post into view without overshooting.\n"
+    '  JSON: {"action": "scroll", "direction": "down", "fraction": 0.40, "reason": "short reason"}\n'
+    '- "click": click a benign UI control like "See more" or a dismiss close button (NEVER click ads, login, or CAPTCHAs).\n'
+    '  JSON: {"action": "click", "point": [x,y], "reason": "short reason"}\n'
+    '- "press_key": send a key like "Escape" to dismiss an overlay.\n'
+    '  JSON: {"action": "press_key", "key": "Escape", "reason": "short reason"}\n'
+    '- "done": stop when target count is reached or feed clearly ends.\n'
+    '  JSON: {"action": "done", "reason": "short reason"}'
+)
+
 
 # ── Shared Parsers & Geometry Helpers ───────────────────────────────────────
 
@@ -471,7 +489,22 @@ def anomalies_extract_post(
 
     if not title and not body:
         flags.append("empty_extraction")
-    if is_ad or _AD_TS_RE.match(ts) or _AD_HINT_RE.search(author):
+    raw_obj = extract_json_obj(raw_text) if raw_text else None
+    raw_ts = (
+        str(raw_obj.get("timestamp_text", "")).strip()
+        if isinstance(raw_obj, dict)
+        else ""
+    )
+    raw_is_ad = (
+        bool(raw_obj.get("is_ad", False)) if isinstance(raw_obj, dict) else is_ad
+    )
+    # Cleanly marked ads (is_ad=true, no "Ad" leaked into timestamp_text) are expected,
+    # NOT anomalies. Flag only when ad labels leaked into timestamp_text or went unmarked.
+    if (
+        _AD_TS_RE.match(ts)
+        or _AD_TS_RE.match(raw_ts)
+        or (not raw_is_ad and _AD_HINT_RE.search(author))
+    ):
         flags.append("promoted_ad_extracted")
     if not author and not title and body:
         flags.append("missing_header")
@@ -606,6 +639,140 @@ def anomalies_visual_scroll(result_text: str) -> list[str]:
     return flags
 
 
+_VALID_PLANNER_ACTIONS = ("extract", "scroll", "click", "press_key", "done")
+
+
+def parse_plan_frame_action(raw_text: str) -> tuple[dict[str, Any] | None, bool]:
+    parsed = extract_json_obj(raw_text)
+    if parsed is None:
+        return None, False
+    action = str(parsed.get("action", "")).strip().lower()
+    if action not in _VALID_PLANNER_ACTIONS:
+        return None, False
+
+    bbox = coerce_bbox(parsed.get("bbox") or parsed.get("bbox_2d"))
+    point: list[int] | None = None
+    raw_pt = parsed.get("point") or parsed.get("xy")
+    if isinstance(raw_pt, (list, tuple)) and len(raw_pt) == 2:
+        try:
+            point = [
+                max(0, min(1000, int(round(float(raw_pt[0]))))),
+                max(0, min(1000, int(round(float(raw_pt[1]))))),
+            ]
+        except (TypeError, ValueError):
+            point = None
+
+    direction = str(parsed.get("direction", "down")).strip().lower()
+    if direction not in ("down", "up"):
+        direction = "down"
+    try:
+        frac = float(parsed.get("fraction", 0.40))
+    except (TypeError, ValueError):
+        frac = 0.40
+    frac = max(0.10, min(0.75, frac))
+
+    key = str(parsed.get("key", "")).strip()
+    reason = str(parsed.get("reason", "")).strip()
+
+    valid = True
+    if action == "extract" and bbox is None:
+        valid = False
+    elif action == "click" and point is None:
+        valid = False
+    elif action == "press_key" and not key:
+        valid = False
+
+    out = {
+        "action": action,
+        "bbox": list(bbox) if bbox is not None else None,
+        "direction": direction,
+        "fraction": round(frac, 3),
+        "point": point,
+        "key": key,
+        "reason": reason,
+    }
+    return out, valid
+
+
+def anomalies_plan_frame_action(
+    parsed: dict[str, Any] | None, raw_text: str, meta: dict[str, Any]
+) -> list[str]:
+    if parsed is None:
+        return ["malformed_json"]
+    flags: list[str] = []
+    action = str(parsed.get("action", ""))
+    if action not in _VALID_PLANNER_ACTIONS:
+        flags.append("invalid_action")
+        return flags
+    if action == "extract":
+        bb = parsed.get("bbox")
+        if not bb or len(bb) != 4:
+            flags.append("extract_missing_bbox")
+        else:
+            w = bb[2] - bb[0]
+            h = bb[3] - bb[1]
+            if w < 260:
+                flags.append("carousel_narrow_card")
+            if h < 60:
+                flags.append("extract_too_short")
+            if bb[3] >= 985 and bb[1] >= 550:
+                flags.append("extract_bottom_clipped")
+    elif action == "click":
+        if not parsed.get("point"):
+            flags.append("click_missing_point")
+    elif action == "scroll":
+        if float(parsed.get("fraction", 0.40)) > 0.65:
+            flags.append("scroll_oversized_fraction")
+    elif action == "press_key":
+        if not parsed.get("key"):
+            flags.append("press_key_missing_key")
+    return flags
+
+
+def score_plan_frame_action(
+    parsed: dict[str, Any] | None, reference: dict[str, Any]
+) -> tuple[bool, float, str]:
+    if parsed is None:
+        return False, 0.0, "malformed_json"
+    action = str(parsed.get("action", "")).lower()
+    allowed = [str(a).strip().lower() for a in (reference.get("allowed_actions") or [])]
+    exp = str(reference.get("expected_action", "")).strip().lower()
+    if exp and exp not in allowed:
+        allowed.append(exp)
+    if allowed and action not in allowed:
+        return False, 0.0, f"expected={allowed} got={action}"
+
+    if action == "scroll" and reference.get("expected_direction"):
+        exp_dir = str(reference["expected_direction"]).strip().lower()
+        got_dir = str(parsed.get("direction", "")).strip().lower()
+        if got_dir != exp_dir:
+            return False, 0.0, f"direction expected={exp_dir} got={got_dir}"
+
+    if action == "extract":
+        bb = parsed.get("bbox")
+        if not bb or len(bb) != 4:
+            return False, 0.0, "extract_missing_bbox"
+        pb = (int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3]))
+        for fb in reference.get("forbidden_bboxes") or []:
+            if bbox_iou(pb, tuple(int(v) for v in fb)) >= 0.45:
+                return False, 0.0, "matched_forbidden_bbox"
+        if reference.get("gt_bbox_0_1000"):
+            gt = tuple(int(v) for v in reference["gt_bbox_0_1000"])
+            iou = bbox_iou(pb, gt)
+            min_iou = float(reference.get("min_iou", 0.40))
+            return iou >= min_iou, iou, f"extract iou={iou:.2f}"
+
+    if action == "click" and reference.get("gt_bbox_0_1000"):
+        pt = parsed.get("point")
+        if not pt or len(pt) != 2:
+            return False, 0.0, "click_missing_point"
+        gt = tuple(int(v) for v in reference["gt_bbox_0_1000"])
+        inside = gt[0] <= pt[0] <= gt[2] and gt[1] <= pt[1] <= gt[3]
+        return inside, 1.0 if inside else 0.0, f"click_in_box={inside}"
+
+    return True, 1.0, f"action={action}"
+
+
 # ── Subtask Registry ────────────────────────────────────────────────────────
 
 
@@ -660,6 +827,16 @@ SUBTASK_SPECS: dict[str, SubtaskSpec] = {
         parser=parse_locate_element,
         anomaly_detector=anomalies_locate_element,
         scorer=score_locate_element,
+        uses_crop_bbox=False,
+    ),
+    "plan_frame_action": SubtaskSpec(
+        name="plan_frame_action",
+        default_prompt=PLAN_FRAME_ACTION_QUESTION,
+        max_prompt_chars=1650,
+        max_new_tokens=180,
+        parser=parse_plan_frame_action,
+        anomaly_detector=anomalies_plan_frame_action,
+        scorer=score_plan_frame_action,
         uses_crop_bbox=False,
     ),
 }

@@ -66,6 +66,11 @@ class TerminalViewState(QObject):
     def sessionsWindowUrl(self) -> str:
         return f"{self._sessions_url}?mode=window"
 
+    @Property(str, notify=sessions_url_changed)
+    def agentVisionUrl(self) -> str:
+        origin = self._sessions_url.removesuffix("/sessions/")
+        return f"{origin}/agent-vision/"
+
     def set_sessions_port(self, port: int) -> None:
         url = f"http://127.0.0.1:{port}/sessions/"
         if self._sessions_url == url:

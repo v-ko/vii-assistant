@@ -67,6 +67,18 @@ def create_desktop_app(*, mount_web_app: bool = True) -> FastAPI:
     app = FastAPI(title="Screenshot Assistant API")
     app.add_middleware(_LoopbackHostMiddleware)
     app.include_router(router)
+    try:
+        from assistant.visual.archive import DEFAULT_ARCHIVE_DIR
+        from assistant.visual.inspector import AgentVisionState, create_inspector_app
+
+        vision_app = create_inspector_app(
+            AgentVisionState(),
+            archive_dir=DEFAULT_ARCHIVE_DIR,
+            live_upstream_url="http://127.0.0.1:8765",
+        )
+        app.mount("/agent-vision", vision_app, name="agent_vision")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not mount /agent-vision inspector: %s", exc)
     if mount_web_app:
         if WEB_APP_DIST.is_dir():
             # Each page is a folder with an index.html, for example /phone-link/.

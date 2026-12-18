@@ -54,29 +54,81 @@ class VlmClient:
             return resp.json()
 
     async def load_model(
-        self, model_key: str, *, wait: bool = True, timeout_s: float = 180.0
+        self,
+        model_key: str,
+        *,
+        wait: bool = True,
+        timeout_s: float = 180.0,
+        switch_stall_s: float = 12.0,
+        poll_interval_s: float = 1.5,
     ) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                f"{self.base_url}/model", json={"model_key": model_key}
+        # Explicitly unload any different loaded model first (critical for GGUF -> PyTorch switches)
+        try:
+            cur = (await self.status()).get("model", {})
+        except Exception:  # noqa: BLE001
+            cur = {}
+        if cur.get("state") == "loaded" and cur.get("model_key") == model_key:
+            return cur
+        if cur.get("state") == "loaded" and cur.get("model_key") not in (
+            None,
+            "",
+            model_key,
+        ):
+            log.info(
+                "Unloading previous model %r before switching to %r",
+                cur.get("model_key"),
+                model_key,
             )
-            resp.raise_for_status()
-            data = resp.json()
+            await self.unload_model()
+
+        async def _post_load() -> dict[str, Any]:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    f"{self.base_url}/model", json={"model_key": model_key}
+                )
+                resp.raise_for_status()
+                return resp.json()
+
+        data = await _post_load()
         if not wait:
             return data
 
-        deadline = time.monotonic() + timeout_s
+        start = time.monotonic()
+        last_post_at = start
+        deadline = start + timeout_s
+        retried_switch = False
+
         while time.monotonic() < deadline:
             st = (await self.status()).get("model", {})
-            if st.get("state") == "loaded" and st.get("model_key") == model_key:
+            state = st.get("state")
+            loaded_key = st.get("model_key")
+            if state == "loaded" and loaded_key == model_key:
                 return st
-            if st.get("state") == "unloaded":
-                # Give background task a moment on very first poll
-                if time.monotonic() > deadline - timeout_s + 5.0:
+            elapsed_since_post = time.monotonic() - last_post_at
+            if state == "loaded" and loaded_key not in (None, "", model_key):
+                if elapsed_since_post >= switch_stall_s:
+                    if not retried_switch:
+                        log.warning(
+                            "desk stayed on %r for %.1fs after load request; forcing unload + retry for %r",
+                            loaded_key,
+                            elapsed_since_post,
+                            model_key,
+                        )
+                        retried_switch = True
+                        await self.unload_model()
+                        await _post_load()
+                        last_post_at = time.monotonic()
+                        continue
                     raise RuntimeError(
-                        f"Model {model_key!r} failed to load (state=unloaded)"
+                        f"desk remained loaded with {loaded_key!r} instead of switching to {model_key!r}"
                     )
-            await asyncio.sleep(1.5)
+            if state == "unloaded" and elapsed_since_post >= max(
+                5.0, switch_stall_s / 2.0
+            ):
+                raise RuntimeError(
+                    f"Model {model_key!r} failed to load (state=unloaded)"
+                )
+            await asyncio.sleep(poll_interval_s)
         raise TimeoutError(f"Timed out waiting for model {model_key!r} to load")
 
     async def unload_model(self) -> dict[str, Any]:

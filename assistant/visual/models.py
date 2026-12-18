@@ -345,3 +345,87 @@ class ScrollEstimate:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class FrameAction:
+    """Typed single-step steering decision emitted by the Row B VLM Frame Planner."""
+
+    action: str  # extract | scroll | click | press_key | done
+    bbox_0_1000: tuple[int, int, int, int] | None = None
+    direction: str = "down"  # down | up
+    fraction: float = 0.40
+    point_0_1000: tuple[int, int] | None = None
+    key: str = ""
+    reason: str = ""
+    raw_response: str = ""
+    parse_ok: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "bbox": list(self.bbox_0_1000) if self.bbox_0_1000 else None,
+            "direction": self.direction,
+            "fraction": round(self.fraction, 3),
+            "point": list(self.point_0_1000) if self.point_0_1000 else None,
+            "key": self.key,
+            "reason": self.reason,
+            "parse_ok": self.parse_ok,
+        }
+
+
+@dataclass
+class CompactMemoryState:
+    """~150-token rolling text memory for the conservative 1-frame VLM steering loop."""
+
+    goal: str
+    target_posts: int
+    collected_count: int = 0
+    recent_posts: list[dict[str, str]] = field(default_factory=list)
+    last_action: str = "open_url"
+    last_outcome: str = "Feed loaded and settled."
+    last_scroll_dy_px: float | None = None
+    stall_warning: str = ""
+    supervisor_hint: str = ""
+    max_recent: int = 5
+
+    def record_extracted_post(self, post: ExtractedPost) -> None:
+        self.collected_count += 1
+        title_snippet = (
+            (post.title or post.body_text or "")[:64].replace("\n", " ").strip()
+        )
+        self.recent_posts.append(
+            {
+                "id": post.post_id or post.post_key[:10],
+                "author": (post.author or "")[:28],
+                "title": title_snippet,
+                "is_ad": "ad" if post.is_ad else "post",
+            }
+        )
+        if len(self.recent_posts) > self.max_recent:
+            self.recent_posts = self.recent_posts[-self.max_recent :]
+
+    def render_prompt_block(self, max_chars: int = 780) -> str:
+        lines = [
+            "COMPACT MEMORY STATE (1-frame steering — no prior screenshots):",
+            f"- Goal: {self.goal} ({self.collected_count}/{self.target_posts} collected)",
+            f"- Last action: {self.last_action} -> {self.last_outcome}",
+        ]
+        if self.last_scroll_dy_px is not None:
+            lines.append(
+                f"- Last measured scroll: dy_px={self.last_scroll_dy_px:+.0f}px"
+            )
+        if self.recent_posts:
+            recent_txt = "; ".join(
+                f"[{p['is_ad']}:{p['id']}] {p['author']} - {p['title']}"
+                for p in self.recent_posts
+            )
+            lines.append(f"- Recently extracted (do NOT re-extract): {recent_txt}")
+        else:
+            lines.append("- Recently extracted: none yet")
+        if self.stall_warning:
+            lines.append(f"- STALL WARNING: {self.stall_warning}")
+        if self.supervisor_hint:
+            lines.append(f"- SUPERVISOR HINT: {self.supervisor_hint}")
+        block = "\n".join(lines)
+        return block[:max_chars]

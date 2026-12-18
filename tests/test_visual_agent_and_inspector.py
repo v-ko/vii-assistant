@@ -1,0 +1,585 @@
+"""Tests for upgraded Agent Vision inspector, Vii /agent-vision mount, Row B VLM Frame Planner, and stall recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from assistant.visual.archive import TrajectoryArchive
+from assistant.visual.curator_bridge import CuratorBridge
+from assistant.visual.inspector import (
+    AgentVisionState,
+    build_tool_viz,
+    create_inspector_app,
+)
+from assistant.visual.models import CapturedFrame, CompactMemoryState
+from assistant.visual.subtasks import (
+    anomalies_plan_frame_action,
+    get_subtask_spec,
+    parse_plan_frame_action,
+    score_plan_frame_action,
+)
+from assistant.visual.supervision import (
+    LiveSupervisionGate,
+    audit_branch,
+    compare_run_branches,
+)
+from assistant.visual.workflow import VisualWorkflowRunner
+
+os.environ["VII_DISABLE_DESKTOP_ALERTS"] = "1"
+
+
+def _make_textured_frame(
+    offset_y: int = 0, w: int = 640, h: int = 480
+) -> CapturedFrame:
+    """Create a richly textured synthetic feed frame that shifts vertically with ``offset_y``."""
+    img = Image.new("RGB", (w, h), (245, 247, 250))
+    draw = ImageDraw.Draw(img)
+    # Top nav bar
+    draw.rectangle([0, 0, w, 40], fill=(30, 41, 59))
+    for i in range(6):
+        y0 = 60 + i * 180 - offset_y
+        if y0 + 140 < 40 or y0 > h:
+            continue
+        col = (220 - (i * 25) % 90, 230 - (i * 15) % 80, 245)
+        draw.rectangle(
+            [90, y0, w - 90, y0 + 145], fill=col, outline=(100, 116, 139), width=2
+        )
+        for stripe in range(4):
+            sy = y0 + 20 + stripe * 28
+            draw.line(
+                [(110, sy), (w - 130 - (i * 17 + stripe * 19) % 120, sy)],
+                fill=(51, 65, 85),
+                width=4,
+            )
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return CapturedFrame(
+        png_bytes=buf.getvalue(),
+        raw_width=w,
+        raw_height=h,
+        logical_width=w,
+        logical_height=h,
+        dpr=1.0,
+        timestamp=0.0,
+    )
+
+
+class _ScriptedSurface:
+    def __init__(self, *, allow_scroll: bool = True) -> None:
+        self.offset_y = 0
+        self.allow_scroll = allow_scroll
+        self.actions: list[tuple[str, Any]] = []
+
+    async def open_url(self, url: str) -> None:
+        self.actions.append(("open_url", url))
+
+    async def capture(self) -> CapturedFrame:
+        return _make_textured_frame(self.offset_y)
+
+    async def wait_visual_settle(self, **kwargs) -> CapturedFrame:
+        return _make_textured_frame(self.offset_y)
+
+    async def scroll(self, x: int, y: int, delta_y: int, steps: int = 4) -> None:
+        self.actions.append(("scroll", delta_y))
+        if self.allow_scroll:
+            # delta_y < 0 scrolls down -> increases offset_y
+            self.offset_y = max(0, self.offset_y + (-1 if delta_y < 0 else 1) * 180)
+
+    async def click(self, x: int, y: int, button: str = "left") -> None:
+        self.actions.append(("click", (x, y)))
+
+    async def press_key(self, key: str, modifiers=None) -> None:
+        self.actions.append(("press_key", key))
+        if key == "Escape":
+            self.offset_y += 20  # simulate overlay dismissal changing frame
+
+    async def probe_link_at(self, x: int, y: int) -> str:
+        slot = (self.offset_y + y) // 160
+        return f"https://www.reddit.com/r/LocalLLaMA/comments/abc{slot:03d}/demo_post/"
+
+    async def close(self) -> None:
+        pass
+
+
+class _ScriptedVlm:
+    def __init__(self, handler) -> None:
+        self._handler = handler
+        self.calls: list[dict[str, Any]] = []
+        self._checkpoints: set[str] = set()
+
+    async def create_checkpoint(self, cp_id, messages, images, **kwargs):
+        self._checkpoints.add(cp_id)
+        return {"status": "ok", "stored": True, "checkpoint_id": cp_id}
+
+    async def delete_checkpoint(self, cp_id):
+        self._checkpoints.discard(cp_id)
+        return {"status": "ok"}
+
+    async def generate(self, messages, images, **kwargs):
+        q_text = ""
+        for m in reversed(messages):
+            if m.get("role") == "user":
+                for c in m.get("content", []):
+                    if c.get("type") == "text":
+                        q_text = c.get("text", "")
+                        break
+                if q_text:
+                    break
+        cp = kwargs.get("checkpoint_id")
+        hit = bool(cp and cp in self._checkpoints)
+        self.calls.append({"question": q_text, "checkpoint_id": cp, "cache_hit": hit})
+        reply_text = self._handler(q_text, len(self.calls))
+        return {"status": "success", "text": reply_text, "cache_hit": hit}
+
+
+def test_plan_frame_action_subtask_contract():
+    spec = get_subtask_spec("plan_frame_action")
+    assert spec.max_prompt_chars >= len(spec.default_prompt)
+
+    parsed, ok = parse_plan_frame_action(
+        '{"action": "extract", "bbox": [120, 140, 880, 520], "reason": "top complete post"}'
+    )
+    assert ok and parsed is not None
+    assert parsed["action"] == "extract"
+    assert anomalies_plan_frame_action(parsed, "", {}) == []
+
+    passed, score, _ = score_plan_frame_action(
+        parsed,
+        {
+            "expected_action": "extract",
+            "gt_bbox_0_1000": [110, 130, 890, 530],
+            "min_iou": 0.6,
+        },
+    )
+    assert passed and score > 0.8
+
+    # Narrow carousel card flagged as anomaly
+    narrow, ok2 = parse_plan_frame_action(
+        '{"action": "extract", "bbox": [100, 200, 260, 500], "reason": "carousel"}'
+    )
+    assert ok2
+    assert "carousel_narrow_card" in anomalies_plan_frame_action(narrow, "", {})
+
+    # Forbidden bbox fails scorer
+    bad_ok, _, reason = score_plan_frame_action(
+        parsed,
+        {
+            "expected_action": "extract",
+            "forbidden_bboxes": [[120, 140, 880, 520]],
+        },
+    )
+    assert not bad_ok and "forbidden" in reason
+
+
+def test_build_tool_viz_and_inspector_endpoints(tmp_path: Path):
+    viz_det = build_tool_viz(
+        "detect_visible_posts",
+        {},
+        "Detected 2",
+        json.dumps(
+            {
+                "posts": [
+                    {"bbox": [100, 120, 900, 420], "completeness": "complete"},
+                    {"bbox": [100, 450, 900, 980], "completeness": "clipped_bottom"},
+                ]
+            }
+        ),
+    )
+    assert viz_det["kind"] == "detect"
+    assert len(viz_det["boxes"]) == 2
+    assert viz_det["boxes"][1]["dashed"] is True
+
+    viz_plan = build_tool_viz(
+        "plan_frame_action",
+        {},
+        "scroll down 40%",
+        json.dumps({"action": "scroll", "direction": "down", "fraction": 0.4}),
+    )
+    assert viz_plan["kind"] == "planner"
+    assert viz_plan["scroll"]["direction"] == "down"
+
+    viz_ext = build_tool_viz(
+        "extract_post",
+        {"post_url": "https://reddit.com/r/x/comments/zz123/t/", "post_id": "zz123"},
+        "ok",
+        json.dumps(
+            {
+                "is_ad": True,
+                "author": "u/sponsor",
+                "title": "Ad Headline",
+                "body_text": "Promo body",
+                "vote_count": "1.2k",
+                "title_bbox": [50, 80, 700, 160],
+            }
+        ),
+    )
+    assert viz_ext["post_preview"]["is_ad"] is True
+    assert viz_ext["post_preview"]["post_id"] == "zz123"
+    assert any(b["text"] == "Promoted" for b in viz_ext["badges"])
+
+    # Live per-step frame ring + HTML rendering
+    archive = TrajectoryArchive(tmp_path / "traj")
+    state = AgentVisionState(workflow="feed_gather", status="running")
+    frame = _make_textured_frame(0)
+    state.update_frame(frame)
+    state.add_step(
+        {
+            "seq": 1,
+            "name": "plan_frame_action",
+            "summary": "extract post",
+            "assistant_text": json.dumps(
+                {"action": "extract", "bbox": [100, 120, 900, 420], "reason": "top"}
+            ),
+        },
+        frame_png=frame.png_bytes,
+    )
+    app = create_inspector_app(state, archive=archive)
+    client = TestClient(app)
+
+    r_html = client.get("/")
+    assert r_html.status_code == 200
+    assert "timeline-slider" in r_html.text
+    assert "posts-drawer" in r_html.text
+    assert "viz-svg" in r_html.text
+
+    st_data = client.get("/api/state").json()
+    assert len(st_data["steps"]) == 1
+    fid = st_data["steps"][0]["frame_id"]
+    assert client.get(f"/api/frame/{fid}.png").status_code == 200
+    archive.close()
+
+
+def test_desktop_app_mounts_agent_vision_and_view_state_url():
+    from assistant.server.desktop_server import create_desktop_app
+
+    app = create_desktop_app(mount_web_app=False)
+    client = TestClient(app, base_url="http://127.0.0.1")
+    resp = client.get("/agent-vision/")
+    assert resp.status_code == 200
+    assert "timeline-slider" in resp.text
+    assert "Agent Vision" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_agent_mode_collects_posts_and_marks_ads(tmp_path: Path):
+    archive = TrajectoryArchive(tmp_path / "traj")
+    bridge = CuratorBridge(tmp_path / "out", push_enabled=False)
+    surface = _ScriptedSurface(allow_scroll=True)
+
+    planner_calls = {"n": 0}
+    extract_calls = {"n": 0}
+
+    def handler(q: str, call_idx: int) -> str:
+        if "Classify the current browser screenshot" in q:
+            return json.dumps(
+                {"state": "feed_ready", "confidence": 0.95, "reason": "feed visible"}
+            )
+        if "COMPACT MEMORY STATE" in q:
+            planner_calls["n"] += 1
+            n = planner_calls["n"]
+            if n == 1:
+                return json.dumps(
+                    {
+                        "action": "extract",
+                        "bbox": [140, 125, 860, 420],
+                        "reason": "first post",
+                    }
+                )
+            if n == 2:
+                return json.dumps(
+                    {
+                        "action": "extract",
+                        "bbox": [140, 500, 860, 795],
+                        "reason": "promoted ad below",
+                    }
+                )
+            if n == 3:
+                return json.dumps(
+                    {
+                        "action": "scroll",
+                        "direction": "down",
+                        "fraction": 0.40,
+                        "reason": "next cards",
+                    }
+                )
+            return json.dumps({"action": "done", "reason": "all done"})
+        if "close-up crop of ONE social post" in q:
+            extract_calls["n"] += 1
+            if extract_calls["n"] == 1:
+                return json.dumps(
+                    {
+                        "is_ad": False,
+                        "author": "r/LocalLLaMA",
+                        "timestamp_text": "2 hr. ago",
+                        "vote_count": "412",
+                        "title": "Qwen3-VL 4B visual steering test",
+                        "body_text": "Works on one frame with compact memory.",
+                        "title_bbox": [40, 60, 820, 150],
+                        "media_bboxes": [],
+                    }
+                )
+            return json.dumps(
+                {
+                    "is_ad": True,
+                    "author": "u/cloud_sponsor",
+                    "timestamp_text": "",
+                    "vote_count": "",
+                    "title": "Try Sponsored GPU Cloud",
+                    "body_text": "Fast GPUs for inference.",
+                    "title_bbox": [40, 60, 760, 150],
+                    "media_bboxes": [],
+                }
+            )
+        return json.dumps({"ok": True})
+
+    vlm = _ScriptedVlm(handler)
+    runner = VisualWorkflowRunner(
+        surface=surface,
+        vlm=vlm,
+        archive=archive,
+        bridge=bridge,
+        model_key="qwen3_vl_4b",
+        pace_delay_s=0.0,
+    )
+    res = await runner.run_feed_gather(
+        url="https://www.reddit.com",
+        platform="reddit",
+        source_name="reddit",
+        target_posts=3,
+        max_steps=10,
+        mode="agent",
+    )
+
+    assert res.status == "end_of_feed"
+    assert len(res.posts) == 2
+    assert res.posts[0].is_ad is False
+    assert res.posts[0].vote_count_num == 412
+    assert res.posts[1].is_ad is True  # Ad kept and explicitly marked!
+    assert res.kv_cache_hits >= 2  # Planner reused Step 4 KV checkpoint!
+
+    audit = audit_branch(archive, res.branch_name)
+    assert audit["mode"] == "agent"
+    assert "plan_frame_action" in audit["by_subtask"]
+    assert audit["by_subtask"]["plan_frame_action"]["clean"] == 4
+
+    # Inspector /api/branch exposes structured posts + tool_viz for archived agent branch
+    app = create_inspector_app(AgentVisionState(), archive=archive)
+    client = TestClient(app)
+    br = client.get(f"/api/branch?name={res.branch_name}").json()
+    assert len(br["posts"]) == 2
+    assert br["posts"][1]["is_ad"] is True
+    assert any(s["name"] == "plan_frame_action" for s in br["timeline"])
+
+    # Paired A/B branch comparison helper
+    cmp = compare_run_branches(archive, res.branch_name, res.branch_name)
+    assert cmp["delta_b_minus_a"]["posts_collected"] == 0
+    archive.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_stall_recovery_memory_warning_then_live_supervisor(tmp_path: Path):
+    """Stall triggers Tier 1 memory warning retries -> Tier 2 Live Supervisor hint (NEVER simple fallback)."""
+    archive = TrajectoryArchive(tmp_path / "traj")
+    bridge = CuratorBridge(tmp_path / "out", push_enabled=False)
+    surface = _ScriptedSurface(allow_scroll=False)  # scroll moves 0px!
+    vision_state = AgentVisionState()
+    gate = LiveSupervisionGate(
+        mode="on-anomaly", timeout_s=5.0, vision_state=vision_state
+    )
+
+    seen_stall_warnings: list[str] = []
+    seen_supervisor_hints: list[str] = []
+
+    def handler(q: str, call_idx: int) -> str:
+        if "Classify the current browser screenshot" in q:
+            return json.dumps(
+                {"state": "feed_ready", "confidence": 0.95, "reason": "ready"}
+            )
+        if "COMPACT MEMORY STATE" in q:
+            if "STALL WARNING:" in q:
+                seen_stall_warnings.append(q)
+            if "SUPERVISOR HINT:" in q:
+                seen_supervisor_hints.append(q)
+                return json.dumps(
+                    {"action": "done", "reason": "followed supervisor hint to stop"}
+                )
+            # Keep trying scroll down (which moves 0px) until supervisor intervenes
+            return json.dumps(
+                {
+                    "action": "scroll",
+                    "direction": "down",
+                    "fraction": 0.4,
+                    "reason": "try scrolling",
+                }
+            )
+        return json.dumps({})
+
+    async def _resolve_supervisor():
+        for _ in range(100):
+            if vision_state.pending_supervision is not None:
+                vision_state.resolve_supervision_decision(
+                    {
+                        "action": "retry_privileged",
+                        "privileged_hint": "Feed is at bottom; emit done.",
+                    }
+                )
+                return
+            await asyncio.sleep(0.02)
+
+    vlm = _ScriptedVlm(handler)
+    runner = VisualWorkflowRunner(
+        surface=surface,
+        vlm=vlm,
+        archive=archive,
+        bridge=bridge,
+        vision_state=vision_state,
+        supervision_gate=gate,
+        model_key="qwen3_vl_4b",
+        pace_delay_s=0.0,
+    )
+    resolver_task = asyncio.create_task(_resolve_supervisor())
+    res = await runner.run_feed_gather(
+        url="https://www.reddit.com",
+        target_posts=3,
+        max_steps=8,
+        mode="agent",
+    )
+    await resolver_task
+
+    assert res.status == "end_of_feed"
+    assert len(seen_stall_warnings) == 2  # Tier 1 gave exactly 2 on-policy retries
+    assert len(seen_supervisor_hints) == 1  # Tier 2 escalated to Live Supervisor!
+    # Verify NO silent fallback to Row A detect_visible_posts occurred
+    assert not any(
+        "Identify every visible social post" in c["question"] for c in vlm.calls
+    )
+    archive.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_stall_escalates_like_captcha_when_no_supervisor(tmp_path: Path):
+    """Without a live supervisor or interactive human resume, 3 stalls stop cleanly as 'stalled'."""
+    archive = TrajectoryArchive(tmp_path / "traj")
+    bridge = CuratorBridge(tmp_path / "out", push_enabled=False)
+    surface = _ScriptedSurface(allow_scroll=False)
+    vision_state = AgentVisionState()
+
+    def handler(q: str, call_idx: int) -> str:
+        if "Classify the current browser screenshot" in q:
+            return json.dumps(
+                {"state": "feed_ready", "confidence": 0.95, "reason": "ready"}
+            )
+        return json.dumps(
+            {
+                "action": "scroll",
+                "direction": "down",
+                "fraction": 0.4,
+                "reason": "stuck",
+            }
+        )
+
+    runner = VisualWorkflowRunner(
+        surface=surface,
+        vlm=_ScriptedVlm(handler),
+        archive=archive,
+        bridge=bridge,
+        vision_state=vision_state,
+        interactive_human_resume=False,
+        pace_delay_s=0.0,
+    )
+    res = await runner.run_feed_gather(
+        url="https://www.reddit.com",
+        target_posts=3,
+        max_steps=8,
+        mode="agent",
+    )
+    assert res.status == "stalled"
+    assert vision_state.human_alert is not None
+    archive.close()
+
+
+@pytest.mark.asyncio
+async def test_vlm_client_load_model_unloads_previous_and_fails_fast_if_stuck(
+    monkeypatch,
+):
+    from assistant.visual.vlm_client import VlmClient
+
+    client = VlmClient("http://127.0.0.1:19999")
+    calls: list[tuple[str, Any]] = []
+    status_seq = [
+        {"model": {"state": "loaded", "model_key": "qwen3_6_35b_a3b_gguf"}},
+        # After first POST, still stuck on old model
+        {"model": {"state": "loaded", "model_key": "qwen3_6_35b_a3b_gguf"}},
+        # After forced unload + retry POST, finally switches!
+        {"model": {"state": "loaded", "model_key": "qwen3_vl_4b"}},
+    ]
+
+    async def fake_status():
+        calls.append(("status", None))
+        return status_seq.pop(0) if len(status_seq) > 1 else status_seq[0]
+
+    async def fake_unload():
+        calls.append(("unload", None))
+        return {"status": "ok"}
+
+    class _FakeResp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"status": "accepted"}
+
+    class _FakeAsyncClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None):
+            calls.append(("post", json))
+            return _FakeResp()
+
+    monkeypatch.setattr(client, "status", fake_status)
+    monkeypatch.setattr(client, "unload_model", fake_unload)
+    monkeypatch.setattr(
+        "assistant.visual.vlm_client.httpx.AsyncClient", _FakeAsyncClient
+    )
+
+    st = await client.load_model(
+        "qwen3_vl_4b",
+        wait=True,
+        timeout_s=5.0,
+        switch_stall_s=0.0,
+        poll_interval_s=0.01,
+    )
+    assert st["model_key"] == "qwen3_vl_4b"
+    assert [c[0] for c in calls].count("unload") == 2  # initial unload + stall retry
+    assert [c[0] for c in calls].count("post") == 2
+
+
+def test_pick_available_port_falls_back_when_occupied():
+    import socket
+
+    from assistant.visual.cli import _pick_available_port
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        busy_port = occupied.getsockname()[1]
+        picked = _pick_available_port("127.0.0.1", busy_port, max_tries=5)
+        assert picked is not None
+        assert picked != busy_port
+        assert picked > busy_port

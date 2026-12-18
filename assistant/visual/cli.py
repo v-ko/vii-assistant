@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import socket
 import threading
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from assistant.visual.registry import DEFAULT_POLICY_DIR, PolicyRegistry
 from assistant.visual.supervision import (
     LiveSupervisionGate,
     audit_branch,
+    compare_run_branches,
     replay_step_privileged,
     seed_safety_invariants,
 )
@@ -37,6 +39,20 @@ from assistant.visual.vlm_client import DEFAULT_INFERENCE_URL, VlmClient
 from assistant.visual.workflow import VisualWorkflowRunner
 
 log = logging.getLogger(__name__)
+
+
+def _pick_available_port(
+    host: str, preferred: int, *, max_tries: int = 10
+) -> int | None:
+    """Return ``preferred`` if free, else the next free port in range, else ``None``."""
+    for candidate in range(preferred, preferred + max_tries):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((host, candidate))
+                return candidate
+            except OSError:
+                continue
+    return None
 
 
 def _parse_bbox_opt(raw: str | None) -> tuple[int, int, int, int] | None:
@@ -128,6 +144,20 @@ def audit_run(archive_dir: str, branch: str, json_out: bool) -> None:
                 f"  [FLAG] step {u['seq']:03d} {u['subtask']:<20} tags={u['anomalies']} "
                 f"img={u['image_path']}"
             )
+    finally:
+        archive.close()
+
+
+@main.command("compare-branches")
+@click.option("--branch-a", required=True, help="Baseline branch (e.g. --mode simple).")
+@click.option("--branch-b", required=True, help="Candidate branch (e.g. --mode agent).")
+@click.option("--archive-dir", default=str(DEFAULT_ARCHIVE_DIR))
+def compare_branches_cmd(branch_a: str, branch_b: str, archive_dir: str) -> None:
+    """Compare two archived trajectory branches side by side (paired A/B eval)."""
+    archive = TrajectoryArchive(archive_dir)
+    try:
+        report = compare_run_branches(archive, branch_a, branch_b)
+        click.echo(json.dumps(report, indent=2, ensure_ascii=False))
     finally:
         archive.close()
 
@@ -507,6 +537,12 @@ def login_browser(url: str) -> None:
 @click.option("--max-posts", default=5, type=int)
 @click.option("--max-steps", default=16, type=int)
 @click.option(
+    "--mode",
+    type=click.Choice(["simple", "agent"]),
+    default="simple",
+    help="Pipeline mode: 'simple' (Row A default) or 'agent' (Row B 1-frame VLM planner).",
+)
+@click.option(
     "--model", "model_key", default="", help="Override active policy model_key."
 )
 @click.option(
@@ -557,6 +593,7 @@ def run_feed(
     source_name: str,
     max_posts: int,
     max_steps: int,
+    mode: str,
     model_key: str,
     policy_version: str,
     policy_dir: str,
@@ -603,15 +640,29 @@ def run_feed(
         vision_state.bind_loop(asyncio.get_running_loop())
 
         if inspector_port > 0:
-            app = create_inspector_app(vision_state, archive=archive)
-            server = uvicorn.Server(
-                uvicorn.Config(
-                    app, host="127.0.0.1", port=inspector_port, log_level="warning"
+            bound_port = _pick_available_port("127.0.0.1", inspector_port)
+            if bound_port is None:
+                click.echo(
+                    f"WARNING: Inspector port {inspector_port} (and fallbacks) already in use; "
+                    "continuing without live Agent Vision server.",
+                    err=True,
                 )
-            )
-            t = threading.Thread(target=server.run, daemon=True)
-            t.start()
-            click.echo(f"Agent Vision live at http://127.0.0.1:{inspector_port}")
+            else:
+                if bound_port != inspector_port:
+                    click.echo(
+                        f"WARNING: Inspector port {inspector_port} is already in use; "
+                        f"binding live Agent Vision to http://127.0.0.1:{bound_port} instead.",
+                        err=True,
+                    )
+                app = create_inspector_app(vision_state, archive=archive)
+                server = uvicorn.Server(
+                    uvicorn.Config(
+                        app, host="127.0.0.1", port=bound_port, log_level="warning"
+                    )
+                )
+                t = threading.Thread(target=server.run, daemon=True)
+                t.start()
+                click.echo(f"Agent Vision live at http://127.0.0.1:{bound_port}")
 
         driver = QtWebEngineVisualDriver(visible=visible)
         driver.start_event_pump()
@@ -655,8 +706,10 @@ def run_feed(
                 source_name=source_name,
                 target_posts=max_posts,
                 max_steps=max_steps,
+                mode=mode,
             )
             summary = res.summary_dict()
+            summary["mode"] = mode
             summary["policy_version"] = policy.version_id
             summary["adapter_name"] = policy.adapter_name
             if push_curator:

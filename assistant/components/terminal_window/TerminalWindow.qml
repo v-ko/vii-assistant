@@ -33,6 +33,7 @@ Window {
     function _pushThemeToSessionsView() {
         let mode = root.paletteIsDark ? "dark" : "light"
         sessionsView.runJavaScript("window.__viiSetTheme && window.__viiSetTheme(" + JSON.stringify(mode) + ");")
+        agentVisionView.runJavaScript("window.__viiSetTheme && window.__viiSetTheme(" + JSON.stringify(mode) + ");")
     }
 
     onPaletteIsDarkChanged: root._pushThemeToSessionsView()
@@ -154,23 +155,44 @@ Window {
                     onOpenDebug: debugPopup.open()
                 }
 
-                // Right pane: reserved Agent Vision panel (empty placeholder for now)
+                // Right pane: embedded Agent Vision inspector (live + SivKit archive)
                 Rectangle {
-                    id: agentVisionPlaceholder
+                    id: agentVisionPane
+                    objectName: "agentVisionPane"
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     Layout.preferredWidth: 1
                     Layout.minimumWidth: 0
                     radius: 4
-                    color: root.paletteIsDark ? "#111318" : "#f7f8fa"
+                    clip: true
+                    color: root.paletteIsDark ? "#0f131a" : "#f6f8fa"
                     border.color: palette.mid
                     border.width: 1
 
-                    Label {
-                        anchors.centerIn: parent
-                        text: "Agent Vision"
-                        color: root.paletteIsDark ? "#555b66" : "#8b949e"
-                        font.pixelSize: 13
+                    WebEngineView {
+                        id: agentVisionView
+                        anchors.fill: parent
+                        anchors.margins: 1
+                        backgroundColor: root.paletteIsDark ? "#0f131a" : "#f6f8fa"
+                        settings.forceDarkMode: false
+                        onNavigationRequested: function(request) {
+                            let targetUrl = request.url.toString()
+                            if (request.isMainFrame && !targetUrl.startsWith(terminalState.agentVisionUrl)) {
+                                request.reject()
+                                if (chatController) chatController.openInSystemBrowser(targetUrl)
+                            }
+                        }
+                        onNewWindowRequested: function(request) {
+                            if (chatController) {
+                                chatController.openInSystemBrowser(request.requestedUrl.toString())
+                            }
+                        }
+                        onLoadingChanged: function(loadReq) {
+                            if (loadReq.status === WebEngineView.LoadSucceededStatus) {
+                                root._pushThemeToSessionsView()
+                            }
+                        }
+                        url: terminalState ? terminalState.agentVisionUrl : ""
                     }
                 }
             }

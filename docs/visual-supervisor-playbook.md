@@ -41,7 +41,7 @@ Inspect:
 For each distinct failure mode in `flagged_units` (e.g., `promoted_ad_extracted`, `carousel_narrow_card`, `missing_header`, `title_missing_in_body`, `ocr_subreddit_prefix_glitch`, `empty_extraction`):
 1. Open the flagged step's screenshot (`image_path`) using your file reader to confirm what is visually on screen.
 2. Author the **minimal generalizing privileged guidance** (`--hint`) that teaches the general rule (NEVER copy the answer text or raw numbers!).
-   - Good hint: *"Skip any card labeled 'Promoted' or 'Ad', and ignore multi-column 'Suggested communities' carousel cards."*
+   - Good hint: *"Keep Promoted/Ad cards and set is_ad=true without putting 'Ad' in timestamp_text; ignore multi-column 'Suggested communities' carousel cards."*
    - Bad hint: *"Skip AdobeDocumentCloud at [246, 120, 700, 500]."*
 3. Run the counterfactual replay against the local VLM on `desk` and register it into the `ValidationStore`:
    ```bash
@@ -73,10 +73,11 @@ Check current validation pool & policy budgets:
   - Do **NOT** bloat prompts past budget or add brittle site-specific rules.
   - Once `verified_distillation_ready >= 15` (or a prompt hits its budget cap), flag **READY FOR OPSD LORA DISTILLATION** in your report so the Manager/User can schedule an explicit `self_distill.py` training run on `desk`.
 
-### 5. Concise Report Format
-Always report:
-- **Run & Policy**: `branch`, `policy_version`, `status`, `posts_collected`, `elapsed_s`
+### 5. Concise Report Format & Mandatory Reporting to Manager Thread
+Always include ALL of these sections in your final reply **and send the same summary back to the Manager thread (`61558920-00bd-4d2e-9726-bb203c38730b`) using `t3_thread_send`**:
+- **Run & Policy**: `branch`, `mode`, `model_key`, `policy_version`, `status`, `posts_collected`, `elapsed_s`, `kv_cache_hits`
+- **Infra / Runtime Incidents (NEVER omit)**: every technical snag encountered — model load/switch timeouts, `desk` VRAM/unload issues, port conflicts (`:8765`), Curator HTTP errors/outbox retries, or manual workarounds — even if a retry later succeeded (write `None` only if genuinely clean).
 - **Acceptance**: `post_acceptance_rate`, `step_acceptance_rate`, `scroll_summary`, `anomalies_by_tag`
-- **Curator**: pushed vs. outbox queue count
+- **Curator**: pushed vs. outbox queue count, `post_id` resolution rate
 - **Supervision Actions**: table of `privileged` replays (`seq`, `tag`, `privileged_passed`, `registered_example_id`), any candidate `PolicyVersion` validated/promoted
 - **Distillation & Escalation**: `val-stats` summary + whether Manager/User action is needed (CAPTCHA/login, code fix, or OPSD LoRA training).

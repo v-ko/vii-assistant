@@ -20,8 +20,10 @@ from assistant.experiments.evaluation import parse_bbox_from_response
 from assistant.visual.archive import TrajectoryArchive
 from assistant.visual.models import (
     CapturedFrame,
+    CompactMemoryState,
     DetectedPostRegion,
     ExtractedPost,
+    FrameAction,
     MediaCrop,
     PageState,
     PageStateAssessment,
@@ -33,11 +35,13 @@ from assistant.visual.scroll import frame_pixel_diff, is_blank_or_uniform_frame
 from assistant.visual.subtasks import (
     DETECT_POSTS_QUESTION,
     EXTRACT_POST_QUESTION,
+    PLAN_FRAME_ACTION_QUESTION,
     SHARED_VISUAL_SYSTEM_PROMPT,
     STATE_GATE_QUESTION,
     coerce_bbox as _coerce_bbox,
     extract_json_obj as _extract_json_obj,
     parse_extract_post,
+    parse_plan_frame_action,
 )
 from assistant.visual.vlm_client import VlmClient, resize_for_vlm
 
@@ -584,3 +588,66 @@ async def locate_element(
         if all(0 <= v <= 1000 for v in (x1, y1, x2, y2)) and x2 > x1 and y2 > y1:
             return (x1, y1, x2, y2), res
     return None, res
+
+
+async def plan_frame_action(
+    vlm: VlmClient,
+    frame: CapturedFrame,
+    memory: CompactMemoryState,
+    *,
+    vlm_image: Image.Image | None = None,
+    checkpoint_id: str | None = None,
+    system_prompt: str = SHARED_VISUAL_SYSTEM_PROMPT,
+    question_prompt: str = PLAN_FRAME_ACTION_QUESTION,
+    use_adapter: bool = False,
+) -> tuple[FrameAction, dict[str, Any]]:
+    """Step 6 (Row B): 1-frame KV-cached VLM steering planner given compact text memory."""
+    img = vlm_image if vlm_image is not None else resize_for_vlm(frame.to_pil())
+    full_question = f"{question_prompt}\n\n{memory.render_prompt_block()}"
+    res = await vlm.generate(
+        build_question_messages(full_question, system_prompt=system_prompt),
+        [img],
+        generation_params={"max_new_tokens": 180, "temperature": 0.0},
+        checkpoint_id=checkpoint_id,
+        use_adapter=use_adapter,
+    )
+    if res.get("status") != "success":
+        return (
+            FrameAction(
+                action="invalid",
+                reason=f"VLM error: {res.get('error_message', 'unknown')}",
+                raw_response=str(res),
+                parse_ok=False,
+            ),
+            res,
+        )
+
+    raw_text = str(res.get("text", ""))
+    parsed, valid = parse_plan_frame_action(raw_text)
+    if parsed is None or not valid:
+        return (
+            FrameAction(
+                action=str(parsed.get("action", "invalid")) if parsed else "invalid",
+                reason="Malformed or incomplete planner action JSON",
+                raw_response=raw_text,
+                parse_ok=False,
+            ),
+            res,
+        )
+
+    bb = parsed.get("bbox")
+    pt = parsed.get("point")
+    return (
+        FrameAction(
+            action=str(parsed["action"]),
+            bbox_0_1000=tuple(bb) if bb else None,
+            direction=str(parsed.get("direction", "down")),
+            fraction=float(parsed.get("fraction", 0.40)),
+            point_0_1000=tuple(pt) if pt else None,
+            key=str(parsed.get("key", "")),
+            reason=str(parsed.get("reason", "")),
+            raw_response=raw_text,
+            parse_ok=True,
+        ),
+        res,
+    )

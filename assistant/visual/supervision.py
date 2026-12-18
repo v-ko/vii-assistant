@@ -194,6 +194,9 @@ def audit_branch(archive: TrajectoryArchive, branch_name: str) -> dict[str, Any]
     return {
         "branch": branch_name,
         "run_status": run_meta.get("status"),
+        "mode": (run_meta.get("metrics") or {}).get(
+            "mode", run_meta.get("mode", "simple")
+        ),
         "model": run_meta.get("model"),
         "metrics": run_meta.get("metrics") or {},
         "total_model_steps": total_u,
@@ -213,6 +216,57 @@ def audit_branch(archive: TrajectoryArchive, branch_name: str) -> dict[str, Any]
         ),
         "flagged_units": flagged,
         "clean_sample_units": clean_samples,
+    }
+
+
+def compare_run_branches(
+    archive: TrajectoryArchive, branch_a: str, branch_b: str
+) -> dict[str, Any]:
+    """Paired A/B comparison of two archived visual runs (e.g. --mode simple vs --mode agent)."""
+    a = audit_branch(archive, branch_a)
+    b = audit_branch(archive, branch_b)
+    ma = a["metrics"]
+    mb = b["metrics"]
+    return {
+        "branch_a": {
+            "branch": branch_a,
+            "mode": a["mode"],
+            "model": a["model"],
+            "status": a["run_status"],
+            "posts_collected": ma.get("posts_collected", 0),
+            "steps_executed": ma.get("steps_executed", 0),
+            "elapsed_s": ma.get("elapsed_s", 0.0),
+            "step_acceptance_rate": a["step_acceptance_rate"],
+            "post_acceptance_rate": a["post_acceptance_rate"],
+            "flagged_model_steps": a["flagged_model_steps"],
+            "stall_escalations": ma.get("stall_escalations", 0),
+        },
+        "branch_b": {
+            "branch": branch_b,
+            "mode": b["mode"],
+            "model": b["model"],
+            "status": b["run_status"],
+            "posts_collected": mb.get("posts_collected", 0),
+            "steps_executed": mb.get("steps_executed", 0),
+            "elapsed_s": mb.get("elapsed_s", 0.0),
+            "step_acceptance_rate": b["step_acceptance_rate"],
+            "post_acceptance_rate": b["post_acceptance_rate"],
+            "flagged_model_steps": b["flagged_model_steps"],
+            "stall_escalations": mb.get("stall_escalations", 0),
+        },
+        "delta_b_minus_a": {
+            "posts_collected": int(mb.get("posts_collected", 0))
+            - int(ma.get("posts_collected", 0)),
+            "step_acceptance_rate": round(
+                b["step_acceptance_rate"] - a["step_acceptance_rate"], 4
+            ),
+            "post_acceptance_rate": round(
+                b["post_acceptance_rate"] - a["post_acceptance_rate"], 4
+            ),
+            "elapsed_s": round(
+                float(mb.get("elapsed_s", 0.0)) - float(ma.get("elapsed_s", 0.0)), 2
+            ),
+        },
     }
 
 
