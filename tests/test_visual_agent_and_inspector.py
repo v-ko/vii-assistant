@@ -250,6 +250,8 @@ def test_build_tool_viz_and_inspector_endpoints(tmp_path: Path):
     assert "timeline-slider" in r_html.text
     assert "posts-drawer" in r_html.text
     assert "viz-svg" in r_html.text
+    assert 'id="branch-menu"' in r_html.text
+    assert "<select" not in r_html.text
 
     st_data = client.get("/api/state").json()
     assert len(st_data["steps"]) == 1

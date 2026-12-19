@@ -672,16 +672,119 @@ _DASHBOARD_HTML = """<!doctype html>
       white-space: nowrap;
       letter-spacing: 0.01em;
     }
+    .branch-picker {
+      position: relative;
+      min-width: 0;
+      flex: 0 1 auto;
+    }
     #branch-select {
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
       max-width: 240px;
       min-width: 110px;
       background: var(--surface-2);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 3px 6px;
+      padding: 3px 8px;
       font-size: 11.5px;
+      font-family: inherit;
+      cursor: pointer;
+      text-align: left;
+    }
+    #branch-select:hover,
+    #branch-select[aria-expanded="true"] {
+      border-color: var(--accent);
+    }
+    .branch-label {
+      overflow: hidden;
       text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .branch-caret {
+      flex: none;
+      font-size: 10px;
+      color: var(--muted);
+    }
+    /* Pure in-DOM popover so Qt WebEngine never spawns an OS-level select popup outside the webview */
+    #branch-menu {
+      display: none;
+      position: fixed;
+      z-index: 35;
+      width: min(440px, calc(100vw - 16px));
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+      flex-direction: column;
+      overflow: hidden;
+    }
+    #branch-menu.open {
+      display: flex;
+    }
+    .branch-search-wrap {
+      padding: 6px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      flex: none;
+    }
+    #branch-search {
+      width: 100%;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 7px;
+      font-size: 11.5px;
+      font-family: inherit;
+      outline: none;
+    }
+    #branch-search:focus {
+      border-color: var(--accent);
+    }
+    #branch-options {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .branch-option {
+      display: block;
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--text);
+      border-radius: 5px;
+      padding: 5px 8px;
+      font-size: 11.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      text-align: left;
+      cursor: pointer;
+      overflow-wrap: anywhere;
+    }
+    .branch-option.live-opt {
+      font-family: system-ui, -apple-system, sans-serif;
+      font-weight: 600;
+    }
+    .branch-option:hover,
+    .branch-option.highlighted {
+      background: var(--surface-2);
+    }
+    .branch-option.selected {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .branch-empty {
+      padding: 8px 10px;
+      color: var(--muted);
+      font-size: 11.5px;
     }
     .btn {
       display: inline-flex;
@@ -1047,9 +1150,18 @@ _DASHBOARD_HTML = """<!doctype html>
   <header>
     <div class="hdr-left">
       <span class="hdr-title">Agent Vision</span>
-      <select id="branch-select" title="Select live session or archived SivKit branch">
-        <option value="">● Live Session</option>
-      </select>
+      <div class="branch-picker" id="branch-picker">
+        <button id="branch-select" type="button" aria-haspopup="listbox" aria-expanded="false" title="Select live session or archived SivKit branch">
+          <span id="branch-select-label" class="branch-label">● Live Session</span>
+          <span class="branch-caret" aria-hidden="true">▾</span>
+        </button>
+        <div id="branch-menu" role="listbox" aria-label="Select live session or archived SivKit branch">
+          <div class="branch-search-wrap">
+            <input id="branch-search" type="text" placeholder="Filter branches…" autocomplete="off" spellcheck="false"/>
+          </div>
+          <div id="branch-options"></div>
+        </div>
+      </div>
       <button id="btn-refresh" class="btn" title="Refresh branches">↻</button>
     </div>
     <div class="hdr-right">
@@ -1148,6 +1260,9 @@ window.__viiSetTheme = function(mode) {
 };
 
 let selectedBranch = "";
+let availableBranches = [];
+let branchMenuOpen = false;
+let branchHighlightIdx = 0;
 let autoSelectedArchiveOnce = false;
 let timeline = [];
 let posts = [];
@@ -1511,24 +1626,124 @@ function renderPostsDrawer() {
   });
 }
 
+function updateBranchTriggerLabel() {
+  const lbl = document.getElementById("branch-select-label");
+  const trigger = document.getElementById("branch-select");
+  if (lbl) lbl.textContent = selectedBranch || "● Live Session";
+  if (trigger) {
+    trigger.title = selectedBranch
+      ? selectedBranch
+      : "Select live session or archived SivKit branch";
+  }
+}
+
+function getFilteredBranchItems() {
+  const searchEl = document.getElementById("branch-search");
+  const query = (searchEl ? searchEl.value : "").trim().toLowerCase();
+  const items = [{ value: "", label: "● Live Session", isLive: true }];
+  availableBranches.forEach(b => {
+    items.push({ value: b.name, label: b.name, isLive: false });
+  });
+  if (!query) return items;
+  return items.filter(it => it.label.toLowerCase().includes(query));
+}
+
+function positionBranchMenu() {
+  const trigger = document.getElementById("branch-select");
+  const menu = document.getElementById("branch-menu");
+  if (!trigger || !menu) return;
+  const rect = trigger.getBoundingClientRect();
+  const pad = 8;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const menuWidth = Math.min(440, Math.max(180, vw - pad * 2));
+  const left = Math.max(pad, Math.min(Math.round(rect.left), vw - menuWidth - pad));
+  const top = Math.max(pad, Math.min(Math.round(rect.bottom + 4), Math.max(pad, vh - 120)));
+  const maxHeight = Math.max(100, vh - top - pad);
+  menu.style.left = left + "px";
+  menu.style.top = top + "px";
+  menu.style.width = menuWidth + "px";
+  menu.style.maxHeight = maxHeight + "px";
+}
+
+function renderBranchMenu() {
+  const list = document.getElementById("branch-options");
+  if (!list) return;
+  const items = getFilteredBranchItems();
+  list.replaceChildren();
+  if (!items.length) {
+    list.appendChild(el("div", "branch-empty", "No matching branches."));
+    branchHighlightIdx = -1;
+    return;
+  }
+  branchHighlightIdx = Math.max(0, Math.min(items.length - 1, branchHighlightIdx));
+  items.forEach((item, idx) => {
+    const isSel = item.value === selectedBranch;
+    const isHi = idx === branchHighlightIdx;
+    const cls = "branch-option"
+      + (item.isLive ? " live-opt" : "")
+      + (isSel ? " selected" : "")
+      + (isHi ? " highlighted" : "");
+    const btn = el("button", cls, item.label);
+    btn.type = "button";
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", isSel ? "true" : "false");
+    btn.title = item.label;
+    btn.addEventListener("mouseenter", () => {
+      branchHighlightIdx = idx;
+      list.querySelectorAll(".branch-option").forEach((n, i) => n.classList.toggle("highlighted", i === idx));
+    });
+    btn.addEventListener("click", () => chooseBranch(item.value));
+    list.appendChild(btn);
+  });
+}
+
+function setBranchMenuOpen(open) {
+  const menu = document.getElementById("branch-menu");
+  const trigger = document.getElementById("branch-select");
+  const searchEl = document.getElementById("branch-search");
+  if (!menu || !trigger) return;
+  branchMenuOpen = Boolean(open);
+  menu.classList.toggle("open", branchMenuOpen);
+  trigger.setAttribute("aria-expanded", branchMenuOpen ? "true" : "false");
+  if (branchMenuOpen) {
+    if (searchEl) searchEl.value = "";
+    const items = getFilteredBranchItems();
+    const selIdx = items.findIndex(it => it.value === selectedBranch);
+    branchHighlightIdx = selIdx >= 0 ? selIdx : 0;
+    renderBranchMenu();
+    positionBranchMenu();
+    const activeEl = menu.querySelector(".branch-option.selected") || menu.querySelector(".branch-option.highlighted");
+    if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+    if (searchEl) searchEl.focus();
+  }
+}
+
+function chooseBranch(branchValue) {
+  selectedBranch = branchValue || "";
+  updateBranchTriggerLabel();
+  setBranchMenuOpen(false);
+  if (selectedBranch) {
+    loadArchivedBranch(selectedBranch);
+  } else {
+    followLive = true;
+    document.getElementById("btn-follow").classList.add("active");
+    lastLiveUpdated = 0;
+    poll();
+  }
+}
+
 async function refreshBranches() {
   try {
     const res = await fetch("./api/branches");
     const data = await res.json();
-    const sel = document.getElementById("branch-select");
-    const current = sel.value;
-    sel.replaceChildren();
-    const liveOpt = el("option", null, "● Live Session");
-    liveOpt.value = "";
-    sel.appendChild(liveOpt);
-    const branches = (data.branches || []).slice().reverse();
-    branches.forEach(b => {
-      const opt = el("option", null, b.name);
-      opt.value = b.name;
-      sel.appendChild(opt);
-    });
-    sel.value = current;
-    return branches;
+    availableBranches = (data.branches || []).slice().reverse();
+    updateBranchTriggerLabel();
+    if (branchMenuOpen) {
+      renderBranchMenu();
+      positionBranchMenu();
+    }
+    return availableBranches;
   } catch (_) {
     return [];
   }
@@ -1597,7 +1812,7 @@ async function poll() {
       const firstRun = branches.find(b => b.name.startsWith("run/")) || branches[0];
       if (firstRun) {
         selectedBranch = firstRun.name;
-        document.getElementById("branch-select").value = selectedBranch;
+        updateBranchTriggerLabel();
         await loadArchivedBranch(selectedBranch);
         return;
       }
@@ -1628,16 +1843,53 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   new ResizeObserver(() => syncSvgBoxToImage()).observe(document.getElementById("stage-wrap"));
 
-  const sel = document.getElementById("branch-select");
-  sel.addEventListener("change", () => {
-    selectedBranch = sel.value;
-    if (selectedBranch) {
-      loadArchivedBranch(selectedBranch);
-    } else {
-      followLive = true;
-      document.getElementById("btn-follow").classList.add("active");
-      lastLiveUpdated = 0;
-      poll();
+  const picker = document.getElementById("branch-picker");
+  const trigger = document.getElementById("branch-select");
+  const searchEl = document.getElementById("branch-search");
+  trigger.addEventListener("click", e => {
+    e.stopPropagation();
+    setBranchMenuOpen(!branchMenuOpen);
+  });
+  document.addEventListener("click", e => {
+    if (branchMenuOpen && picker && !picker.contains(e.target)) {
+      setBranchMenuOpen(false);
+    }
+  });
+  window.addEventListener("resize", () => {
+    if (branchMenuOpen) positionBranchMenu();
+  });
+  searchEl.addEventListener("input", () => {
+    branchHighlightIdx = 0;
+    renderBranchMenu();
+  });
+  searchEl.addEventListener("keydown", e => {
+    const items = getFilteredBranchItems();
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (items.length) {
+        branchHighlightIdx = (branchHighlightIdx + 1) % items.length;
+        renderBranchMenu();
+        const hi = document.querySelector("#branch-options .branch-option.highlighted");
+        if (hi) hi.scrollIntoView({ block: "nearest" });
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (items.length) {
+        branchHighlightIdx = (branchHighlightIdx - 1 + items.length) % items.length;
+        renderBranchMenu();
+        const hi = document.querySelector("#branch-options .branch-option.highlighted");
+        if (hi) hi.scrollIntoView({ block: "nearest" });
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (items.length && branchHighlightIdx >= 0 && branchHighlightIdx < items.length) {
+        chooseBranch(items[branchHighlightIdx].value);
+      }
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setBranchMenuOpen(false);
+      trigger.focus();
     }
   });
 
@@ -1681,9 +1933,17 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.addEventListener("keydown", e => {
+    if (e.key === "Escape") {
+      if (branchMenuOpen) {
+        setBranchMenuOpen(false);
+        return;
+      }
+      setDrawerOpen(false);
+      return;
+    }
+    if (branchMenuOpen) return;
     if (e.target && (e.target.tagName === "INPUT" && e.target.type !== "range" || e.target.tagName === "TEXTAREA")) return;
-    if (e.key === "Escape") setDrawerOpen(false);
-    else if (e.key === "ArrowLeft") { e.preventDefault(); selectStep(selectedIdx - 1, false); }
+    if (e.key === "ArrowLeft") { e.preventDefault(); selectStep(selectedIdx - 1, false); }
     else if (e.key === "ArrowRight") { e.preventDefault(); selectStep(selectedIdx + 1, false); }
   });
 
