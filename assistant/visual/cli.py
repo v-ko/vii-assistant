@@ -366,6 +366,12 @@ def policy_show_cmd(version_id: str, policy_dir: str) -> None:
 @click.option(
     "--prompt-file", default="", help="Path to file containing new prompt text."
 )
+@click.option(
+    "--model",
+    "model_key",
+    default="",
+    help="Optional model_key override (e.g. qwen3_vl_4b).",
+)
 @click.option("--notes", default="")
 @click.option("--parent", default="", help="Parent version_id (defaults to active).")
 @click.option("--policy-dir", default=str(DEFAULT_POLICY_DIR))
@@ -374,6 +380,7 @@ def policy_propose_context_cmd(
     subtask: str,
     prompt: str,
     prompt_file: str,
+    model_key: str,
     notes: str,
     parent: str,
     policy_dir: str,
@@ -391,6 +398,7 @@ def policy_propose_context_cmd(
         label=label,
         kind="context",
         parent_version_id=parent or None,
+        model_key=model_key or None,
         subtask_prompt_overrides={subtask: text},
         notes=notes,
     )
@@ -450,6 +458,11 @@ def policy_promote_cmd(version_id: str, policy_dir: str) -> None:
 @click.option("--subtasks", default="", help="Optional comma-separated subtask filter.")
 @click.option("--policy-dir", default=str(DEFAULT_POLICY_DIR))
 @click.option("--inference-url", default=DEFAULT_INFERENCE_URL)
+@click.option(
+    "--unload-after",
+    is_flag=True,
+    help="Unload the VLM from desk after validation finishes.",
+)
 def validate_cmd(
     version_id: str,
     auto_promote: bool,
@@ -458,6 +471,7 @@ def validate_cmd(
     subtasks: str,
     policy_dir: str,
     inference_url: str,
+    unload_after: bool,
 ) -> None:
     """Run stratified validation (or paired baseline-vs-candidate regression gate) on desk."""
     subtask_list = [s.strip() for s in subtasks.split(",") if s.strip()] or None
@@ -497,6 +511,11 @@ def validate_cmd(
             )
         finally:
             store.close()
+            if unload_after:
+                try:
+                    await vlm.unload_model()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Failed to unload model after validation: %s", exc)
 
     res = asyncio.run(_run())
     click.echo(json.dumps(res, indent=2, ensure_ascii=False))

@@ -11,12 +11,14 @@ You are a **Visual Supervisor Agent** operating under the **Manager Agent** (`61
 ## Standard Scheduled Run Procedure
 
 ### 1. Execute the Gather Run
+**Default (`07:00` and `19:00` — `--mode simple`):**
 ```bash
 cd /sync/projects/misli/vii-assistant && \
 VII_DISABLE_DESKTOP_ALERTS=1 /sync/projects/misli/dev_venv/bin/vii-visual --verbose run-feed \
   --url "https://www.reddit.com" \
   --platform reddit \
   --source-name home_feed \
+  --mode simple \
   --max-posts 30 \
   --max-steps 70 \
   --headless \
@@ -25,12 +27,35 @@ VII_DISABLE_DESKTOP_ALERTS=1 /sync/projects/misli/dev_venv/bin/vii-visual --verb
   --push-curator "Reddit (Vii Visual)" \
   --unload-after
 ```
-*(Omit `--model` so it automatically uses the active `PolicyVersion` in `~/.local/share/vii-assistant/visual_policy/registry.json`.)*
 
-### 2. Audit the Recorded SivKit Trajectory
+**Row B A/B Slot (`11:00` — `--mode agent`):**
+```bash
+cd /sync/projects/misli/vii-assistant && \
+VII_DISABLE_DESKTOP_ALERTS=1 /sync/projects/misli/dev_venv/bin/vii-visual --verbose run-feed \
+  --url "https://www.reddit.com" \
+  --platform reddit \
+  --source-name home_feed \
+  --mode agent \
+  --max-posts 30 \
+  --max-steps 85 \
+  --headless \
+  --no-interactive \
+  --inspector-port 0 \
+  --push-curator "Reddit (Vii Visual)" \
+  --unload-after
+```
+*(Omit `--model` so it automatically uses the active `PolicyVersion` in `~/.local/share/vii-assistant/visual_policy/registry.json`. Ads are **kept and marked** with `is_ad=true` rather than skipped.)*
+
+### 2. Audit the Recorded SivKit Trajectory (and A/B Compare on `11:00`)
 ```bash
 cd /sync/projects/misli/vii-assistant && \
 /sync/projects/misli/dev_venv/bin/vii-visual audit --branch <BRANCH_FROM_STEP_1> --json-out
+```
+For `--mode agent` runs (e.g. `11:00`), also compare against the latest `--mode simple` run (e.g. `07:00`):
+```bash
+/sync/projects/misli/dev_venv/bin/vii-visual compare-branches \
+  --branch-a <LATEST_SIMPLE_BRANCH> \
+  --branch-b <BRANCH_FROM_STEP_1>
 ```
 Inspect:
 - `step_acceptance_rate` and `post_acceptance_rate`
@@ -65,10 +90,11 @@ Check current validation pool & policy budgets:
 /sync/projects/misli/dev_venv/bin/vii-visual policy list
 ```
 - **Track A — Concise Context Version** (only when a recurring failure has a clean, general 1–2 sentence fix AND stays well inside `max_prompt_chars`):
-  1. Propose candidate: `vii-visual policy propose-context --label <slug> --subtask <subtask> --prompt "<full concise prompt>" --notes "<why>"`
-  2. Validate paired against active baseline (with safety invariants included):
-     `vii-visual validate --version <candidate_id> --auto-promote`
+  1. Propose candidate: `vii-visual policy propose-context --label <slug> --subtask <subtask> --prompt "<full concise prompt>" --notes "<why>"` (add `--model <model_key>` only when intentionally switching models)
+  2. Validate paired against active baseline (with safety invariants included and `--unload-after` so `desk` is freed for dictation/TTS):
+     `vii-visual validate --version <candidate_id> --auto-promote --unload-after`
   3. Promotion succeeds **only** if `safety_regressed == []` and `net_gain > 0`.
+- **Clean up `desk` VRAM before finishing:** If you ran `replay-privileged` without a following `--unload-after` command, call `curl -s -X DELETE http://172.30.10.145:8008/model` and verify `curl -s http://172.30.10.145:8008/status` shows `"state": "unloaded"`.
 - **Track B — Escalate for OPSD LoRA Distillation**:
   - Do **NOT** bloat prompts past budget or add brittle site-specific rules.
   - Once `verified_distillation_ready >= 15` (or a prompt hits its budget cap), flag **READY FOR OPSD LORA DISTILLATION** in your report so the Manager/User can schedule an explicit `self_distill.py` training run on `desk`.

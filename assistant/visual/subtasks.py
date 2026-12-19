@@ -45,8 +45,9 @@ STATE_GATE_QUESTION = (
 )
 
 DETECT_POSTS_QUESTION = (
-    "Identify every visible social post / feed card in this screenshot (top to bottom). "
-    "Exclude navigation headers, sidebars, promoted ads (#ad / Sponsored), and comment input boxes. "
+    "Identify every visible social post / feed card in the main full-width feed column (top to bottom), "
+    "INCLUDING Promoted/Sponsored/Ad cards (so downstream extraction marks is_ad=true). "
+    "Exclude navigation headers, sidebars, multi-column side-by-side carousel strips, and comment input boxes. "
     "For each post return its full bounding box [x1,y1,x2,y2] (0-1000 grid), completeness:\n"
     '- "complete": BOTH the top author/subreddit header AND the bottom edge/action bar are fully visible\n'
     '- "clipped_top": the author/title header is scrolled off above the top bar (only body, chart, or footer remains)\n'
@@ -331,12 +332,9 @@ def anomalies_detect_posts(
         flags.append("empty_detection")
         return flags
 
-    # Check promoted ad hints, side-by-side carousel cards, and duplicate overlaps
+    # Check side-by-side carousel cards and duplicate overlaps
     for idx, p in enumerate(posts):
         b = tuple(p["bbox"])
-        hint = str(p.get("hint", ""))
-        if _AD_HINT_RE.search(hint):
-            flags.append("ad_hint_leaked")
         w = b[2] - b[0]
         h = b[3] - b[1]
         for jdx in range(idx + 1, len(posts)):
@@ -548,6 +546,24 @@ def score_extract_post(
         return False, 0.0, "prompt_echo"
 
     scores: list[float] = []
+    if "expected_is_ad" in reference and reference["expected_is_ad"] is not None:
+        exp_ad = bool(reference["expected_is_ad"])
+        got_ad = bool(parsed.get("is_ad", False))
+        if got_ad != exp_ad:
+            return False, 0.0, f"is_ad_mismatch:expected={exp_ad} got={got_ad}"
+        scores.append(1.0)
+
+    if "expected_vote_count" in reference and reference["expected_vote_count"]:
+        exp_v = str(reference["expected_vote_count"]).strip().lower()
+        got_v = str(parsed.get("vote_count") or "").strip().lower()
+        if exp_v != got_v:
+            return (
+                False,
+                0.0,
+                f"vote_count_mismatch:expected={reference['expected_vote_count']!r} got={parsed.get('vote_count')!r}",
+            )
+        scores.append(1.0)
+
     if "expected_author" in reference and reference["expected_author"]:
         exp_a = normalize_for_key(str(reference["expected_author"]))
         got_a = normalize_for_key(author)

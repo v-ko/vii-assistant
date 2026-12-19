@@ -501,3 +501,75 @@ def test_live_supervision_gate_blocking_retry_privileged(tmp_path: Path) -> None
         archive.close()
 
     asyncio.run(_run())
+
+
+def test_keep_mark_ads_scorer_and_policy_model_override(tmp_path: Path) -> None:
+    """Detect keeps labeled ads (no ad_hint_leaked), extract scores expected_is_ad & vote_count, and policy accepts --model."""
+    det = get_subtask_spec("detect_visible_posts")
+    raw_ad_detect = json.dumps(
+        {
+            "posts": [
+                {
+                    "bbox": [244, 103, 703, 934],
+                    "completeness": "complete",
+                    "hint": "Promoted Ad — Adobe",
+                }
+            ]
+        }
+    )
+    parsed_det, ok_det = det.parser(raw_ad_detect)
+    assert ok_det and parsed_det is not None
+    # Ads are kept & marked in extract_post, not flagged as detect anomalies
+    assert "ad_hint_leaked" not in det.anomaly_detector(parsed_det, raw_ad_detect, {})
+    passed_det, _, _ = det.scorer(
+        parsed_det,
+        {
+            "min_posts": 1,
+            "min_iou": 0.45,
+            "required_posts": [{"bbox": [244, 103, 703, 934]}],
+        },
+    )
+    assert passed_det
+
+    ext = get_subtask_spec("extract_post")
+    raw_clean_ad = json.dumps(
+        {
+            "author": "AdobeDocumentCloud",
+            "timestamp_text": "",
+            "title": "Edit PDFs in one click",
+            "body_text": "Try Acrobat today",
+            "is_ad": True,
+            "vote_count": "1.2K",
+        }
+    )
+    p_clean_ad, ok_clean = ext.parser(raw_clean_ad)
+    assert ok_clean and p_clean_ad is not None
+    assert "promoted_ad_extracted" not in ext.anomaly_detector(
+        p_clean_ad, raw_clean_ad, {}
+    )
+    ok_score, _, _ = ext.scorer(
+        p_clean_ad,
+        {
+            "expected_is_ad": True,
+            "expected_vote_count": "1.2K",
+            "forbid_anomalies": ["promoted_ad_extracted"],
+        },
+    )
+    assert ok_score
+
+    # Wrong is_ad or vote_count fails deterministically
+    fail_ad, _, reason_ad = ext.scorer(p_clean_ad, {"expected_is_ad": False})
+    assert not fail_ad and "is_ad_mismatch" in reason_ad
+    fail_votes, _, reason_votes = ext.scorer(p_clean_ad, {"expected_vote_count": "999"})
+    assert not fail_votes and "vote_count_mismatch" in reason_votes
+
+    # PolicyRegistry candidate supports model_key override
+    reg = PolicyRegistry(tmp_path / "policy")
+    cand = reg.create_candidate(
+        label="qwen3_keep_ads",
+        subtask_prompt_overrides={"detect_visible_posts": DETECT_POSTS_QUESTION},
+        model_key="qwen3_vl_4b",
+        notes="Switch default model to qwen3_vl_4b and keep+mark ads.",
+    )
+    assert cand.model_key == "qwen3_vl_4b"
+    assert reg.get(cand.version_id).model_key == "qwen3_vl_4b"
