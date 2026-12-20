@@ -255,10 +255,17 @@ class QtWebEngineVisualDriver:
 
         Uses Chromium/QtWebEngine's built-in accessibility/status-bar ``linkHovered``
         signal — zero JS evaluation, zero DOM inspection.
+        Resets the pointer briefly to a neutral corner first so Chromium always
+        emits a fresh ``linkHovered`` transition even when re-probing a link that
+        was already under the cursor.
         """
+        reset_x = 2 if (x > 24 or y > 24) else max(2, self._logical_width - 2)
+        await self.move(reset_x, 2)
         self._last_hovered_url = ""
         await self.move(x, y)
-        await self._pump_async(0.08)
+        deadline = time.monotonic() + 0.14
+        while not self._last_hovered_url and time.monotonic() < deadline:
+            await self._pump_async(0.025)
         return self._last_hovered_url
 
     async def click(self, x: int, y: int, button: str = "left") -> None:

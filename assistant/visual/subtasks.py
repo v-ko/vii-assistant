@@ -518,6 +518,31 @@ def anomalies_extract_post(
             flags.append("ocr_subreddit_prefix_glitch")
         if author.strip().lower() == "vii":
             flags.append("author_hallucinated_vii")
+
+    # Link extraction supervision: flag degenerate/null title_bbox and missed post_url probes
+    tb = parsed.get("title_bbox")
+    is_degenerate_tb = (
+        isinstance(tb, (list, tuple))
+        and len(tb) == 4
+        and tb[0] <= 15
+        and tb[1] <= 15
+        and tb[2] >= 985
+        and tb[3] >= 985
+    )
+    raw_has_tb_key = isinstance(raw_obj, dict) and "title_bbox" in raw_obj
+    if not is_ad and title:
+        if is_degenerate_tb or (tb is None and raw_has_tb_key):
+            flags.append("missing_title_bbox")
+
+    tool_args = meta.get("tool_arguments") if isinstance(meta, dict) else None
+    if (
+        isinstance(tool_args, dict)
+        and "post_url" in tool_args
+        and tool_args.get("link_probe_attempted", True)
+    ):
+        post_url = str(tool_args.get("post_url") or "").strip()
+        if not is_ad and (title or body) and not post_url:
+            flags.append("missing_post_url")
     return sorted(set(flags))
 
 
@@ -601,6 +626,20 @@ def score_extract_post(
         for sub in reference["forbidden_substrings"] or []:
             if str(sub).lower() in combined:
                 return False, 0.0, f"forbidden_substring:{sub!r}"
+
+    if reference.get("require_title_bbox"):
+        tb = parsed.get("title_bbox")
+        is_degenerate = (
+            isinstance(tb, (list, tuple))
+            and len(tb) == 4
+            and tb[0] <= 15
+            and tb[1] <= 15
+            and tb[2] >= 985
+            and tb[3] >= 985
+        )
+        if tb is None or is_degenerate:
+            return False, 0.0, f"invalid_title_bbox:{tb!r}"
+        scores.append(1.0)
 
     final_score = sum(scores) / len(scores) if scores else (0.0 if anoms else 1.0)
     return True, final_score, f"ok (score={final_score:.2f})"

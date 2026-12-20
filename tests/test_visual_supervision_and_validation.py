@@ -573,3 +573,117 @@ def test_keep_mark_ads_scorer_and_policy_model_override(tmp_path: Path) -> None:
     )
     assert cand.model_key == "qwen3_vl_4b"
     assert reg.get(cand.version_id).model_key == "qwen3_vl_4b"
+
+
+def test_link_probe_multi_point_permalink_and_link_supervision() -> None:
+    """probe_post_link prefers post permalinks over subreddit links & scans left-aligned titles; anomalies track missing links."""
+    from assistant.visual.steps import build_link_probe_points, probe_post_link
+
+    frame = _make_frame()
+    post_bbox = (200, 100, 800, 700)
+
+    # 1. Wide title_bbox with short left-aligned title + subreddit link at center:
+    #    probe_post_link should skip bare /r/... and pick /comments/<id>/
+    class _HoverSurface:
+        def __init__(self, responses: dict[tuple[int, int], str]) -> None:
+            self.responses = responses
+            self.calls: list[tuple[int, int]] = []
+
+        async def probe_link_at(self, x: int, y: int) -> str:
+            self.calls.append((x, y))
+            for (rx, ry), url in self.responses.items():
+                if abs(x - rx) <= 18 and abs(y - ry) <= 18:
+                    return url
+            return ""
+
+    pts = build_link_probe_points(frame, post_bbox, (0, 150, 950, 260))
+    assert len(pts) >= 4
+    # First point returns a bare subreddit link; second returns the actual post permalink
+    surf = _HoverSurface(
+        {
+            pts[0]: "https://www.reddit.com/r/MachineLearning/",
+            pts[
+                1
+            ]: "https://www.reddit.com/r/MachineLearning/comments/abc1234/meta_review/",
+        }
+    )
+    url = asyncio.run(
+        probe_post_link(surf, frame, post_bbox, (0, 150, 950, 260), platform="reddit")
+    )
+    assert (
+        url == "https://www.reddit.com/r/MachineLearning/comments/abc1234/meta_review/"
+    )
+    assert len(surf.calls) == 2
+
+    # 2. Degenerate full-card title_bbox [0, 0, 1000, 1000] falls back to card-level probe points
+    pts_deg = build_link_probe_points(frame, post_bbox, (0, 0, 1000, 1000))
+    assert len(pts_deg) >= 3
+    surf2 = _HoverSurface(
+        {pts_deg[-1]: "https://www.reddit.com/r/coolguides/comments/xyz9876/metals/"}
+    )
+    url2 = asyncio.run(
+        probe_post_link(surf2, frame, post_bbox, (0, 0, 1000, 1000), platform="reddit")
+    )
+    assert url2 == "https://www.reddit.com/r/coolguides/comments/xyz9876/metals/"
+
+    # 3. Link-extraction anomalies & scorer checks
+    ext = get_subtask_spec("extract_post")
+    raw_deg = json.dumps(
+        {
+            "is_ad": False,
+            "author": "r/science",
+            "timestamp_text": "2 hr. ago",
+            "title": "New study",
+            "body_text": "",
+            "title_bbox": [0, 0, 1000, 1000],
+        }
+    )
+    p_deg, ok = ext.parser(raw_deg)
+    assert ok and p_deg is not None
+    anoms = ext.anomaly_detector(
+        p_deg,
+        raw_deg,
+        {"tool_arguments": {"post_url": "", "link_probe_attempted": True}},
+    )
+    assert "missing_title_bbox" in anoms
+    assert "missing_post_url" in anoms
+
+    # Not flagged when link_probe_attempted=False or on ads
+    anoms_no_probe = ext.anomaly_detector(
+        p_deg,
+        raw_deg,
+        {"tool_arguments": {"post_url": "", "link_probe_attempted": False}},
+    )
+    assert "missing_post_url" not in anoms_no_probe
+    assert "missing_title_bbox" in anoms_no_probe
+
+    # Scorer require_title_bbox check
+    ok_deg, _, reason_deg = ext.scorer(p_deg, {"require_title_bbox": True})
+    assert not ok_deg and "invalid_title_bbox" in reason_deg
+
+    raw_good = json.dumps(
+        {
+            "is_ad": False,
+            "author": "r/science",
+            "timestamp_text": "2 hr. ago",
+            "title": "New study",
+            "body_text": "",
+            "title_bbox": [10, 120, 820, 210],
+        }
+    )
+    p_good, _ = ext.parser(raw_good)
+    assert (
+        ext.anomaly_detector(
+            p_good,
+            raw_good,
+            {
+                "tool_arguments": {
+                    "post_url": "https://www.reddit.com/r/science/comments/abc123/study/",
+                    "link_probe_attempted": True,
+                }
+            },
+        )
+        == []
+    )
+    ok_good, _, _ = ext.scorer(p_good, {"require_title_bbox": True})
+    assert ok_good

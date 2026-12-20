@@ -27,6 +27,8 @@ from assistant.visual.models import (
     FrameAction,
     PageState,
     PageStateAssessment,
+    compute_post_key,
+    extract_post_id_from_url,
     normalize_for_key,
 )
 
@@ -80,6 +82,7 @@ from assistant.visual.steps import (
     extract_post_from_region,
     locate_element,
     plan_frame_action,
+    probe_post_link,
 )
 from assistant.visual.subtasks import (
     SHARED_VISUAL_SYSTEM_PROMPT,
@@ -176,6 +179,7 @@ class VisualWorkflowRunner:
         self._kv_hits = 0
         self._kv_attempts = 0
         self.guarded = GuardedSurface(surface, reassess_fn=self._reassess_frame)
+        self._surface_supports_link_probe = hasattr(surface, "probe_link_at")
 
     @property
     def _use_adapter(self) -> bool:
@@ -559,6 +563,7 @@ class VisualWorkflowRunner:
                         "bbox_0_1000": list(reg.bbox_0_1000),
                         "post_url": post.url,
                         "post_id": post.post_id,
+                        "link_probe_attempted": self._surface_supports_link_probe,
                         "policy_version": self.policy.version_id,
                     }
                     ext_result_txt = (
@@ -605,7 +610,9 @@ class VisualWorkflowRunner:
                     if self.supervision_gate.mode != "off":
                         ext_spec = get_subtask_spec("extract_post")
                         ext_parsed, _ = ext_spec.parser(ext_raw)
-                        ext_anoms = ext_spec.anomaly_detector(ext_parsed, ext_raw, {})
+                        ext_anoms = ext_spec.anomaly_detector(
+                            ext_parsed, ext_raw, {"tool_arguments": ext_args}
+                        )
                         shot_abs = self.archive.resolve_blob_path(shot_ref["path"])
                         dec = await self.supervision_gate.check_step(
                             branch=branch,
@@ -647,6 +654,33 @@ class VisualWorkflowRunner:
                                 post.body_text = str(
                                     priv_p.get("body_text", post.body_text)
                                 )
+                                if not post.url and self._surface_supports_link_probe:
+                                    priv_tb = priv_p.get("title_bbox")
+                                    tb_tuple = (
+                                        tuple(int(v) for v in priv_tb)
+                                        if isinstance(priv_tb, (list, tuple))
+                                        and len(priv_tb) == 4
+                                        else None
+                                    )
+                                    reprobed = await probe_post_link(
+                                        self.guarded,
+                                        frame,
+                                        reg.bbox_0_1000,
+                                        tb_tuple,
+                                        platform=platform,
+                                    )
+                                    if reprobed:
+                                        post.url = reprobed
+                                        post.post_id = extract_post_id_from_url(
+                                            reprobed, platform=platform
+                                        )
+                                        post.post_key = compute_post_key(
+                                            post.author,
+                                            post.title,
+                                            post.body_text,
+                                            platform=platform,
+                                            post_id=post.post_id,
+                                        )
                     if skip_post:
                         continue
 
@@ -1051,6 +1085,7 @@ class VisualWorkflowRunner:
                                 "bbox_0_1000": list(bb),
                                 "post_url": post.url,
                                 "post_id": post.post_id,
+                                "link_probe_attempted": self._surface_supports_link_probe,
                                 "policy_version": self.policy.version_id,
                             }
                             ext_result_txt = (

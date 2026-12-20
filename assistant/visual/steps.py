@@ -359,6 +359,108 @@ async def detect_visible_posts(
     return regions, res
 
 
+def _is_bare_container_url(url: str, platform: str) -> bool:
+    """True for subreddit/profile header links that are weaker than a post permalink."""
+    u = url.strip().lower()
+    if platform == "reddit":
+        # e.g. https://www.reddit.com/r/science/ or https://www.reddit.com/user/foo/
+        if "/comments/" in u or "redd.it/" in u:
+            return False
+        if "reddit.com/r/" in u or "reddit.com/user/" in u or "reddit.com/u/" in u:
+            return True
+    return False
+
+
+def build_link_probe_points(
+    frame: CapturedFrame,
+    region_bbox_0_1000: tuple[int, int, int, int],
+    title_bbox_0_1000: tuple[int, int, int, int] | None,
+) -> list[tuple[int, int]]:
+    """Build ordered logical-pixel hover probe points for a post card.
+
+    Probes left-aligned and centered points across ``title_bbox`` first (skipping
+    degenerate full-card boxes like ``[0, 0, 1000, 1000]``), then falls back to
+    upper-left title bands, header/timestamp area, and the bottom comments bar.
+    """
+    px1, py1, px2, py2 = frame.grid_0_1000_to_raw_bbox(region_bbox_0_1000)
+    crop_w = max(1, px2 - px1)
+    crop_h = max(1, py2 - py1)
+    scale_x = frame.logical_width / float(max(1, frame.raw_width))
+    scale_y = frame.logical_height / float(max(1, frame.raw_height))
+
+    def _to_logical(rx: float, ry: float) -> tuple[int, int]:
+        lx = max(1, min(frame.logical_width - 2, round(rx * scale_x)))
+        ly = max(1, min(frame.logical_height - 2, round(ry * scale_y)))
+        return (lx, ly)
+
+    raw_candidates: list[tuple[float, float]] = []
+    tb = _coerce_bbox(title_bbox_0_1000) if title_bbox_0_1000 is not None else None
+    is_degenerate_tb = (
+        tb is not None and tb[0] <= 15 and tb[1] <= 15 and tb[2] >= 985 and tb[3] >= 985
+    )
+    if tb is not None and not is_degenerate_tb:
+        tx1 = px1 + (tb[0] / 1000.0) * crop_w
+        ty1 = py1 + (tb[1] / 1000.0) * crop_h
+        tx2 = px1 + (tb[2] / 1000.0) * crop_w
+        ty2 = py1 + (tb[3] / 1000.0) * crop_h
+        tw = max(1.0, tx2 - tx1)
+        th = max(1.0, ty2 - ty1)
+        # Left-quarter hits both short left-aligned titles and full-width headlines
+        raw_candidates.append((tx1 + tw * 0.25, ty1 + th * 0.50))
+        raw_candidates.append((tx1 + tw * 0.50, ty1 + th * 0.50))
+        raw_candidates.append((tx1 + tw * 0.12, ty1 + th * 0.50))
+        if (tb[3] - tb[1]) >= 110:
+            raw_candidates.append((tx1 + tw * 0.25, ty1 + th * 0.28))
+            raw_candidates.append((tx1 + tw * 0.25, ty1 + th * 0.72))
+
+    # Card-level fallbacks: upper-left title bands, header/timestamp, bottom comments bar
+    raw_candidates.extend(
+        [
+            (px1 + crop_w * 0.22, py1 + min(crop_h * 0.16, 56.0)),
+            (px1 + crop_w * 0.22, py1 + min(crop_h * 0.28, 96.0)),
+            (px1 + crop_w * 0.42, py1 + min(crop_h * 0.10, 32.0)),
+            (px1 + crop_w * 0.28, py2 - min(crop_h * 0.07, 20.0)),
+        ]
+    )
+
+    points: list[tuple[int, int]] = []
+    for rx, ry in raw_candidates:
+        pt = _to_logical(rx, ry)
+        if any(abs(pt[0] - ex) <= 6 and abs(pt[1] - ey) <= 6 for ex, ey in points):
+            continue
+        points.append(pt)
+    return points
+
+
+async def probe_post_link(
+    surface: Any,
+    frame: CapturedFrame,
+    region_bbox_0_1000: tuple[int, int, int, int],
+    title_bbox_0_1000: tuple[int, int, int, int] | None,
+    *,
+    platform: str = "reddit",
+) -> str:
+    """Probe native browser hover URLs across the post title/header, preferring permalinks."""
+    if surface is None or not hasattr(surface, "probe_link_at"):
+        return ""
+    fallback_non_container = ""
+    fallback_any = ""
+    for lx, ly in build_link_probe_points(frame, region_bbox_0_1000, title_bbox_0_1000):
+        try:
+            u = await surface.probe_link_at(lx, ly)
+        except Exception:  # noqa: BLE001
+            u = ""
+        if not u or not u.startswith(("http://", "https://")):
+            continue
+        if extract_post_id_from_url(u, platform=platform):
+            return u
+        if not fallback_any:
+            fallback_any = u
+        if not fallback_non_container and not _is_bare_container_url(u, platform):
+            fallback_non_container = u
+    return fallback_non_container or fallback_any
+
+
 async def extract_post_from_region(
     vlm: VlmClient,
     frame: CapturedFrame,
@@ -486,37 +588,14 @@ async def extract_post_from_region(
         )
 
     # Optionally probe the native browser link-hover URL over the title/timestamp (zero JS/DOM)
-    probed_url = ""
-    if surface is not None and hasattr(surface, "probe_link_at"):
-        tb = _coerce_bbox(parsed.get("title_bbox"))
-        probe_points: list[tuple[int, int]] = []
-        if tb is not None:
-            tx_raw = px1 + round(((tb[0] + tb[2]) / 2.0) / 1000.0 * crop_w)
-            ty_raw = py1 + round(((tb[1] + tb[3]) / 2.0) / 1000.0 * crop_h)
-            probe_points.append(
-                (
-                    round(tx_raw / float(frame.raw_width) * frame.logical_width),
-                    round(ty_raw / float(frame.raw_height) * frame.logical_height),
-                )
-            )
-        # Fallback: upper-left title/header area inside the post card
-        fb_x = round(
-            (px1 + crop_w * 0.28) / float(frame.raw_width) * frame.logical_width
-        )
-        fb_y = round(
-            (py1 + min(crop_h * 0.18, 60.0))
-            / float(frame.raw_height)
-            * frame.logical_height
-        )
-        probe_points.append((fb_x, fb_y))
-        for lx, ly in probe_points:
-            try:
-                u = await surface.probe_link_at(lx, ly)
-            except Exception:  # noqa: BLE001
-                u = ""
-            if u and u.startswith(("http://", "https://")):
-                probed_url = u
-                break
+    tb = _coerce_bbox(parsed.get("title_bbox"))
+    probed_url = await probe_post_link(
+        surface,
+        frame,
+        region.bbox_0_1000,
+        tb,
+        platform=platform,
+    )
 
     post_id = extract_post_id_from_url(probed_url, platform=platform)
     post = ExtractedPost(
