@@ -202,6 +202,26 @@ async def open_session(body: OpenSessionRequest) -> dict[str, Any]:
     }
 
 
+@router.get(
+    "/sessions/state",
+    dependencies=[Depends(require_page_token)],
+)
+async def get_sessions_state() -> dict[str, Any]:
+    """Read-only snapshot of Vii's currently selected desktop chat session."""
+    if vii._desktop_chat_hub is not None:
+        return vii._desktop_chat_hub.current_state_payload()
+    app = vii._app
+    chat_state = getattr(app, "chat_state", None)
+    if chat_state is None:
+        raise HTTPException(
+            status_code=503, detail="Desktop chat UI is not available in this mode"
+        )
+    return {
+        "selected_session_id": chat_state.selectedSessionId or None,
+        "popped_out": bool(chat_state.poppedOut),
+    }
+
+
 @router.post(
     "/stop",
     response_model=CommandResponse,
@@ -395,6 +415,55 @@ async def _authenticate_ws(websocket: WebSocket) -> bool:
         await websocket.close(code=4401, reason="Unauthorized")
         return False
     return True
+
+
+@router.websocket("/ws/chat-state")
+async def chat_state_ws(websocket: WebSocket) -> None:
+    """Read-only push stream of Vii's active desktop chat selection (`desktop.chat_state`)."""
+    if not await _authenticate_ws(websocket):
+        return
+    await websocket.accept(subprotocol=WS_AUTH_SUBPROTOCOL)
+    hub = vii._desktop_chat_hub
+    if hub is None:
+        app = vii._app
+        chat_state = getattr(app, "chat_state", None)
+        if chat_state is None:
+            await websocket.close(code=4453, reason="Desktop chat UI unavailable")
+            return
+        await websocket.send_json(
+            {
+                "event": "desktop.chat_state",
+                "params": {
+                    "selected_session_id": chat_state.selectedSessionId or None,
+                    "popped_out": bool(chat_state.poppedOut),
+                },
+            }
+        )
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            return
+
+    conn_id = uuid.uuid4().hex
+    send_lock = asyncio.Lock()
+
+    async def send_event(event: str, params: dict[str, Any]) -> None:
+        async with send_lock:
+            try:
+                await websocket.send_json({"event": event, "params": params})
+            except Exception:  # noqa: BLE001
+                pass
+
+    hub.register_state_observer(conn_id, send_event)
+    try:
+        await hub.send_initial_state(send_event)
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        hub.unregister_state_observer(conn_id)
 
 
 @router.websocket("/ws/agent-sync")

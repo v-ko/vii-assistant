@@ -7,6 +7,8 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from PySide6.QtCore import Qt
+
 from assistant.components.chat_window.actions import (
     set_chat_popped_out,
     set_selected_session,
@@ -30,9 +32,14 @@ class DesktopChatHub:
         self._chat_state = chat_state
         self._open_url_fn = open_url_fn
         self._senders: dict[str, DesktopEventSender] = {}
+        self._state_observers: dict[str, DesktopEventSender] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._chat_state.selectedSessionIdChanged.connect(self._on_state_changed)
-        self._chat_state.poppedOutChanged.connect(self._on_state_changed)
+        self._chat_state.selectedSessionIdChanged.connect(
+            self._on_state_changed, Qt.ConnectionType.DirectConnection
+        )
+        self._chat_state.poppedOutChanged.connect(
+            self._on_state_changed, Qt.ConnectionType.DirectConnection
+        )
 
     def current_state_payload(self) -> dict[str, Any]:
         return {
@@ -50,8 +57,19 @@ class DesktopChatHub:
     def unregister_sender(self, conn_id: str) -> None:
         self._senders.pop(conn_id, None)
 
+    def register_state_observer(self, conn_id: str, sender: DesktopEventSender) -> None:
+        """Register a read-only subscriber (e.g. `/ws/chat-state`) for `desktop.chat_state`."""
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        self._state_observers[conn_id] = sender
+
+    def unregister_state_observer(self, conn_id: str) -> None:
+        self._state_observers.pop(conn_id, None)
+
     def _on_state_changed(self, *_args: Any) -> None:
-        if not self._senders:
+        if not self._senders and not self._state_observers:
             return
         payload = self.current_state_payload()
         try:
@@ -67,7 +85,7 @@ class DesktopChatHub:
             )
 
     async def broadcast_state(self, payload: dict[str, Any] | None = None) -> int:
-        senders = list(self._senders.values())
+        senders = [*self._senders.values(), *self._state_observers.values()]
         if not senders:
             return 0
         data = payload if payload is not None else self.current_state_payload()

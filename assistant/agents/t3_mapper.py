@@ -85,15 +85,16 @@ def _parse_iso_dt(raw: Any) -> datetime.datetime | None:
 def _is_thread_unread(
     thread: dict[str, Any], *, status: str, settled: bool, snoozed: bool
 ) -> bool:
+    """Derive manual Read/Unread from T3's `pinnedAt` timestamp (hijacked as manualReadAt)."""
     if settled or snoozed or status in (RUNNING, INPUT_NEEDED):
         return False
     completed_dt = _parse_iso_dt(thread.get("latestRunCompletedAt"))
     if completed_dt is None:
         return False
-    visited_dt = _parse_iso_dt(thread.get("lastVisitedAt"))
-    if visited_dt is None:
+    pinned_dt = _parse_iso_dt(thread.get("pinnedAt"))
+    if pinned_dt is None:
         return True
-    return completed_dt > visited_dt
+    return completed_dt > pinned_dt
 
 
 def map_session_info(
@@ -118,7 +119,8 @@ def map_session_info(
         working_directory=work_dir,
         modified_at=str(thread.get("updatedAt") or thread.get("createdAt") or ""),
         capabilities=T3_CAPABILITIES,
-        pinned=bool(thread.get("pinned") or thread.get("pinnedAt")),
+        # `pinnedAt` is hijacked as manualReadAt so T3 threads stay read/unread-synced with TriageTree.
+        pinned=False,
         settled=settled,
         snoozed=snoozed,
         unread=_is_thread_unread(

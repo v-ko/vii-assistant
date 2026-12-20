@@ -257,6 +257,20 @@ def test_desktop_chat_hub_rpc_and_http_open_session(
             )
             assert resp_missing.status_code == 404
 
+            # GET /sessions/state enforces bearer auth and returns selected_session_id + popped_out
+            resp_state_unauth = await client.get("/sessions/state")
+            assert resp_state_unauth.status_code == 401
+
+            resp_state = await client.get(
+                "/sessions/state",
+                headers={"Authorization": f"Bearer {PAGE_TOKEN}"},
+            )
+            assert resp_state.status_code == 200
+            assert resp_state.json() == {
+                "selected_session_id": "t3:thread:delegated-task:abc",
+                "popped_out": False,
+            }
+
     asyncio.run(_exercise_http())
     assert chat_state.selectedSessionId == "t3:thread:delegated-task:abc"
     assert term.visible is True
@@ -265,56 +279,101 @@ def test_desktop_chat_hub_rpc_and_http_open_session(
     from starlette.testclient import TestClient
 
     with TestClient(app, base_url="http://127.0.0.1:51177") as ws_client:
+        # Read-only /ws/chat-state works with PAGE_TOKEN alone and receives initial + live updates
         with ws_client.websocket_connect(
-            "ws://127.0.0.1:51177/ws/agent-rpc",
+            "ws://127.0.0.1:51177/ws/chat-state",
             subprotocols=["vii-token", PAGE_TOKEN],
-        ) as phone_ws:
-            phone_ws.send_json(
-                {
-                    "id": "p1",
-                    "method": "desktop.set_popped_out",
-                    "params": {"popped_out": True},
-                }
-            )
-            denied = phone_ws.receive_json()
-            assert denied["error"]["code"] == "forbidden"
-            assert chat_state.poppedOut is False
+        ) as obs_ws:
+            obs_init = obs_ws.receive_json()
+            assert obs_init == {
+                "event": "desktop.chat_state",
+                "params": {
+                    "selected_session_id": "t3:thread:delegated-task:abc",
+                    "popped_out": False,
+                },
+            }
 
-        with ws_client.websocket_connect(
-            f"ws://127.0.0.1:51177/ws/agent-rpc?desktop_token={DESKTOP_CHAT_TOKEN}",
-            subprotocols=["vii-token", PAGE_TOKEN],
-        ) as desktop_ws:
-            init_ev = desktop_ws.receive_json()
-            assert init_ev["event"] == "desktop.chat_state"
-            assert (
-                init_ev["params"]["selected_session_id"]
-                == "t3:thread:delegated-task:abc"
-            )
-            desktop_ws.send_json(
-                {
-                    "id": "d1",
-                    "method": "desktop.set_popped_out",
-                    "params": {"popped_out": True},
+            with ws_client.websocket_connect(
+                "ws://127.0.0.1:51177/ws/agent-rpc",
+                subprotocols=["vii-token", PAGE_TOKEN],
+            ) as phone_ws:
+                phone_ws.send_json(
+                    {
+                        "id": "p1",
+                        "method": "desktop.set_popped_out",
+                        "params": {"popped_out": True},
+                    }
+                )
+                denied = phone_ws.receive_json()
+                assert denied["error"]["code"] == "forbidden"
+                assert chat_state.poppedOut is False
+
+            with ws_client.websocket_connect(
+                f"ws://127.0.0.1:51177/ws/agent-rpc?desktop_token={DESKTOP_CHAT_TOKEN}",
+                subprotocols=["vii-token", PAGE_TOKEN],
+            ) as desktop_ws:
+                init_ev = desktop_ws.receive_json()
+                assert init_ev["event"] == "desktop.chat_state"
+                assert (
+                    init_ev["params"]["selected_session_id"]
+                    == "t3:thread:delegated-task:abc"
+                )
+
+                def _recv_rpc_reply(ws: Any, expected_id: str) -> dict[str, Any]:
+                    for _ in range(5):
+                        msg = ws.receive_json()
+                        if msg.get("id") == expected_id:
+                            return msg
+                    raise AssertionError(f"Did not receive RPC reply for {expected_id}")
+
+                desktop_ws.send_json(
+                    {
+                        "id": "d0",
+                        "method": "desktop.select_session",
+                        "params": {"session_id": "t3:thr-123"},
+                    }
+                )
+                sel_msg = _recv_rpc_reply(desktop_ws, "d0")
+                assert sel_msg["result"]["selected_session_id"] == "t3:thr-123"
+
+                obs_sel = obs_ws.receive_json()
+                assert obs_sel == {
+                    "event": "desktop.chat_state",
+                    "params": {
+                        "selected_session_id": "t3:thr-123",
+                        "popped_out": False,
+                    },
                 }
-            )
-            ok_msg = desktop_ws.receive_json()
-            assert ok_msg["id"] == "d1"
-            assert ok_msg["result"]["popped_out"] is True
+
+                desktop_ws.send_json(
+                    {
+                        "id": "d1",
+                        "method": "desktop.set_popped_out",
+                        "params": {"popped_out": True},
+                    }
+                )
+                ok_msg = _recv_rpc_reply(desktop_ws, "d1")
+                assert ok_msg["result"]["popped_out"] is True
+
+                obs_pop = obs_ws.receive_json()
+                assert obs_pop["params"]["popped_out"] is True
 
 
 def test_t3_thread_state_updates_and_unread_mapping(tmp_path: Path) -> None:
-    # Unread derives from latestRunCompletedAt > lastVisitedAt when active
+    # Unread derives from latestRunCompletedAt > pinnedAt (manualReadAt), ignoring lastVisitedAt
     info_unread = map_session_info(
         {
             "id": "thr-1",
             "title": "Demo",
             "status": "idle",
             "latestRunCompletedAt": "2026-12-17T10:05:00Z",
-            "lastVisitedAt": "2026-12-17T10:00:00Z",
+            "lastVisitedAt": "2026-12-17T10:09:00Z",
+            "pinnedAt": "2026-12-17T10:00:00Z",
         },
         {},
     )
     assert info_unread.unread is True
+    assert info_unread.pinned is False
 
     info_read = map_session_info(
         {
@@ -322,13 +381,15 @@ def test_t3_thread_state_updates_and_unread_mapping(tmp_path: Path) -> None:
             "title": "Demo",
             "status": "idle",
             "latestRunCompletedAt": "2026-12-17T10:05:00Z",
-            "lastVisitedAt": "2026-12-17T10:06:00Z",
+            "lastVisitedAt": "2026-12-17T10:00:00Z",
+            "pinnedAt": "2026-12-17T10:06:00Z",
         },
         {},
     )
     assert info_read.unread is False
+    assert info_read.pinned is False
 
-    # T3Backend dispatches settle/unsettle/snooze/unsnooze/visit/mark_unread and builds t3:// URL
+    # T3Backend dispatches settle/unsettle/snooze/unsnooze/visit(pin)/mark_unread(unpin)
     class _FakeConn:
         def __init__(self) -> None:
             self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -357,6 +418,9 @@ def test_t3_thread_state_updates_and_unread_mapping(tmp_path: Path) -> None:
     async def _run_all() -> None:
         for act in ("settle", "unsettle", "snooze", "unsnooze", "visit", "mark_unread"):
             await backend.update_thread_state("thr-1", act)
+        # Re-marking Read on an already-pinned thread unpins first to refresh pinnedAt
+        backend._threads["thr-1"]["pinnedAt"] = "2026-12-17T10:00:00Z"
+        await backend.update_thread_state("thr-1", "visit")
 
     asyncio.run(_run_all())
     types = [payload["type"] for _tag, payload in fake_conn.calls]
@@ -365,7 +429,9 @@ def test_t3_thread_state_updates_and_unread_mapping(tmp_path: Path) -> None:
         "thread.unsettle",
         "thread.snooze",
         "thread.unsnooze",
-        "thread.visit",
-        "thread.mark-unread",
+        "thread.pin",
+        "thread.unpin",
+        "thread.unpin",
+        "thread.pin",
     ]
     assert backend.open_url("thr-1") == "t3code://threads/env-local-1/thr-1"

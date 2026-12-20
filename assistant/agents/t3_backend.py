@@ -1013,38 +1013,26 @@ class T3Backend:
                 "reason": "user",
             }
         elif action == "visit":
-            now_dt = datetime.datetime.now(datetime.timezone.utc)
-            raw_completed = (self._threads.get(external_id) or {}).get(
-                "latestRunCompletedAt"
-            )
-            completed_dt: datetime.datetime | None = None
-            if isinstance(raw_completed, str) and raw_completed.strip():
-                c_text = raw_completed.strip()
-                if c_text.endswith("Z"):
-                    c_text = c_text[:-1] + "+00:00"
-                try:
-                    completed_dt = datetime.datetime.fromisoformat(c_text)
-                    if completed_dt.tzinfo is None:
-                        completed_dt = completed_dt.replace(
-                            tzinfo=datetime.timezone.utc
-                        )
-                except ValueError:
-                    completed_dt = None
-            visited_dt = (
-                max(now_dt, completed_dt) if completed_dt is not None else now_dt
-            )
-            visited_iso = visited_dt.isoformat(timespec="milliseconds").replace(
-                "+00:00", "Z"
-            )
+            # `pinnedAt` is hijacked as manualReadAt. T3's `thread.pin` preserves an existing
+            # `pinnedAt` if already pinned, so unpin first to refresh `pinnedAt` past the
+            # latest completed run.
+            if (self._threads.get(external_id) or {}).get("pinnedAt"):
+                await conn.request(
+                    "orchestration.dispatchCommand",
+                    {
+                        "type": "thread.unpin",
+                        "commandId": str(uuid.uuid4()),
+                        "threadId": external_id,
+                    },
+                )
             cmd = {
-                "type": "thread.visit",
+                "type": "thread.pin",
                 "commandId": cmd_id,
                 "threadId": external_id,
-                "visitedAt": visited_iso,
             }
         elif action == "mark_unread":
             cmd = {
-                "type": "thread.mark-unread",
+                "type": "thread.unpin",
                 "commandId": cmd_id,
                 "threadId": external_id,
             }
