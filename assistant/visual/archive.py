@@ -36,12 +36,11 @@ from assistant.model.trajectory import (
     ToolCall,
     ToolResult,
 )
+from assistant.paths import DATA_DIR
 
 log = logging.getLogger(__name__)
 
-DEFAULT_ARCHIVE_DIR = (
-    Path.home() / ".local" / "share" / "vii-assistant" / "visual_trajectories"
-)
+DEFAULT_ARCHIVE_DIR = DATA_DIR / "visual_trajectories"
 
 
 def _utc_iso() -> str:

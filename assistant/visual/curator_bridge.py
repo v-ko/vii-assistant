@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 
 from assistant.curator_client import CURATOR_SERVER_URL, push_item
+from assistant.paths import DATA_DIR
 from assistant.visual.models import (
     ExtractedPost,
     extract_post_id_from_url,
@@ -30,9 +31,7 @@ from assistant.visual.models import (
 
 log = logging.getLogger(__name__)
 
-DEFAULT_OUTBOX_PATH = (
-    Path.home() / ".local" / "share" / "vii-assistant" / "curator_outbox.jsonl"
-)
+DEFAULT_OUTBOX_PATH = DATA_DIR / "curator_outbox.jsonl"
 INTEGRATION_NAME = "vii-visual"
 
 

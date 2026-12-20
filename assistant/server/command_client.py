@@ -5,8 +5,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+from assistant.paths import resolve_config_dir
+
 DESKTOP_SERVER_HOST = "127.0.0.1"
-DESKTOP_TOKEN_FILE = Path.home() / ".config" / "vii-assistant" / "desktop-token"
+DESKTOP_TOKEN_FILE = resolve_config_dir() / "desktop-token"
 
 _SIMPLE_POST_COMMANDS = {
     "toggle_terminal",

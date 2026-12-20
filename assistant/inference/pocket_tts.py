@@ -21,6 +21,8 @@ from typing import Any
 
 import numpy as np
 
+from assistant.paths import CACHE_DIR
+
 log = logging.getLogger(__name__)
 
 POCKET_SAMPLE_RATE = 24000
@@ -28,9 +30,7 @@ POCKET_ONNX_REPO_ID = "vlapky/pocket-tts-onnx"
 POCKET_DEFAULT_LANGUAGE = "english_2026-04"
 POCKET_DEFAULT_PRECISION = "int8"
 POCKET_DEFAULT_VOICE = "alba"
-POCKET_DEFAULT_CACHE_DIR = (
-    Path.home() / ".cache" / "vii-assistant" / "models" / "pocket-tts-onnx"
-)
+POCKET_DEFAULT_CACHE_DIR = CACHE_DIR / "models" / "pocket-tts-onnx"
 POCKET_PREDEFINED_VOICES = frozenset(
     {"alba", "azelma", "cosette", "eponine", "fantine", "javert", "jean", "marius"}
 )

@@ -17,11 +17,12 @@ import httpx
 from assistant.acp.session_store import AcpSessionData, AcpSessionStore
 from assistant.inference.openai_api import OPENAI_EXPOSED_MODELS
 from assistant.model_configs import MODEL_SPECS
+from assistant.paths import CONFIG_DIR
 
 log = logging.getLogger(__name__)
 
 DEFAULT_INFERENCE_URL = "http://127.0.0.1:8008"
-DEFAULT_VII_CONFIG_PATH = Path.home() / ".config" / "vii-assistant" / "config.json"
+DEFAULT_VII_CONFIG_PATH = CONFIG_DIR / "config.json"
 
 CHAT_SYSTEM_PROMPT = (
     "You are Vii, a concise, helpful local assistant running on the user's machine. "

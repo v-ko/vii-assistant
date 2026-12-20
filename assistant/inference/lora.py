@@ -2,7 +2,7 @@
 
 Requires only ``torch`` and ``safetensors`` (no ``peft`` or ``bitsandbytes``).
 Saves and loads standard ``adapter_config.json`` + ``adapter_model.safetensors``
-files under ``~/.cache/vii-assistant/adapters/<name>/`` (overridable via
+files under ``~/.cache/vii/adapters/<name>/`` (overridable via
 ``VII_ADAPTERS_DIR``).
 """
 
@@ -21,9 +21,11 @@ import torch
 import torch.nn as nn
 from safetensors.torch import load_file, save_file
 
+from assistant.paths import CACHE_DIR
+
 log = logging.getLogger(__name__)
 
-DEFAULT_ADAPTERS_DIR = Path.home() / ".cache" / "vii-assistant" / "adapters"
+DEFAULT_ADAPTERS_DIR = CACHE_DIR / "adapters"
 
 DEFAULT_LORA_TARGET_MODULES: tuple[str, ...] = (
     "q_proj",

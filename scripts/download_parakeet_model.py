@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Download and extract the Parakeet TDT 0.6B v3 INT8 ONNX model.
 
-Downloads to ~/.cache/vii-assistant/models/parakeet-tdt-0.6b-v3-int8/
+Downloads to ~/.cache/vii/models/parakeet-tdt-0.6b-v3-int8/
 """
 
 import shutil
@@ -13,7 +13,7 @@ from pathlib import Path
 # TODO: Before release, host on a permanent URL or switch to HuggingFace Hub.
 MODEL_URL = "https://blob.handy.computer/parakeet-v3-int8.tar.gz"
 MODEL_DIR_NAME = "parakeet-tdt-0.6b-v3-int8"
-CACHE_BASE = Path.home() / ".cache" / "vii-assistant" / "models"
+CACHE_BASE = Path.home() / ".cache" / "vii" / "models"
 MODEL_DIR = CACHE_BASE / MODEL_DIR_NAME
 
 EXPECTED_FILES = [

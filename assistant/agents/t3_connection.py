@@ -23,6 +23,8 @@ import httpx
 import websockets
 from websockets.asyncio.client import ClientConnection
 
+from assistant.paths import resolve_config_dir
+
 log = logging.getLogger(__name__)
 
 ORCHESTRATION_PROTOCOL_VERSION = "2"
@@ -35,8 +37,7 @@ def default_t3_home() -> Path:
 
 
 def default_token_cache_path() -> Path:
-    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return config_home / "vii" / "t3-session.json"
+    return resolve_config_dir() / "t3-session.json"
 
 
 def default_t3_cli_path() -> str | None:
@@ -47,7 +48,9 @@ def default_t3_cli_path() -> str | None:
     for base in (Path.home() / ".local" / "bin", Path.home() / ".t3" / "bin"):
         for name in names:
             candidate = base / name
-            if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
+            if candidate.is_file() and (
+                os.name == "nt" or os.access(candidate, os.X_OK)
+            ):
                 return str(candidate)
     return None
 

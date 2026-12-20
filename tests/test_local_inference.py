@@ -314,12 +314,12 @@ class TestConfigDirOverride:
         from assistant.services.config_file_adapter import resolve_config_dir
 
         monkeypatch.delenv("VII_CONFIG_DIR", raising=False)
-        assert resolve_config_dir() == Path.home() / ".config" / "vii-assistant"
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        assert resolve_config_dir() == Path.home() / ".config" / "vii"
 
         monkeypatch.setenv("VII_CONFIG_DIR", "   ")
-        assert resolve_config_dir() == Path.home() / ".config" / "vii-assistant"
+        assert resolve_config_dir() == Path.home() / ".config" / "vii"
 
         custom = tmp_path / "isolated-cfg"
         monkeypatch.setenv("VII_CONFIG_DIR", str(custom))
         assert resolve_config_dir() == custom
-

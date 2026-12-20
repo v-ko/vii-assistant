@@ -14,15 +14,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from assistant.paths import DATA_DIR
 from assistant.visual.subtasks import (
     SHARED_VISUAL_SYSTEM_PROMPT,
     SUBTASK_SPECS,
     default_subtask_prompts,
 )
 
-DEFAULT_POLICY_DIR = (
-    Path.home() / ".local" / "share" / "vii-assistant" / "visual_policy"
-)
+DEFAULT_POLICY_DIR = DATA_DIR / "visual_policy"
 MAX_SYSTEM_PROMPT_CHARS = 700
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 

@@ -15,17 +15,10 @@ from PySide6.QtCore import QTimer
 from sivkit.storage.delta import Delta
 from sivkit.storage.origin import Origin
 
+from assistant.paths import CONFIG_DIR, resolve_config_dir
+
 log = logging.getLogger(__name__)
 
-def resolve_config_dir() -> Path:
-    """Return the config directory, honoring ``VII_CONFIG_DIR`` when set."""
-    override = os.environ.get("VII_CONFIG_DIR", "").strip()
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".config" / "vii-assistant"
-
-
-CONFIG_DIR = resolve_config_dir()
 CONFIG_FILE = CONFIG_DIR / "config.json"
 DEBOUNCE_MS = 1000
 

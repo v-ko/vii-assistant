@@ -117,7 +117,7 @@ def main(
 
     configure_logging(
         level=logging.DEBUG if debug else None,
-        log_file=LOGS_DIR / "vii-assistant.log",
+        log_file=LOGS_DIR / "vii.log",
         capture_qt=True,
     )
 
@@ -175,9 +175,7 @@ def main(
                         )
                     )
 
-        sivkit.call_delayed(
-            lambda: asyncio.ensure_future(_auto_load_model()), 0
-        )
+        sivkit.call_delayed(lambda: asyncio.ensure_future(_auto_load_model()), 0)
 
     # Start desktop server on the Qt/qasync event loop
     desktop_server = DesktopServer(DEFAULT_DESKTOP_SERVER_PORT)

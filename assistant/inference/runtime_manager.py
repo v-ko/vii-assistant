@@ -87,6 +87,8 @@ ArchiveDownloader = Callable[
 
 def default_runtimes_dir(platform: str | None = None) -> Path:
     """Return the default managed runtimes directory for the given platform."""
+    from assistant.paths import APP_NAMESPACE, resolve_cache_dir
+
     env_dir = os.environ.get("VII_RUNTIMES_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
@@ -94,8 +96,8 @@ def default_runtimes_dir(platform: str | None = None) -> Path:
     if plat == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
         if local_app_data:
-            return Path(local_app_data) / "vii-assistant" / "runtimes"
-    return Path.home() / ".cache" / "vii-assistant" / "runtimes"
+            return Path(local_app_data) / APP_NAMESPACE / "runtimes"
+    return resolve_cache_dir(plat) / "runtimes"
 
 
 def _sha256_file(path: Path) -> str:
@@ -314,13 +316,15 @@ class LlamaRuntimeManager:
             "source": source,
             "version": str(self._spec.get("version", "")),
             "installed_version": installed_version,
-            "backend": str(self._spec.get("backend", "vulkan"))
-            if self.downloadable
-            else "system",
+            "backend": (
+                str(self._spec.get("backend", "vulkan"))
+                if self.downloadable
+                else "system"
+            ),
             "executable_path": exe_path,
-            "approx_size_mb": int(self._spec.get("approx_size_mb", 0))
-            if self.downloadable
-            else 0,
+            "approx_size_mb": (
+                int(self._spec.get("approx_size_mb", 0)) if self.downloadable else 0
+            ),
             "downloaded_bytes": dl_bytes,
             "total_bytes": total_bytes,
             "download_progress": progress,

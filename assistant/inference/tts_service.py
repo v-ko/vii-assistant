@@ -24,14 +24,14 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from assistant.paths import CACHE_DIR
+
 log = logging.getLogger(__name__)
 
 KOKORO_SAMPLE_RATE = 24000
 KOKORO_ONNX_REPO_ID = "onnx-community/Kokoro-82M-v1.0-ONNX"
 KOKORO_DEFAULT_MODEL_FILE = "onnx/model.onnx"
-KOKORO_DEFAULT_CACHE_DIR = (
-    Path.home() / ".cache" / "vii-assistant" / "models" / "kokoro-82m-v1.0-onnx"
-)
+KOKORO_DEFAULT_CACHE_DIR = CACHE_DIR / "models" / "kokoro-82m-v1.0-onnx"
 DEFAULT_VOICE = "alba"
 DEFAULT_LANG_CODE = "a"
 DEFAULT_TTS_BACKEND = "pocket"

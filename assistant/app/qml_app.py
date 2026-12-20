@@ -55,13 +55,13 @@ class ViiQmlApp(QApplication):
         super().__init__(sys.argv)
         self.styleHints().colorSchemeChanged.connect(self._on_color_scheme_changed)
         set_main_loop(QtMainLoop(self))
-        # Keep organizationName empty and applicationName="vii-assistant" (matching
+        # Keep organizationName empty and applicationName="vii" (matching assistant.paths /
         # assistant.constants) so QStandardPaths and QtWebEngine profiles stay flat under
-        # ~/.local/share/vii-assistant and ~/.cache/vii-assistant without org folder nesting.
+        # ~/.local/share/vii and ~/.cache/vii without org folder nesting.
         self.setOrganizationName("")
         self.setApplicationName(APP_NAME)
         self.setApplicationDisplayName(APP_DISPLAY_NAME)
-        self.setDesktopFileName(APP_NAME)
+        self.setDesktopFileName("vii-assistant")
         self.setQuitOnLastWindowClosed(False)
 
         self.view_state = view_state

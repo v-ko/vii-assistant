@@ -11,13 +11,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_qt_app_identity_and_phone_profile_paths(tmp_path: Path) -> None:
-    """Verify Vii keeps flat vii-assistant paths and pins the phone WebEngine profile."""
+    """Verify Vii keeps flat vii paths and pins the phone WebEngine profile."""
     cfg_dir = tmp_path / "cfg"
+    data_home = tmp_path / "data"
+    cache_home = tmp_path / "cache"
     env = {
         **os.environ,
         "QT_QPA_PLATFORM": "offscreen",
         "VII_CONFIG_DIR": str(cfg_dir),
+        "XDG_DATA_HOME": str(data_home),
+        "XDG_CACHE_HOME": str(cache_home),
     }
+    env.pop("VII_DATA_DIR", None)
+    env.pop("VII_CACHE_DIR", None)
     script = """
 from pathlib import Path
 from PySide6.QtCore import QCoreApplication
@@ -34,8 +40,8 @@ vs = AppViewState()
 app = ViiQmlApp(vs)
 
 assert app.organizationName() == "", f"unexpected org: {app.organizationName()!r}"
-assert app.applicationName() == APP_NAME == "vii-assistant"
-assert app.applicationDisplayName() == APP_DISPLAY_NAME == "Vii Assistant"
+assert app.applicationName() == APP_NAME == "vii"
+assert app.applicationDisplayName() == APP_DISPLAY_NAME == "Vii"
 assert Path(app._chat_settings.fileName()) == Path(
     __import__("os").environ["VII_CONFIG_DIR"]
 ) / "ui-settings.ini", f"unexpected QSettings path: {app._chat_settings.fileName()!r}"

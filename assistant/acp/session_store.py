@@ -10,9 +10,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_SESSIONS_DIR = (
-    Path.home() / ".local" / "share" / "vii-assistant" / "acp-sessions"
-)
+from assistant.paths import DATA_DIR
+
+DEFAULT_SESSIONS_DIR = DATA_DIR / "acp-sessions"
 
 
 @dataclass

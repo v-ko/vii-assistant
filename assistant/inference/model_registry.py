@@ -1,8 +1,8 @@
 """Download-first model registry and per-task active selection for vii-inference.
 
-Manages local model assets under ``~/.cache/vii-assistant/models/<model_key>/``
+Manages local model assets under ``~/.cache/vii/models/<model_key>/``
 (configurable via ``VII_MODELS_DIR``) and persists the active model per task in
-``~/.config/vii-assistant/inference_state.json``.
+``~/.config/vii/inference_state.json``.
 """
 
 from __future__ import annotations
@@ -27,13 +27,12 @@ from assistant.model_configs import (
     MANAGED_MODEL_SPECS,
     get_managed_model_specs,
 )
+from assistant.paths import CACHE_DIR, CONFIG_DIR
 
 log = logging.getLogger(__name__)
 
-DEFAULT_MODELS_CACHE_DIR = Path.home() / ".cache" / "vii-assistant" / "models"
-DEFAULT_INFERENCE_STATE_FILE = (
-    Path.home() / ".config" / "vii-assistant" / "inference_state.json"
-)
+DEFAULT_MODELS_CACHE_DIR = CACHE_DIR / "models"
+DEFAULT_INFERENCE_STATE_FILE = CONFIG_DIR / "inference_state.json"
 _CHUNK_SIZE = 256 * 1024  # 256 KiB
 
 

@@ -12,9 +12,9 @@ Requires Python 3.13+ and `systemd=true` in `/etc/wsl.conf`:
 uv venv ../dev_venv --python 3.13
 uv pip install --python ../dev_venv/bin/python -e ../sivkit/python -e ".[inference]"
 
-mkdir -p ~/.local/bin ~/.config/vii-assistant ~/.config/systemd/user
+mkdir -p ~/.local/bin ~/.config/vii ~/.config/systemd/user
 ln -sfn "$(realpath ../dev_venv/bin/vii-inference)" ~/.local/bin/vii-inference
-printf "VII_INFERENCE_HOST=0.0.0.0\nVII_INFERENCE_PORT=8008\n" > ~/.config/vii-assistant/inference.env
+printf "VII_INFERENCE_HOST=0.0.0.0\nVII_INFERENCE_PORT=8008\n" > ~/.config/vii/inference.env
 ln -sfn "$(realpath deploy/vii-inference.service)" ~/.config/systemd/user/vii-inference.service
 
 systemctl --user daemon-reload
@@ -48,7 +48,7 @@ vii-run-dev --isolated-config   # Use a temporary VII_CONFIG_DIR (leaves config.
 # Run ad-hoc Windows Python scripts/tests directly from WSL
 scripts/win_python.sh --isolated-config -c "import assistant.services.config_file_adapter as c; print(c.CONFIG_DIR)"
 ```
-`--isolated-config` sets `VII_CONFIG_DIR` to a temporary directory on Windows NTFS so tests never touch `%USERPROFILE%\.config\vii-assistant\config.json`. For direct WSL→Windows `127.0.0.1` loopback, set `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig` (active after `wsl --shutdown`).
+`--isolated-config` sets `VII_CONFIG_DIR` to a temporary directory on Windows NTFS so tests never touch `%USERPROFILE%\.config\vii\config.json`. For direct WSL→Windows `127.0.0.1` loopback, set `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig` (active after `wsl --shutdown`).
 
 # Credits
 Thank you to the developers of the (Handy)[https://github.com/cjpais/Handy] app which heavily inspired the transcription feature in vii.

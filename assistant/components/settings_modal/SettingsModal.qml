@@ -950,7 +950,7 @@ Popup {
                         TextField {
                             id: fcmServiceAccount
                             Layout.fillWidth: true
-                            placeholderText: "~/.config/vii-assistant/fcm-service-account.json"
+                            placeholderText: "~/.config/vii/fcm-service-account.json"
                             text: settingsModalVM.phoneAccount.fcm_service_account ?? ""
                             onEditingFinished: settingsModalVM.setFcmServiceAccount(text)
                         }

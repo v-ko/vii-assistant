@@ -189,8 +189,8 @@ def test_configure_logging_excepthooks_installed_once(tmp_path):
     assert sys.excepthook is hook_after_first
 
 
-def test_app_data_dir_scoped_to_vii_assistant():
+def test_app_data_dir_scoped_to_vii():
     from assistant import constants
 
-    assert constants.APP_DATA_DIR.name == "vii-assistant"
+    assert constants.APP_DATA_DIR.name == "vii"
     assert constants.LOGS_DIR == constants.APP_DATA_DIR / "logs"

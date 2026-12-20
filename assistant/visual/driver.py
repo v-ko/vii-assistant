@@ -25,14 +25,13 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
+from assistant.paths import DATA_DIR
 from assistant.visual.models import CapturedFrame
 from assistant.visual.scroll import frame_pixel_diff
 
 log = logging.getLogger(__name__)
 
-DEFAULT_BROWSER_PROFILE_DIR = (
-    Path.home() / ".local" / "share" / "vii-assistant" / "visual_browser_profile"
-)
+DEFAULT_BROWSER_PROFILE_DIR = DATA_DIR / "visual_browser_profile"
 
 
 @runtime_checkable

@@ -6,8 +6,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QStandardPaths
 
-APP_NAME = "vii-assistant"
-APP_DISPLAY_NAME = "Vii Assistant"
+from assistant.paths import (
+    APP_DISPLAY_NAME,
+    APP_NAMESPACE,
+    resolve_cache_dir,
+    resolve_data_dir,
+)
+
+APP_NAME = APP_NAMESPACE
 
 if not QCoreApplication.applicationName():
     QCoreApplication.setApplicationName(APP_NAME)
@@ -47,12 +53,20 @@ INFERENCE_WS_URL = (
     + "/ws/context"
 )
 
-# App data & cache paths
-APP_DATA_DIR = Path(
-    QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+# App data & cache paths (honor VII_DATA_DIR / VII_CACHE_DIR when set, else Qt standard locations)
+APP_DATA_DIR = (
+    resolve_data_dir()
+    if os.environ.get("VII_DATA_DIR", "").strip()
+    else Path(
+        QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+    )
 )
-CACHE_DIR = Path(
-    QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)
+CACHE_DIR = (
+    resolve_cache_dir()
+    if os.environ.get("VII_CACHE_DIR", "").strip()
+    else Path(
+        QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)
+    )
 )
 LOGS_DIR = APP_DATA_DIR / "logs"
 RECORDINGS_DIR = APP_DATA_DIR / "transcription_recordings"
