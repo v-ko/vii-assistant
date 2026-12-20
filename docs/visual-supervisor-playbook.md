@@ -107,3 +107,4 @@ Always include ALL of these sections in your final reply **and send the same sum
 - **Curator**: pushed vs. outbox queue count, `post_id` resolution rate
 - **Supervision Actions**: table of `privileged` replays (`seq`, `tag`, `privileged_passed`, `registered_example_id`), any candidate `PolicyVersion` validated/promoted
 - **Distillation & Escalation**: `val-stats` summary + whether Manager/User action is needed (CAPTCHA/login, code fix, or OPSD LoRA training).
+- **Thread Lifecycle**: Scheduled runs each start in a fresh top-level thread. If the run completed cleanly with no CAPTCHA/login blocker and no unresolved infra failure, call `t3_thread_organize(action="settle")` on your own thread at turn end so it is ready to archive; otherwise leave it unsettled for human attention.
