@@ -847,7 +847,6 @@ def verify_branch_cmd(
                     await vlm.unload_model()
                 except Exception as exc:  # noqa: BLE001
                     log.warning("Failed to unload model after verify-branch: %s", exc)
-            await vlm.close()
 
     try:
         report = asyncio.run(_run())
