@@ -678,3 +678,170 @@ async def test_supervisor_hint_never_truncated_and_degenerate_bbox_diagnosed():
     assert not act.parse_ok
     assert "Degenerate zero-area bbox" in act.reason
     assert seen_temps == [0.25]
+
+
+def test_inspector_operation_graph_analysis_markdown_reviews_and_terminal_expand(
+    tmp_path: Path,
+):
+    from assistant.app.view_state import AppViewState
+    from assistant.components.terminal_window.view_state import TerminalViewState
+    from assistant.visual.analysis_store import AnalysisStore, extract_trajectory_refs
+
+    # 1. Trajectory ref extraction from free-form Markdown
+    refs = extract_trajectory_refs(
+        "Check [[seq:2|Adobe ad]], [[post:2]], [[branch:run/feed_gather/other]], "
+        "and [link](vii-traj://run/feed_gather/b1#seq=2&subtask=extract_post).",
+        default_branch="run/feed_gather/b1",
+    )
+    assert any(r["seq"] == 2 and r["kind"] == "step" for r in refs)
+    assert any(r["seq"] == 2 and r["kind"] == "post" for r in refs)
+    assert any(
+        r["kind"] == "branch" and r["branch"] == "run/feed_gather/other" for r in refs
+    )
+
+    # 2. Seed an archived branch + privileged fork + verification analysis + Markdown review
+    archive = TrajectoryArchive(tmp_path / "traj")
+    branch, req_id, run_id = archive.start_run_branch(
+        workflow="feed_gather", model="qwen3_vl_4b"
+    )
+    blob = archive.save_blob(_make_textured_frame(1).png_bytes, width=640, height=400)
+    archive.record_step(
+        branch,
+        run_id=run_id,
+        seq=1,
+        step_name="assess_page_state",
+        response_text='{"state": "feed_ready", "confidence": 0.99, "reason": "ok"}',
+        result_text="feed_ready (0.99)",
+        input_attachments=[blob],
+    )
+    archive.record_step(
+        branch,
+        run_id=run_id,
+        seq=2,
+        step_name="extract_post",
+        tool_arguments={"post_bbox": [200, 100, 700, 500]},
+        response_text='{"author": "", "title": "Strategic Supply Agreement", "body_text": "", "is_ad": false}',
+        result_text="extracted Strategic Supply Agreement",
+        input_attachments=[blob],
+    )
+    archive.finish_run(branch, request_id=req_id, run_id=run_id, status="done")
+    fork_branch = archive.fork_privileged_branch(branch, label="privileged")
+
+    store = AnalysisStore(tmp_path / "traj")
+    store.save_verification(
+        branch,
+        {
+            "branch": branch,
+            "run_model": "qwen3_vl_4b",
+            "verifier_model": "qwen3_vl_4b",
+            "policy_version": "v0007_detect_clipping_compact_json",
+            "posts_verified": 1,
+            "posts_clean_vlm": 0,
+            "vlm_clean_rate": 0.0,
+            "posts_with_vlm_mistakes": 1,
+            "silent_misses_caught": 1,
+            "kv_hits": 4,
+            "kv_attempts": 4,
+            "elapsed_s": 3.2,
+            "mistake_taxonomy": [
+                {
+                    "tag": "missed_ad",
+                    "count": 1,
+                    "source": "vlm_verifier",
+                    "severity": "high",
+                }
+            ],
+            "results": [
+                {
+                    "seq": 2,
+                    "unit_id": f"{branch}:step_2",
+                    "extracted": {
+                        "author": "",
+                        "title": "Strategic Supply Agreement",
+                        "is_ad": False,
+                    },
+                    "mistakes": ["headerless_clipped_top", "missed_ad"],
+                    "heuristic_anomalies": [],
+                    "caught_silently": True,
+                    "verifiers": {
+                        "verify_post_header": {
+                            "parse_ok": True,
+                            "checkpoint_hit": True,
+                            "parsed": {"has_header": False, "reason": "header clipped"},
+                        },
+                        "verify_ad_cues": {
+                            "parse_ok": True,
+                            "checkpoint_hit": True,
+                            "parsed": {
+                                "is_ad": True,
+                                "cues": ["View More", "adobe.com"],
+                                "reason": "CTA visible",
+                            },
+                        },
+                    },
+                }
+            ],
+        },
+    )
+
+    state = AgentVisionState()
+    app = create_inspector_app(state, archive=archive)
+    client = TestClient(app)
+
+    # Save a free-form Markdown review via POST /api/branch/reviews
+    post_resp = client.post(
+        "/api/branch/reviews",
+        headers={"X-Vii-Token": state.api_token},
+        json={
+            "branch": branch,
+            "title": "Post-run audit",
+            "author": "manager",
+            "tags": ["ad-cues"],
+            "body": "Look at [[seq:2|Adobe ad]] — clipped top caused missed ad cue.",
+        },
+    )
+    assert post_resp.status_code == 200
+    saved_rev = post_resp.json()["review"]
+    assert saved_rev["author"] == "manager"
+
+    # /api/branches carries verification + review summaries
+    br_list = client.get("/api/branches").json()["branches"]
+    br_entry = next(b for b in br_list if b["name"] == branch)
+    assert br_entry["analysis"]["has_verification"] is True
+    assert br_entry["analysis"]["flagged_count"] == 1
+    assert br_entry["analysis"]["review_count"] == 1
+
+    # /api/branch builds hierarchical operation_graph + related_branches + backlinks
+    payload = client.get("/api/branch", params={"name": branch}).json()
+    graph = payload["operation_graph"]
+    assert graph["frame_count"] == 1
+    step2 = next(n for n in graph["frames"][0]["nodes"] if n["seq"] == 2)
+    assert step2["flagged"] is True
+    ver_children = [c for c in step2["children"] if c["kind"] == "verifier"]
+    md_children = [c for c in step2["children"] if c["kind"] == "md_mention"]
+    assert len(ver_children) == 2 and all(c["kv_hit"] for c in ver_children)
+    assert len(md_children) == 1 and md_children[0]["title"] == "Post-run audit"
+    assert any(
+        r["name"] == fork_branch and r["relation"] == "fork"
+        for r in payload["related_branches"]
+    )
+
+    # Delete review works with token
+    del_resp = client.delete(
+        f"/api/branch/reviews/{saved_rev['id']}",
+        params={"branch": branch},
+        headers={"X-Vii-Token": state.api_token},
+    )
+    assert del_resp.status_code == 200 and del_resp.json()["deleted"] is True
+    archive.close()
+
+    # 3. TerminalViewState expanded toggle
+    tvs = TerminalViewState(AppViewState())
+    seen: list[bool] = []
+    tvs.expanded_changed.connect(seen.append)
+    assert tvs.expanded is False
+    tvs.toggleExpanded()
+    assert tvs.expanded is True
+    tvs.toggleExpanded()
+    assert tvs.expanded is False
+    assert seen == [True, False]

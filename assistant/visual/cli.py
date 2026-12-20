@@ -910,7 +910,7 @@ def verify_branch_cmd(
                 branch,
                 max_posts=max_posts or None,
                 use_kv_checkpoints=not no_kv_cache,
-                include_thumbnails=bool(html_out),
+                include_thumbnails=True,
             )
         finally:
             if unload_after:
@@ -951,6 +951,58 @@ def verify_branch_cmd(
     if html_out:
         summary["html_report"] = str(Path(html_out).resolve())
     click.echo(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+@main.command("add-review")
+@click.argument("branch")
+@click.option("--title", required=True, help="Short heading for the supervisor review.")
+@click.option(
+    "--author",
+    default="supervisor",
+    help="Author label (supervisor | manager | human).",
+)
+@click.option(
+    "--tags",
+    default="",
+    help="Comma-separated tags (e.g. clipped-top,ad-cues).",
+)
+@click.option("--body", default="", help="Inline Markdown review body.")
+@click.option(
+    "--file",
+    "body_file",
+    default="",
+    help="Path to a Markdown file to import as the review body.",
+)
+@click.option("--review-id", default="", help="Optional existing review ID to update.")
+def add_review_cmd(
+    branch: str,
+    title: str,
+    author: str,
+    tags: str,
+    body: str,
+    body_file: str,
+    review_id: str,
+) -> None:
+    """Attach a free-form Markdown supervisor review (with [[seq:N]] / vii-traj:// refs) to a branch."""
+    from assistant.visual.analysis_store import AnalysisStore
+
+    text = body
+    if body_file:
+        text = Path(body_file).read_text(encoding="utf-8")
+    if not text.strip():
+        raise click.UsageError("Provide --body or --file with non-empty Markdown.")
+
+    tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+    store = AnalysisStore()
+    saved = store.save_review(
+        branch,
+        title=title,
+        body=text,
+        author=author,
+        tags=tag_list,
+        review_id=review_id or None,
+    )
+    click.echo(json.dumps(saved, indent=2, ensure_ascii=False))
 
 
 @main.command("calibrate")

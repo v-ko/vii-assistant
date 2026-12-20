@@ -7,13 +7,25 @@ import "../settings_modal"
 
 Window {
     id: root
-    width: appVM.primaryScreenInfo ? appVM.primaryScreenInfo.width * 0.9 : Screen.width * 0.9
-    height: appVM.primaryScreenInfo ? appVM.primaryScreenInfo.height / 2 : Screen.height / 2
-    x: appVM.primaryScreenInfo ? appVM.primaryScreenInfo.x + (appVM.primaryScreenInfo.width - width) / 2 : (Screen.width - width) / 2
-    y: appVM.primaryScreenInfo ? appVM.primaryScreenInfo.y : 0
+    property bool isExpanded: terminalState ? terminalState.expanded : false
+    property real _screenX: appVM.primaryScreenInfo ? appVM.primaryScreenInfo.x : 0
+    property real _screenY: appVM.primaryScreenInfo ? appVM.primaryScreenInfo.y : 0
+    property real _screenW: appVM.primaryScreenInfo ? appVM.primaryScreenInfo.width : Screen.width
+    property real _screenH: appVM.primaryScreenInfo ? appVM.primaryScreenInfo.height : Screen.height
+
+    width: isExpanded ? _screenW : _screenW * 0.9
+    height: isExpanded ? _screenH : _screenH / 2
+    x: isExpanded ? _screenX : _screenX + (_screenW - width) / 2
+    y: _screenY
     visible: false
     color: "transparent"
     flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+
+    onIsExpandedChanged: {
+        if (root.visible && !slideUp.running && !slideDown.running) {
+            panel.y = 0
+        }
+    }
 
     property bool _zoomBadgeVisible: false
     property int _zoomBadgePercent: 100
@@ -54,10 +66,10 @@ Window {
             id: panel
             width: clipper.width
             height: clipper.height
-            radius: 5
+            radius: root.isExpanded ? 0 : 5
             color: palette.window
             border.color: palette.mid
-            border.width: 1
+            border.width: root.isExpanded ? 0 : 1
 
             // Start fully hidden above
             y: -height
@@ -256,6 +268,12 @@ Window {
         sequences: ["Ctrl+0"]
         autoRepeat: false
         onActivated: if (chatController) chatController.resetZoom()
+    }
+
+    Shortcut {
+        sequences: ["Ctrl+Shift+M", "F11"]
+        autoRepeat: false
+        onActivated: if (terminalState) terminalState.toggleExpanded()
     }
 
     // ── React to view state changes ─────────────────────────────

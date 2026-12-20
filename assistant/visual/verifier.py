@@ -423,6 +423,7 @@ async def verify_branch(
     max_posts: int | None = None,
     use_kv_checkpoints: bool = True,
     include_thumbnails: bool = True,
+    persist_analysis: bool = True,
 ) -> dict[str, Any]:
     """Run atomic VLM verifiers across all extracted posts in ``branch_name`` and aggregate mistakes."""
     t0 = time.monotonic()
@@ -505,7 +506,7 @@ async def verify_branch(
         )
 
     total_posts = len(post_results)
-    return {
+    report: dict[str, Any] = {
         "branch": branch_name,
         "run_model": run_meta.get("model", ""),
         "verifier_model": active_policy.model_key,
@@ -527,6 +528,16 @@ async def verify_branch(
         "mistake_taxonomy": taxonomy,
         "results": [r.to_dict() for r in post_results],
     }
+    if persist_analysis:
+        try:
+            from assistant.visual.analysis_store import AnalysisStore
+
+            AnalysisStore(archive.root_dir).save_verification(branch_name, report)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "Could not persist verification analysis for %s: %s", branch_name, exc
+            )
+    return report
 
 
 # ── Aggregated Visual HTML Report (Standalone Browser + T3 html_render) ─────

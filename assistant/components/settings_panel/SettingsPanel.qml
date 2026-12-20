@@ -21,6 +21,20 @@ Rectangle {
         spacing: 8
 
         Button {
+            id: expandTerminalBtn
+            objectName: "expandTerminalBtn"
+            text: terminalState && terminalState.expanded ? "\u2921 Compact" : "\u2922 Maximize"
+            highlighted: terminalState ? terminalState.expanded : false
+            Layout.fillWidth: true
+            Layout.preferredHeight: buttonHeight
+            onClicked: if (terminalState) terminalState.toggleExpanded()
+            ToolTip.text: terminalState && terminalState.expanded
+                          ? "Restore compact half-screen drop-down (Ctrl+Shift+M)"
+                          : "Expand terminal to maximized screen size (Ctrl+Shift+M)"
+            ToolTip.visible: hovered
+        }
+
+        Button {
             id: shareScreenBtn
             text: appVM && appVM.screenShareActive ? "\u25CF Share screen" : "Share screen"
             highlighted: appVM ? appVM.screenShareActive : false

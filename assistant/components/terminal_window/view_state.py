@@ -15,6 +15,7 @@ class TerminalViewState(QObject):
     """Qt-backed state for the assistant terminal window."""
 
     visible_changed = Signal(bool)
+    expanded_changed = Signal(bool)
     output_text_changed = Signal(str)
     sessions_url_changed = Signal(str)
 
@@ -27,6 +28,7 @@ class TerminalViewState(QObject):
     ):
         super().__init__(parent)
         self._visible = False
+        self._expanded = False
         self._output_text = ""
         self._sessions_url = f"http://127.0.0.1:{sessions_port}/sessions/"
         self.app_state = app_state
@@ -44,6 +46,23 @@ class TerminalViewState(QObject):
             return
         self._visible = value
         self.visible_changed.emit(value)
+
+    # --- expanded (maximized drop-down toggle) ---
+    @Property(bool, notify=expanded_changed)
+    def expanded(self) -> bool:
+        return self._expanded
+
+    @expanded.setter
+    def expanded(self, value: bool) -> None:
+        val = bool(value)
+        if self._expanded == val:
+            return
+        self._expanded = val
+        self.expanded_changed.emit(val)
+
+    @Slot()
+    def toggleExpanded(self) -> None:
+        self.expanded = not self._expanded
 
     # --- output_text ---
     @Property(str, notify=output_text_changed)
