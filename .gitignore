@@ -40,3 +40,6 @@ experiments/**
 # Local untracked plans & Guided Review walkthroughs
 /planning-docs/
 /reviews/
+
+# Personal agent policy wiki & operational playbooks (contains private thread URIs / local IPs)
+/agent-wiki/
