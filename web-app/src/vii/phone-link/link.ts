@@ -64,11 +64,19 @@ export async function startLink(log: Log): Promise<void> {
     },
   };
 
-  async function onUnknownSender(envelope: Envelope) {
-    const device = code && (await acceptPairingRequest(identity, trust, envelope, code));
-    if (!device) return log("ignored a message from an unknown key");
+  async function onUnknownSender(envelope: Envelope): Promise<boolean> {
+    if (!code) {
+      log("rejected a message from an unknown phone (not paired)");
+      return false;
+    }
+    const device = await acceptPairingRequest(identity, trust, envelope, code);
+    if (!device) {
+      log("ignored a message from an unknown key");
+      return true;
+    }
     await xmpp.send(device.publicKey, { type: "paired" } satisfies PairingConfirmation);
     log(`paired with ${device.name}`);
+    return true;
   }
 
   // After a removal, the removed phone still knows the password. The change is tried again at

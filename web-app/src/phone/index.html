@@ -52,10 +52,15 @@
       .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
       .dot.online { background: var(--green); }
       .dot.connecting { background: var(--amber); }
+      .dot.error { background: var(--red); }
       .muted { color: var(--muted); font-size: 13px; }
       .card {
         background: var(--surface); border: 1px solid var(--border);
         border-radius: 12px; padding: 12px; margin-bottom: 10px;
+      }
+      .error-card { border-color: var(--red); background: #261619; }
+      .error-banner {
+        color: #fca5a5; font-size: 14px; font-weight: 500; margin: 0 0 10px;
       }
       .perm-card { border-color: var(--amber); background: #221d14; }
       .perm-card h3 { margin: 0 0 6px; font-size: 15px; color: var(--amber); }

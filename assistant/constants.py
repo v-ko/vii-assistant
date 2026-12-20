@@ -6,8 +6,11 @@ from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QStandardPaths
 
+APP_NAME = "vii-assistant"
+APP_DISPLAY_NAME = "Vii Assistant"
+
 if not QCoreApplication.applicationName():
-    QCoreApplication.setApplicationName("vii-assistant")
+    QCoreApplication.setApplicationName(APP_NAME)
 
 # Root directory for bundled resources (repo root in dev, sys._MEIPASS when frozen)
 BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
@@ -44,9 +47,12 @@ INFERENCE_WS_URL = (
     + "/ws/context"
 )
 
-# App data paths
+# App data & cache paths
 APP_DATA_DIR = Path(
     QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+)
+CACHE_DIR = Path(
+    QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)
 )
 LOGS_DIR = APP_DATA_DIR / "logs"
 RECORDINGS_DIR = APP_DATA_DIR / "transcription_recordings"

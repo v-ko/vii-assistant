@@ -16,6 +16,7 @@ from PySide6.QtWebEngineCore import (
 
 from assistant.actions.phone import set_phone_status
 from assistant.app.phone_view_state import PhoneViewState
+from assistant.constants import APP_DATA_DIR, CACHE_DIR
 from assistant.facade import vii
 from assistant.web.page_token import PAGE_TOKEN
 
@@ -57,9 +58,15 @@ class PhoneBackgroundPage(QObject):
         super().__init__(parent)
         self._vs = phone_vs
         self._url = QUrl(url)
-        # Persistent, so the page keeps its key pair in IndexedDB. A later sibling of this object,
-        # so Qt deletes it after the pages, as Qt requires.
+        # Persistent, so the page keeps its key pair in IndexedDB. Pin storage and cache paths
+        # explicitly under APP_DATA_DIR / CACHE_DIR so Qt metadata changes can never orphan
+        # the paired device identity. A later sibling of this object, so Qt deletes it after
+        # the pages, as Qt requires.
         self._profile = QWebEngineProfile("vii-phone", parent)
+        self._profile.setPersistentStoragePath(
+            str(APP_DATA_DIR / "QtWebEngine" / "vii-phone")
+        )
+        self._profile.setCachePath(str(CACHE_DIR / "QtWebEngine" / "vii-phone"))
         self._page: _Page | None = None
         phone_vs.listening_changed.connect(self._on_listening_changed)
 

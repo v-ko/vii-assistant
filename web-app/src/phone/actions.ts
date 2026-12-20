@@ -36,6 +36,7 @@ class PhoneActions {
   @action
   setSynced(state: PhoneAppViewState, synced: boolean): void {
     state.synced = synced;
+    if (synced) state.rejectionError = "";
   }
 
   @action
@@ -46,6 +47,11 @@ class PhoneActions {
   @action
   setRpcError(state: PhoneAppViewState, error: string): void {
     state.rpcError = error;
+  }
+
+  @action
+  setRejectionError(state: PhoneAppViewState, error: string): void {
+    state.rejectionError = error;
   }
 
   @action
@@ -106,6 +112,7 @@ class PhoneActions {
   resetForForget(state: PhoneAppViewState): void {
     state.paired = false;
     state.synced = false;
+    state.rejectionError = "";
     state.signalingStatus = "offline";
     state.linkStatus = "offline";
     state.selectedSessionId = null;

@@ -65,6 +65,7 @@ export class PhoneAppViewState {
   synced = false;
   rpcReady = false;
   rpcError = "";
+  rejectionError = "";
   signalingStatus: SignalingStatus = "offline";
   linkStatus: LinkStatus = "offline";
   showSettings: boolean;
@@ -110,6 +111,7 @@ export class PhoneAppViewState {
       synced: observable,
       rpcReady: observable,
       rpcError: observable,
+      rejectionError: observable,
       signalingStatus: observable,
       linkStatus: observable,
       showSettings: observable,
@@ -197,6 +199,7 @@ export class PhoneAppViewState {
 
   get statusLabel(): string {
     if (this.synced) return "Synced";
+    if (this.rejectionError) return "Rejected";
     if (this.linkStatus !== "offline") return `Link ${this.linkStatus}`;
     if (this.signalingStatus !== "offline") return `XMPP ${this.signalingStatus}`;
     return this.paired ? "Offline" : "Not paired";
@@ -204,6 +207,7 @@ export class PhoneAppViewState {
 
   get dotClass(): string {
     if (this.synced) return "online";
+    if (this.rejectionError) return "error";
     if (
       this.signalingStatus === "connecting" ||
       this.linkStatus === "connecting" ||

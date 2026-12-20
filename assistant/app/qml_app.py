@@ -35,9 +35,10 @@ from assistant.components.settings_modal.view_model import SettingsModalViewMode
 from assistant.components.snippet_overlay.view_model import SnippetViewModel
 from assistant.components.terminal_window.view_state import TerminalViewState
 from assistant.components.vision_overlay.widget import ModelVisionOverlay
-from assistant.constants import PACKAGE_DIR
+from assistant.constants import APP_DISPLAY_NAME, APP_NAME, PACKAGE_DIR
 from assistant.facade import vii
 from assistant.projections import project_screen_layout
+from assistant.services.config_file_adapter import resolve_config_dir
 from assistant.utils.misc import get_screen_by_name
 
 log = logging.getLogger(__name__)
@@ -54,14 +55,22 @@ class ViiQmlApp(QApplication):
         super().__init__(sys.argv)
         self.styleHints().colorSchemeChanged.connect(self._on_color_scheme_changed)
         set_main_loop(QtMainLoop(self))
-        self.setOrganizationName("Vii")
-        self.setApplicationName("Vii Assistant")
+        # Keep organizationName empty and applicationName="vii-assistant" (matching
+        # assistant.constants) so QStandardPaths and QtWebEngine profiles stay flat under
+        # ~/.local/share/vii-assistant and ~/.cache/vii-assistant without org folder nesting.
+        self.setOrganizationName("")
+        self.setApplicationName(APP_NAME)
+        self.setApplicationDisplayName(APP_DISPLAY_NAME)
+        self.setDesktopFileName(APP_NAME)
         self.setQuitOnLastWindowClosed(False)
 
         self.view_state = view_state
         self.terminal_state = TerminalViewState(self.view_state)
         self.chat_state = ChatWindowViewState(parent=self)
-        self._chat_settings = QSettings()
+        self._chat_settings = QSettings(
+            str(resolve_config_dir() / "ui-settings.ini"),
+            QSettings.Format.IniFormat,
+        )
         set_zoom_factor(
             self.chat_state,
             load_saved_zoom_factor(self._chat_settings),

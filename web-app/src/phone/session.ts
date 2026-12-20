@@ -1,7 +1,14 @@
 import { acceptPairingConfirmation, type PairingOffer, pairingRequest } from "sivkit/peers/pairing";
 import type { LinkStatus, Signal } from "sivkit/peers/peerLink";
 import type { TrustedDevice, TrustStore } from "sivkit/peers/trust";
-import { type Account, type Envelope, type SignalingStatus, XmppSignaling } from "sivkit/peers/xmppSignaling";
+import {
+  type Account,
+  type Envelope,
+  type PeerRejection,
+  type RejectionReason,
+  type SignalingStatus,
+  XmppSignaling,
+} from "sivkit/peers/xmppSignaling";
 import {
   AGENT_SYNC_CHANNEL,
   BLOBS_CHANNEL,
@@ -30,6 +37,8 @@ export type PhoneSessionCallbacks = {
   onDataChannel: (channel: RTCDataChannel) => void;
   onSignalingStatus?: (status: SignalingStatus) => void;
   onLinkStatus?: (status: LinkStatus) => void;
+  onRejected?: (message: string, reason: RejectionReason) => void;
+  onRejectionCleared?: () => void;
 };
 
 export type PhoneSessionHandle = {
@@ -214,8 +223,30 @@ async function connect(
     link.start();
   }
 
+  function formatDesktopRejection(rejection: PeerRejection): string {
+    const desktop = loadPairing()?.desktop;
+    if (rejection.reason === "decrypt_failed") {
+      if (desktop && rejection.senderKey !== desktop.publicKey) {
+        return "Desktop rejected connection: desktop pairing key changed. Re-pair in Settings or restore the desktop profile.";
+      }
+      return "Desktop rejected connection: pairing key mismatch (could not decrypt signaling message). Re-pair in Settings.";
+    }
+    if (rejection.reason === "unknown_sender") {
+      return "Desktop rejected connection: this phone is not paired on the desktop. Re-pair in Settings.";
+    }
+    if (rejection.reason === "clock_skew") {
+      const skewSuffix =
+        rejection.skewMs !== undefined
+          ? ` (${Math.round(Math.abs(rejection.skewMs) / 1000)}s off)`
+          : "";
+      return `Desktop rejected connection: device clocks are out of sync${skewSuffix}. Check date & time on both devices.`;
+    }
+    return "Desktop rejected connection: malformed signaling message.";
+  }
+
   function onDesktopOnline() {
     if (loadPairing()) {
+      callbacks.onRejectionCleared?.();
       const force = forceNextRedial;
       forceNextRedial = false;
       return link.start(force);
@@ -235,7 +266,10 @@ async function connect(
     log,
     sendAudio: true,
     getIceServers: () => xmpp.discoverIceServers(),
-    onStatus: callbacks.onLinkStatus,
+    onStatus: (status) => {
+      if (status === "connected") callbacks.onRejectionCleared?.();
+      callbacks.onLinkStatus?.(status);
+    },
     onDataChannel: (channel) => {
       if (
         channel.label === AGENT_SYNC_CHANNEL ||
@@ -253,7 +287,17 @@ async function connect(
     onPeerOnline: onDesktopOnline,
     onMessage: (_desktop, message) => {
       const signal = message as Signal;
-      if (signal.type === "answer") link.receive(signal);
+      if (signal.type === "answer") {
+        callbacks.onRejectionCleared?.();
+        link.receive(signal);
+      }
+    },
+    onRejected: (rejection) => {
+      const detail = formatDesktopRejection(rejection);
+      log(detail);
+      callbacks.onRejected?.(detail, rejection.reason);
+      // Stop spinning 15s offer timeouts until desktop restarts, user retries, or app resumes.
+      if (!link.connected()) link.close();
     },
     onUnknownSender,
   });
@@ -267,6 +311,7 @@ async function connect(
       }
       xmpp.probe();
       if (xmpp.online && loadPairing() && !link.connected()) {
+        callbacks.onRejectionCleared?.();
         forceNextRedial = false;
         link.start();
       }

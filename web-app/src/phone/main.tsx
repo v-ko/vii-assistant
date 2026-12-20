@@ -1624,10 +1624,13 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
       );
     };
     const log = (line: string) => phoneActions.appendLog(state, line);
+    phoneActions.setRejectionError(state, "");
     const handle = startPhone(pairingOffer, {
       log,
       onSignalingStatus: (s) => phoneActions.setSignalingStatus(state, s),
       onLinkStatus: (s) => phoneActions.setLinkStatus(state, s),
+      onRejected: (message) => phoneActions.setRejectionError(state, message),
+      onRejectionCleared: () => phoneActions.setRejectionError(state, ""),
       onDataChannel: (channel) => {
         if (disposed) return;
         if (channel.label === AGENT_SYNC_CHANNEL) {
@@ -2071,8 +2074,31 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
             )}
 
             {!state.synced && loadPairing() && (
-              <section className="card">
-                <div className="muted">Connecting to desktop…</div>
+              <section className={`card ${state.rejectionError ? "error-card" : ""}`}>
+                {state.rejectionError ? (
+                  <>
+                    <div className="error-banner">{state.rejectionError}</div>
+                    <div className="row" style={{ marginBottom: 8 }}>
+                      <button
+                        type="button"
+                        className="primary"
+                        style={{ padding: "7px 12px", fontSize: 13 }}
+                        onClick={() => phoneActions.setShowSettings(state, true)}
+                      >
+                        Open Settings
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost"
+                        onClick={() => sessionHandleRef.current?.probe("resume")}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="muted">Connecting to desktop…</div>
+                )}
                 <pre className="log">{state.lines.slice(-8).join("\n") || "Starting…"}</pre>
               </section>
             )}
