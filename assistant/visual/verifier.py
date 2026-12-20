@@ -238,7 +238,8 @@ async def verify_post_unit(
             checkpoint_id=ckpt_id,
             use_adapter=use_adapter,
         )
-        if ckpt_id is not None and res.get("checkpoint_hit"):
+        hit = bool(res.get("cache_hit") or res.get("checkpoint_hit", False))
+        if ckpt_id is not None and hit:
             kv_hits += 1
         raw = str(res.get("text", ""))
         parsed, ok = spec.parser(raw)
@@ -246,7 +247,7 @@ async def verify_post_unit(
             "parse_ok": ok,
             "parsed": parsed,
             "raw": raw,
-            "checkpoint_hit": bool(res.get("checkpoint_hit", False)),
+            "checkpoint_hit": hit,
         }
 
     try:
@@ -512,21 +513,23 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
             '<div class="empty">Zero mistakes detected across all verifiers.</div>'
         )
 
-    # Mistake cards (show posts caught by VLM verifiers first, then heuristic-only anomalies)
+    # Split visual filmstrip: VLM-flagged mistakes get full visual thumbnail cards;
+    # heuristic-only rows (where all 3 VLM verifiers passed) render as a compact strip.
     results = list(report.get("results") or [])
-    flagged_posts = [
-        r for r in results if r.get("mistakes") or r.get("heuristic_anomalies")
+    vlm_flagged_posts = [r for r in results if r.get("mistakes")]
+    heuristic_only_posts = [
+        r for r in results if not r.get("mistakes") and r.get("heuristic_anomalies")
     ]
-    flagged_posts.sort(
+    vlm_flagged_posts.sort(
         key=lambda r: (
-            0 if r.get("caught_silently") else (1 if r.get("mistakes") else 2),
+            0 if r.get("caught_silently") else 1,
             -len(r.get("mistakes") or []),
             int(r.get("seq", 0)),
         )
     )
 
     cards_html: list[str] = []
-    for r in flagged_posts:
+    for r in vlm_flagged_posts:
         seq = int(r.get("seq", 0))
         ext = r.get("extracted") or {}
         ver = r.get("verifiers") or {}
@@ -549,14 +552,6 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
             else ""
         )
 
-        # Primary fix approach from first mistake tag
-        first_tag = tags[0] if tags else ""
-        fix_meta = MISTAKE_CATALOG.get(first_tag, {})
-        fix_line = fix_meta.get(
-            "fix_approach", "Review crop and run privileged replay."
-        )
-        ladder_pill = fix_meta.get("ladder_level", "Level 1")
-
         thumb_b64 = r.get("thumbnail_b64") or ""
         thumb_html = (
             f'<img class="thumb" src="data:image/jpeg;base64,{thumb_b64}" alt="seq {seq} crop" />'
@@ -573,8 +568,8 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
         ad_note = f"{'AD' if a_is_ad else 'Organic'}" + (
             f" ({ad_cues_str})" if ad_cues_str else ""
         )
-        title_txt = str(ext.get("title") or ext.get("body_text") or "(empty)")[:90]
-        author_txt = str(ext.get("author") or "(none)")[:40]
+        title_txt = str(ext.get("title") or ext.get("body_text") or "(empty)")[:84]
+        author_txt = str(ext.get("author") or "(none)")[:36]
 
         cards_html.append(f"""
             <div class="m-card">
@@ -586,7 +581,6 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
                   {tag_pills}
                 </div>
                 <div class="m-extracted">
-                  <span class="k">Extracted:</span>
                   <strong>{_esc(title_txt)}</strong>
                   <span class="meta">author={_esc(author_txt)} · is_ad={str(bool(ext.get('is_ad'))).lower()}</span>
                 </div>
@@ -604,22 +598,40 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
                     <span class="v-v">{'✓ ok' if f_ok else '✗ ' + _esc(vf.get('error_kind', 'err'))}</span>
                   </div>
                 </div>
-                <div class="m-reasons">
-                  {_esc(vh.get('reason') or '')}
-                  {(' · ' + _esc(vf.get('reason'))) if (not f_ok and vf.get('reason')) else ''}
-                </div>
-                <div class="m-fix">
-                  <span class="pill pill-info">{_esc(ladder_pill)}</span>
-                  <span>{_esc(fix_line)}</span>
-                </div>
               </div>
             </div>
             """)
 
     if not cards_html:
         cards_html.append(
-            '<div class="empty">All verified posts passed every atomic check.</div>'
+            '<div class="empty">All verified posts passed every atomic VLM check.</div>'
         )
+
+    heur_rows_html: list[str] = []
+    for r in heuristic_only_posts:
+        seq = int(r.get("seq", 0))
+        ext = r.get("extracted") or {}
+        pills = "".join(
+            f'<span class="pill pill-warn">{_esc(t)}</span>'
+            for t in (r.get("heuristic_anomalies") or [])
+        )
+        t_txt = str(ext.get("title") or "(empty)")[:62]
+        a_txt = str(ext.get("author") or "(none)")[:28]
+        heur_rows_html.append(
+            f'<div class="h-row"><span class="seq-badge">seq {seq}</span>{pills}<span class="h-title">{_esc(t_txt)}</span><span class="h-author">{_esc(a_txt)}</span></div>'
+        )
+    heur_section = (
+        f"""
+        <div class="section">
+          <div class="section-title">
+            <span>Heuristic-Only Flags ({len(heuristic_only_posts)} posts — all 3 VLM checks passed)</span>
+          </div>
+          <div class="h-list">{''.join(heur_rows_html)}</div>
+        </div>
+        """
+        if heur_rows_html
+        else ""
+    )
 
     # Verifier reliability strip
     pstats = report.get("verifier_parse_stats") or {}
@@ -713,11 +725,15 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
     border-radius: var(--radius, 8px);
     background: var(--popover, rgba(255,255,255,0.02));
   }}
-  .m-thumb-wrap {{ width: 170px; flex-shrink: 0; }}
+  .m-thumb-wrap {{ width: 155px; flex-shrink: 0; }}
   .thumb {{
-    width: 100%; height: auto; max-height: 150px; object-fit: cover; object-position: top;
+    width: 100%; height: auto; max-height: 112px; object-fit: cover; object-position: top;
     border-radius: 6px; border: 1px solid var(--border, rgba(255,255,255,0.12)); display: block;
   }}
+  .h-list {{ display: flex; flex-direction: column; gap: 6px; }}
+  .h-row {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }}
+  .h-title {{ font-weight: 500; }}
+  .h-author {{ color: var(--muted-foreground, #9ca3af); font-family: var(--font-mono, monospace); font-size: 11px; margin-left: auto; }}
   .thumb-placeholder {{
     width: 100%; height: 96px; display: flex; align-items: center; justify-content: center;
     background: var(--secondary, rgba(255,255,255,0.06)); border-radius: 6px; font-size: 11px;
@@ -791,13 +807,14 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
 
   <div class="section">
     <div class="section-title">
-      <span>Visual Mistake Filmstrip ({len(flagged_posts)} flagged / {total} posts)</span>
+      <span>Visual Mistake Filmstrip ({len(vlm_flagged_posts)} VLM-flagged / {total} posts)</span>
       <span class="pill pill-muted">sorted: silent VLM catches first</span>
     </div>
     <div class="cards">
       {''.join(cards_html)}
     </div>
   </div>
+  {heur_section}
 </div>
 </body>
 </html>
