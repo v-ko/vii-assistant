@@ -33,13 +33,15 @@ def _utc_iso() -> str:
 
 @dataclass
 class PolicyVersion:
-    """One immutable, versioned visual policy (context prompts + model/adapter)."""
+    """One immutable, versioned visual policy (context prompts + per-subtask LoRA adapters + rule provenance)."""
 
     version_id: str
     parent_version_id: str | None
     kind: str  # baseline | context | adapter | hybrid
     model_key: str = "gui_owl_1_5_4b"
     adapter_name: str | None = None
+    subtask_adapters: dict[str, str | None] = field(default_factory=dict)
+    rule_bindings: list[dict[str, Any]] = field(default_factory=list)
     system_prompt: str = SHARED_VISUAL_SYSTEM_PROMPT
     subtask_prompts: dict[str, str] = field(default_factory=default_subtask_prompts)
     status: str = "candidate"  # candidate | active | rejected | retired
@@ -51,6 +53,31 @@ class PolicyVersion:
         if subtask in self.subtask_prompts:
             return self.subtask_prompts[subtask]
         return SUBTASK_SPECS[subtask].default_prompt
+
+    def adapter_for(self, subtask: str) -> str | None:
+        """Return per-subtask LoRA adapter name, falling back to policy-wide ``adapter_name``."""
+        if subtask in self.subtask_adapters:
+            return self.subtask_adapters[subtask]
+        return self.adapter_name
+
+    def adaptation_sample_uris(self) -> set[str]:
+        """Collect all ``vii-traj://...`` sample URIs explicitly marked as adaptation sources."""
+        out: set[str] = set()
+        for rb in self.rule_bindings:
+            for uri in rb.get("adaptation_samples") or []:
+                s = str(uri).strip()
+                if s:
+                    out.add(s)
+        return out
+
+    def superseded_rule_ids(self) -> set[str]:
+        """Return rule IDs explicitly superseded by this PolicyVersion."""
+        out: set[str] = set()
+        for rb in self.rule_bindings:
+            sup = str(rb.get("supersedes_rule_id") or "").strip()
+            if sup:
+                out.add(sup)
+        return out
 
     def check_budgets(self) -> list[str]:
         """Return budget violation strings (empty means within anti-bloat limits)."""
@@ -83,6 +110,8 @@ class PolicyVersion:
             kind=str(data.get("kind", "context")),
             model_key=str(data.get("model_key", "gui_owl_1_5_4b")),
             adapter_name=data.get("adapter_name"),
+            subtask_adapters=dict(data.get("subtask_adapters") or {}),
+            rule_bindings=list(data.get("rule_bindings") or []),
             system_prompt=str(data.get("system_prompt") or SHARED_VISUAL_SYSTEM_PROMPT),
             subtask_prompts=prompts,
             status=str(data.get("status", "candidate")),
@@ -170,6 +199,8 @@ class PolicyRegistry:
         parent_version_id: str | None = None,
         model_key: str | None = None,
         adapter_name: str | None = None,
+        subtask_adapter_overrides: dict[str, str | None] | None = None,
+        rule_bindings_append: list[dict[str, Any]] | None = None,
         clear_adapter: bool = False,
         system_prompt: str | None = None,
         subtask_prompt_overrides: dict[str, str] | None = None,
@@ -195,12 +226,25 @@ class PolicyRegistry:
             if clear_adapter
             else (adapter_name if adapter_name is not None else parent.adapter_name)
         )
+        next_subtask_adapters = {} if clear_adapter else dict(parent.subtask_adapters)
+        if subtask_adapter_overrides:
+            for k, v in subtask_adapter_overrides.items():
+                if k not in SUBTASK_SPECS:
+                    raise KeyError(f"Unknown subtask for adapter override: {k!r}")
+                next_subtask_adapters[k] = v
+
+        next_rule_bindings = list(parent.rule_bindings)
+        if rule_bindings_append:
+            next_rule_bindings.extend(rule_bindings_append)
+
         pv = PolicyVersion(
             version_id=version_id,
             parent_version_id=parent.version_id,
             kind=kind,
             model_key=model_key or parent.model_key,
             adapter_name=next_adapter,
+            subtask_adapters=next_subtask_adapters,
+            rule_bindings=next_rule_bindings,
             system_prompt=(
                 system_prompt if system_prompt is not None else parent.system_prompt
             ),

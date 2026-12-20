@@ -85,11 +85,26 @@ VERIFY_POST_HEADER_QUESTION = (
 )
 
 VERIFY_AD_CUES_QUESTION = (
-    "Inspect this cropped feed card for ANY visual advertising/sponsored cues:\n"
+    "Inspect this cropped feed card (including the bottom-right corner and footer strip) for ANY visual advertising/sponsored cues:\n"
     '- A "Promoted", "Sponsored", or "Ad" label near the top\n'
-    '- A commercial CTA button ("Learn More", "View More", "Shop Now", "Sign Up", "Install", "Download", "Get Started")\n'
-    '- An advertiser domain bar below the media (e.g. "adobe.com", "example.com")\n'
+    '- A commercial CTA pill/button anywhere on the card, ESPECIALLY a small button in the bottom-right corner ("Sign Up", "Learn More", "View More", "Apply Now", "Shop Now", "Install", "Download", "Get Started", "Play Now", "Try")\n'
+    '- An advertiser domain bar below the media (e.g. "adobe.com", "airbnb.com", "jobs.sap.com")\n'
     'Reply JSON only: {"is_ad": false, "cues": ["short cue"], "reason": "short explanation"}'
+)
+
+VERIFY_TITLE_IS_CARD_HEADLINE_TEMPLATE = (
+    "Look closely at where the extracted title {title} appears in this cropped feed card.\n"
+    "Is {title} the actual post headline text rendered by the social feed UI ABOVE the media/image,\n"
+    "OR is it text printed INSIDE an embedded photo, video frame, game graphic, PDF mockup, chart, or screenshot?\n"
+    'Reply JSON only: {{"is_card_headline": true, "source_location": "card_headline", "reason": "short cue"}}\n'
+    'Valid source_location values: "card_headline", "embedded_graphic", "not_visible".'
+)
+
+VERIFY_BODY_NOT_OMITTED_TEMPLATE = (
+    "Look strictly BELOW the post headline ({title}) on this cropped feed card.\n"
+    "Extracted body_text: {body_text}\n"
+    "Is there a clearly visible multi-line text paragraph written by the post author (rendered as normal feed text, NOT inside an image/screenshot and NOT action buttons) that is MISSING from extracted body_text?\n"
+    'Reply JSON only: {{"body_omitted": false, "reason": "short cue"}}'
 )
 
 VERIFY_EXTRACTION_FIDELITY_TEMPLATE = (
@@ -1037,6 +1052,86 @@ def score_verify_extraction_fidelity(
     return True, 1.0, "ok"
 
 
+_VALID_TITLE_LOCATIONS = {"card_headline", "embedded_graphic", "not_visible"}
+
+
+def parse_verify_title_is_card_headline(
+    raw_text: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    parsed = extract_json_obj(raw_text)
+    if parsed is None:
+        return None, False
+    if "is_card_headline" not in parsed and "source_location" not in parsed:
+        return None, False
+    loc = str(parsed.get("source_location", "")).strip().lower()
+    is_head = _coerce_bool(
+        parsed.get("is_card_headline"),
+        loc == "card_headline" if loc else True,
+    )
+    if loc not in _VALID_TITLE_LOCATIONS:
+        loc = "card_headline" if is_head else "embedded_graphic"
+    if loc != "card_headline":
+        is_head = False
+    return {
+        "is_card_headline": is_head,
+        "source_location": loc,
+        "reason": str(parsed.get("reason", "")).strip(),
+    }, True
+
+
+def anomalies_verify_title_is_card_headline(
+    parsed: dict[str, Any] | None, raw_text: str, meta: dict[str, Any]
+) -> list[str]:
+    return ["malformed_json"] if parsed is None else []
+
+
+def score_verify_title_is_card_headline(
+    parsed: dict[str, Any] | None, reference: dict[str, Any]
+) -> tuple[bool, float, str]:
+    if parsed is None:
+        return False, 0.0, "malformed_json"
+    if "expected_is_card_headline" in reference:
+        exp = bool(reference["expected_is_card_headline"])
+        got = bool(parsed.get("is_card_headline"))
+        if got != exp:
+            return False, 0.0, f"is_card_headline_mismatch:expected={exp} got={got}"
+    if "expected_source_location" in reference:
+        exp_l = str(reference["expected_source_location"]).strip().lower()
+        got_l = str(parsed.get("source_location", "")).strip().lower()
+        if got_l != exp_l:
+            return False, 0.0, f"source_location_mismatch:expected={exp_l} got={got_l}"
+    return True, 1.0, "ok"
+
+
+def parse_verify_body_not_omitted(raw_text: str) -> tuple[dict[str, Any] | None, bool]:
+    parsed = extract_json_obj(raw_text)
+    if parsed is None or "body_omitted" not in parsed:
+        return None, False
+    return {
+        "body_omitted": _coerce_bool(parsed.get("body_omitted")),
+        "reason": str(parsed.get("reason", "")).strip(),
+    }, True
+
+
+def anomalies_verify_body_not_omitted(
+    parsed: dict[str, Any] | None, raw_text: str, meta: dict[str, Any]
+) -> list[str]:
+    return ["malformed_json"] if parsed is None else []
+
+
+def score_verify_body_not_omitted(
+    parsed: dict[str, Any] | None, reference: dict[str, Any]
+) -> tuple[bool, float, str]:
+    if parsed is None:
+        return False, 0.0, "malformed_json"
+    if "expected_body_omitted" in reference:
+        exp = bool(reference["expected_body_omitted"])
+        got = bool(parsed.get("body_omitted"))
+        if got != exp:
+            return False, 0.0, f"body_omitted_mismatch:expected={exp} got={got}"
+    return True, 1.0, "ok"
+
+
 # ── Subtask Registry ────────────────────────────────────────────────────────
 
 
@@ -1131,6 +1226,26 @@ SUBTASK_SPECS: dict[str, SubtaskSpec] = {
         parser=parse_verify_extraction_fidelity,
         anomaly_detector=anomalies_verify_extraction_fidelity,
         scorer=score_verify_extraction_fidelity,
+        uses_crop_bbox=True,
+    ),
+    "verify_title_is_card_headline": SubtaskSpec(
+        name="verify_title_is_card_headline",
+        default_prompt=VERIFY_TITLE_IS_CARD_HEADLINE_TEMPLATE,
+        max_prompt_chars=750,
+        max_new_tokens=64,
+        parser=parse_verify_title_is_card_headline,
+        anomaly_detector=anomalies_verify_title_is_card_headline,
+        scorer=score_verify_title_is_card_headline,
+        uses_crop_bbox=True,
+    ),
+    "verify_body_not_omitted": SubtaskSpec(
+        name="verify_body_not_omitted",
+        default_prompt=VERIFY_BODY_NOT_OMITTED_TEMPLATE,
+        max_prompt_chars=750,
+        max_new_tokens=64,
+        parser=parse_verify_body_not_omitted,
+        anomaly_detector=anomalies_verify_body_not_omitted,
+        scorer=score_verify_body_not_omitted,
         uses_crop_bbox=True,
     ),
 }

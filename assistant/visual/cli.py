@@ -178,6 +178,15 @@ def compare_branches_cmd(branch_a: str, branch_b: str, archive_dir: str) -> None
 @click.option(
     "--bucket", default="hard_regression", help="Validation bucket if registering."
 )
+@click.option(
+    "--split",
+    type=click.Choice(["eval", "adaptation"]),
+    default="eval",
+    help="Dataset split ('adaptation' samples are excluded from held-out validation).",
+)
+@click.option(
+    "--rule-id", default="", help="Optional rule provenance ID owning this example."
+)
 @click.option("--tags", default="", help="Comma-separated failure tags.")
 @click.option(
     "--policy-version", default="", help="Policy version (defaults to active)."
@@ -193,6 +202,8 @@ def replay_privileged_cmd(
     reference_json: str,
     register: bool,
     bucket: str,
+    split: str,
+    rule_id: str,
     tags: str,
     policy_version: str,
     archive_dir: str,
@@ -227,6 +238,8 @@ def replay_privileged_cmd(
                 reference=ref,
                 register_example=register,
                 bucket=bucket,
+                split=split,
+                rule_id=rule_id,
                 failure_tags=tag_list,
             )
         finally:
@@ -255,6 +268,13 @@ def seed_safety_cmd(policy_dir: str) -> None:
 @click.option("--reference-json", required=True, help="JSON reference dict for scorer.")
 @click.option("--bucket", default="hard_regression")
 @click.option(
+    "--split",
+    type=click.Choice(["eval", "adaptation"]),
+    default="eval",
+    help="Dataset split ('adaptation' samples are excluded from held-out validation).",
+)
+@click.option("--rule-id", default="", help="Optional rule provenance ID.")
+@click.option(
     "--crop-bbox", default="", help="Optional crop bbox x1,y1,x2,y2 (for extract_post)."
 )
 @click.option("--tags", default="")
@@ -268,6 +288,8 @@ def val_add_cmd(
     image_path: str,
     reference_json: str,
     bucket: str,
+    split: str,
+    rule_id: str,
     crop_bbox: str,
     tags: str,
     source_branch: str,
@@ -284,6 +306,8 @@ def val_add_cmd(
             image_path=image_path,
             reference=json.loads(reference_json),
             bucket=bucket,
+            split=split,
+            rule_id=rule_id,
             crop_bbox_0_1000=_parse_bbox_opt(crop_bbox),
             failure_tags=[t.strip() for t in tags.split(",") if t.strip()],
             source_branch=source_branch,
@@ -372,6 +396,25 @@ def policy_show_cmd(version_id: str, policy_dir: str) -> None:
     default="",
     help="Optional model_key override (e.g. qwen3_vl_4b).",
 )
+@click.option(
+    "--rule-id", default="", help="Optional rule provenance ID for this edit."
+)
+@click.option(
+    "--supersedes-rule-id",
+    default="",
+    help="Optional older rule_id intentionally superseded by this edit.",
+)
+@click.option(
+    "--chat-uri",
+    default="",
+    help="Optional anchored chat provenance URI (t3-thread://...#pos=...).",
+)
+@click.option(
+    "--adaptation-sample",
+    "adaptation_samples",
+    multiple=True,
+    help="Trajectory sample URI (vii-traj://...) used to derive this edit (excluded from held-out eval).",
+)
 @click.option("--notes", default="")
 @click.option("--parent", default="", help="Parent version_id (defaults to active).")
 @click.option("--policy-dir", default=str(DEFAULT_POLICY_DIR))
@@ -381,6 +424,10 @@ def policy_propose_context_cmd(
     prompt: str,
     prompt_file: str,
     model_key: str,
+    rule_id: str,
+    supersedes_rule_id: str,
+    chat_uri: str,
+    adaptation_samples: tuple[str, ...],
     notes: str,
     parent: str,
     policy_dir: str,
@@ -393,6 +440,18 @@ def policy_propose_context_cmd(
     )
     if not text:
         raise click.UsageError("Provide --prompt or --prompt-file.")
+    bindings = []
+    if rule_id or supersedes_rule_id or chat_uri or adaptation_samples:
+        bindings.append(
+            {
+                "rule_id": rule_id or label,
+                "subtask": subtask,
+                "summary": notes,
+                "chat_uri": chat_uri,
+                "supersedes_rule_id": supersedes_rule_id,
+                "adaptation_samples": list(adaptation_samples),
+            }
+        )
     reg = PolicyRegistry(policy_dir)
     pv = reg.create_candidate(
         label=label,
@@ -400,6 +459,7 @@ def policy_propose_context_cmd(
         parent_version_id=parent or None,
         model_key=model_key or None,
         subtask_prompt_overrides={subtask: text},
+        rule_bindings_append=bindings or None,
         notes=notes,
     )
     click.echo(json.dumps(pv.to_dict(), indent=2, ensure_ascii=False))
@@ -410,19 +470,30 @@ def policy_propose_context_cmd(
 @click.option(
     "--adapter", "adapter_name", required=True, help="Saved LoRA adapter name on desk."
 )
+@click.option(
+    "--subtask",
+    default="",
+    help="Optional subtask to bind this LoRA exclusively to (per-task LoRA); omit for policy-wide.",
+)
 @click.option("--notes", default="")
 @click.option("--parent", default="")
 @click.option("--policy-dir", default=str(DEFAULT_POLICY_DIR))
 def policy_propose_adapter_cmd(
-    label: str, adapter_name: str, notes: str, parent: str, policy_dir: str
+    label: str,
+    adapter_name: str,
+    subtask: str,
+    notes: str,
+    parent: str,
+    policy_dir: str,
 ) -> None:
-    """Create a candidate AdapterVersion pointing at a trained LoRA adapter."""
+    """Create a candidate AdapterVersion pointing at a trained LoRA adapter (per-subtask or global)."""
     reg = PolicyRegistry(policy_dir)
     pv = reg.create_candidate(
         label=label,
         kind="adapter",
         parent_version_id=parent or None,
-        adapter_name=adapter_name,
+        adapter_name=None if subtask else adapter_name,
+        subtask_adapter_overrides={subtask: adapter_name} if subtask else None,
         notes=notes,
     )
     click.echo(json.dumps(pv.to_dict(), indent=2, ensure_ascii=False))

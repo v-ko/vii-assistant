@@ -311,6 +311,8 @@ async def replay_step_privileged(
     reference: dict[str, Any] | None = None,
     register_example: bool = False,
     bucket: str = "hard_regression",
+    split: str = "eval",
+    rule_id: str = "",
     failure_tags: list[str] | None = None,
     record_vcs: bool = True,
 ) -> dict[str, Any]:
@@ -435,6 +437,8 @@ async def replay_step_privileged(
             image_path=unit.image_path,
             reference=ref_to_store,
             bucket=bucket,
+            split=split,
+            rule_id=rule_id,
             crop_bbox_0_1000=unit.crop_bbox_0_1000,
             failure_tags=tags,
             source_branch=branch_name,

@@ -791,7 +791,7 @@ def test_atomic_vlm_verifiers_and_visual_report(tmp_path: Path) -> None:
             if "advertising/sponsored cues" in q:
                 return {
                     "status": "success",
-                    "checkpoint_hit": checkpoint_id is not None,
+                    "cache_hit": checkpoint_id is not None,
                     "text": json.dumps(
                         {
                             "is_ad": True,
@@ -800,14 +800,25 @@ def test_atomic_vlm_verifiers_and_visual_report(tmp_path: Path) -> None:
                         }
                     ),
                 }
+            if "actual post headline text rendered by the social feed UI" in q:
+                return {
+                    "status": "success",
+                    "cache_hit": checkpoint_id is not None,
+                    "text": json.dumps(
+                        {
+                            "is_card_headline": False,
+                            "source_location": "embedded_graphic",
+                            "reason": "title came from PDF graphic",
+                        }
+                    ),
+                }
             return {
                 "status": "success",
-                "checkpoint_hit": checkpoint_id is not None,
+                "cache_hit": checkpoint_id is not None,
                 "text": json.dumps(
                     {
-                        "matches": False,
-                        "error_kind": "graphic_text_as_title",
-                        "reason": "title came from PDF graphic",
+                        "body_omitted": True,
+                        "reason": "visible body paragraph missing",
                     }
                 ),
             }
@@ -823,13 +834,130 @@ def test_atomic_vlm_verifiers_and_visual_report(tmp_path: Path) -> None:
     assert report["posts_verified"] == 1
     assert report["posts_clean_vlm"] == 0
     assert report["silent_misses_caught"] == 1
-    assert report["kv_hits"] == 3 and report["kv_attempts"] == 3
+    assert report["kv_hits"] == 4 and report["kv_attempts"] == 4
     mistakes = report["results"][0]["mistakes"]
     assert "headerless_clipped_top" in mistakes
     assert "missed_ad" in mistakes
     assert "graphic_text_as_title" in mistakes
+    assert "missing_body" in mistakes
 
     html_doc = render_verification_report_html(report)
     assert "Silent Misses Caught" in html_doc
     assert "Strategic Supply Agreement" in html_doc
     assert "data:image/jpeg;base64," in html_doc
+
+
+def test_adaptation_eval_split_rule_conflicts_and_per_subtask_adapters(
+    tmp_path: Path,
+) -> None:
+    """Adaptation samples & their screen_groups are excluded from held-out eval; rule conflicts and subtask LoRAs work."""
+    store = ValidationStore(tmp_path / "policy")
+    reg = PolicyRegistry(tmp_path / "policy")
+
+    img_a = _make_png_file(tmp_path / "screen_a.png", (10, 20, 30))
+    img_b = _make_png_file(tmp_path / "screen_b.png", (50, 60, 70))
+    img_c = _make_png_file(tmp_path / "screen_c.png", (90, 100, 110))
+
+    # 1. Adaptation sample + another eval sample sharing the same screen_group (must also be excluded!)
+    ex_adapt = store.upsert_example(
+        subtask="extract_post",
+        image_path=img_a,
+        reference={"expected_is_ad": True},
+        bucket="hard_regression",
+        split="adaptation",
+        rule_id="rule_keep_ads",
+        source_branch="run/feed_gather/b1",
+        source_seq=54,
+        screen_group="grp_adobe",
+    )
+    assert (
+        ex_adapt.trajectory_uri
+        == "vii-traj://run/feed_gather/b1#seq=54&subtask=extract_post"
+    )
+
+    ex_same_group = store.upsert_example(
+        subtask="extract_post",
+        image_path=img_b,
+        reference={"expected_is_ad": True},
+        bucket="hard_regression",
+        split="eval",
+        rule_id="rule_keep_ads",
+        screen_group="grp_adobe",
+    )
+    # Disjoint held-out eval sample belonging to an older rule
+    ex_heldout = store.upsert_example(
+        subtask="extract_post",
+        image_path=img_c,
+        reference={"expected_is_ad": False},
+        bucket="hard_regression",
+        split="eval",
+        rule_id="rule_legacy_skip_ads",
+        source_branch="run/feed_gather/b0",
+        source_seq=12,
+        screen_group="grp_disjoint",
+    )
+
+    # Candidate policy with per-subtask LoRA and rule_binding superseding rule_legacy_skip_ads
+    cand = reg.create_candidate(
+        label="per_task_ad_lora",
+        kind="hybrid",
+        subtask_adapter_overrides={"extract_post": "lora_extract_v1"},
+        rule_bindings_append=[
+            {
+                "rule_id": "rule_keep_ads",
+                "subtask": "extract_post",
+                "supersedes_rule_id": "rule_legacy_skip_ads",
+                "adaptation_samples": [ex_adapt.trajectory_uri],
+            }
+        ],
+    )
+    assert cand.adapter_for("extract_post") == "lora_extract_v1"
+    assert cand.adapter_for("detect_visible_posts") is None
+
+    # Held-out slice must exclude BOTH ex_adapt and ex_same_group, leaving only ex_heldout
+    sliced = store.select_evaluation_slice(
+        seed_key="test_split", full=True, exclude_policy_adaptation=cand
+    )
+    sliced_ids = [e.example_id for e in sliced]
+    assert ex_adapt.example_id not in sliced_ids
+    assert ex_same_group.example_id not in sliced_ids
+    assert ex_heldout.example_id in sliced_ids
+
+    stats = store.stats_summary()
+    assert stats["by_split"]["adaptation"] == 1
+    assert stats["by_split"]["eval"] == 2
+    assert stats["by_rule_id"]["rule_legacy_skip_ads"] == 1
+
+    # Paired comparison surfaces explicit rule_conflicts when regressed example has a rule_id
+    base = reg.get_active()
+    base_rep = {
+        "pass_rate": 1.0,
+        "results": [
+            {
+                "example_id": ex_heldout.example_id,
+                "bucket": "hard_regression",
+                "rule_id": "rule_legacy_skip_ads",
+                "passed": True,
+            }
+        ],
+    }
+    cand_rep = {
+        "pass_rate": 0.0,
+        "results": [
+            {
+                "example_id": ex_heldout.example_id,
+                "bucket": "hard_regression",
+                "rule_id": "rule_legacy_skip_ads",
+                "passed": False,
+            }
+        ],
+    }
+    cmp = compare_paired_evaluations(
+        base_rep, cand_rep, baseline_policy=base, candidate_policy=cand
+    )
+    assert len(cmp["rule_conflicts"]) == 1
+    rc = cmp["rule_conflicts"][0]
+    assert rc["rule_id"] == "rule_legacy_skip_ads"
+    assert rc["superseded_by_candidate"] is True
+    assert "rule_conflicts=" in cmp["decision_reason"]
+    store.close()

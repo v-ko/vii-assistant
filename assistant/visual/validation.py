@@ -43,7 +43,16 @@ VALID_BUCKETS = (
     "boundary_case",
     "easy_anchor",
 )
+VALID_SPLITS = ("eval", "adaptation")
 GRADUATION_STREAK = 3
+
+
+def format_trajectory_uri(source_branch: str, source_seq: int, subtask: str) -> str:
+    """Format canonical trajectory sample provenance URI ``vii-traj://<branch>#seq=<N>&subtask=<name>``."""
+    b = (source_branch or "").strip()
+    if not b:
+        return ""
+    return f"vii-traj://{b}#seq={int(source_seq)}&subtask={subtask}"
 
 
 def _utc_iso() -> str:
@@ -56,6 +65,9 @@ class ValidationExample:
     subtask: str
     image_path: str
     bucket: str = "hard_regression"
+    split: str = "eval"  # eval (held-out) | adaptation (used for hint/LoRA derivation)
+    rule_id: str = ""
+    trajectory_uri: str = ""
     crop_bbox_0_1000: tuple[int, int, int, int] | None = None
     failure_tags: list[str] = field(default_factory=list)
     reference: dict[str, Any] = field(default_factory=dict)
@@ -143,6 +155,25 @@ class ValidationStore:
             CREATE INDEX IF NOT EXISTS idx_val_results_ver
                 ON validation_results(version_id, example_id);
             """)
+        # Idempotent schema migration for existing validation.db files
+        existing_cols = {
+            r[1]
+            for r in self._conn.execute(
+                "PRAGMA table_info(validation_examples)"
+            ).fetchall()
+        }
+        if "split" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE validation_examples ADD COLUMN split TEXT NOT NULL DEFAULT 'eval'"
+            )
+        if "rule_id" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE validation_examples ADD COLUMN rule_id TEXT NOT NULL DEFAULT ''"
+            )
+        if "trajectory_uri" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE validation_examples ADD COLUMN trajectory_uri TEXT NOT NULL DEFAULT ''"
+            )
         self._conn.commit()
 
     def _snapshot_image(self, src_path: str | Path) -> str:
@@ -165,11 +196,22 @@ class ValidationStore:
             if row["privileged_bbox_json"]
             else None
         )
+        row_keys = set(row.keys())
+        src_b = row["source_branch"]
+        src_s = int(row["source_seq"])
+        traj_uri = (
+            row["trajectory_uri"]
+            if "trajectory_uri" in row_keys and row["trajectory_uri"]
+            else format_trajectory_uri(src_b, src_s, row["subtask"])
+        )
         return ValidationExample(
             example_id=row["example_id"],
             subtask=row["subtask"],
             image_path=row["image_path"],
             bucket=row["bucket"],
+            split=row["split"] if "split" in row_keys and row["split"] else "eval",
+            rule_id=row["rule_id"] if "rule_id" in row_keys else "",
+            trajectory_uri=traj_uri,
             crop_bbox_0_1000=tuple(crop) if crop else None,
             failure_tags=json.loads(row["failure_tags_json"]),
             reference=json.loads(row["reference_json"]),
@@ -195,6 +237,9 @@ class ValidationStore:
         image_path: str | Path,
         reference: dict[str, Any],
         bucket: str = "hard_regression",
+        split: str = "eval",
+        rule_id: str = "",
+        trajectory_uri: str = "",
         crop_bbox_0_1000: tuple[int, int, int, int] | None = None,
         failure_tags: list[str] | None = None,
         source_branch: str = "",
@@ -210,6 +255,10 @@ class ValidationStore:
             raise KeyError(f"Unknown subtask: {subtask!r}")
         if bucket not in VALID_BUCKETS:
             raise ValueError(f"Invalid bucket: {bucket!r}")
+        if split not in VALID_SPLITS:
+            raise ValueError(
+                f"Invalid split: {split!r} (must be one of {VALID_SPLITS})"
+            )
 
         snap_path = self._snapshot_image(image_path)
         if not example_id:
@@ -218,6 +267,9 @@ class ValidationStore:
             )
             example_id = f"ex_{hashlib.sha256(key.encode()).hexdigest()[:12]}"
 
+        eff_traj_uri = trajectory_uri or format_trajectory_uri(
+            source_branch, source_seq, subtask
+        )
         existing = self.get_example(example_id)
         tags = sorted(set(failure_tags or []))
         if existing is not None:
@@ -225,16 +277,22 @@ class ValidationStore:
             hint = verified_privileged_hint or existing.verified_privileged_hint
             p_ver = privileged_verified or existing.privileged_verified
             p_box = privileged_bbox_0_1000 or existing.privileged_bbox_0_1000
+            eff_rule = rule_id or existing.rule_id
+            eff_uri = eff_traj_uri or existing.trajectory_uri
             self._conn.execute(
                 """
                 UPDATE validation_examples
-                SET bucket = ?, failure_tags_json = ?, reference_json = ?,
+                SET bucket = ?, split = ?, rule_id = ?, trajectory_uri = ?,
+                    failure_tags_json = ?, reference_json = ?,
                     verified_privileged_hint = ?, privileged_bbox_json = ?,
                     privileged_verified = ?
                 WHERE example_id = ?
                 """,
                 (
                     bucket,
+                    split,
+                    eff_rule,
+                    eff_uri,
                     json.dumps(tags),
                     json.dumps(reference, ensure_ascii=False),
                     hint,
@@ -250,17 +308,20 @@ class ValidationStore:
         self._conn.execute(
             """
             INSERT INTO validation_examples (
-                example_id, subtask, image_path, bucket, crop_bbox_json,
-                failure_tags_json, reference_json, source_branch, source_seq,
+                example_id, subtask, image_path, bucket, split, rule_id, trajectory_uri,
+                crop_bbox_json, failure_tags_json, reference_json, source_branch, source_seq,
                 screen_group, prompt_override, verified_privileged_hint,
                 privileged_bbox_json, privileged_verified, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 example_id,
                 subtask,
                 snap_path,
                 bucket,
+                split,
+                rule_id,
+                eff_traj_uri,
                 json.dumps(list(crop_bbox_0_1000)) if crop_bbox_0_1000 else None,
                 json.dumps(tags),
                 json.dumps(reference, ensure_ascii=False),
@@ -292,6 +353,8 @@ class ValidationStore:
         *,
         subtask: str | None = None,
         bucket: str | None = None,
+        split: str | None = None,
+        rule_id: str | None = None,
         privileged_verified_only: bool = False,
     ) -> list[ValidationExample]:
         clauses: list[str] = []
@@ -302,6 +365,12 @@ class ValidationStore:
         if bucket:
             clauses.append("bucket = ?")
             params.append(bucket)
+        if split:
+            clauses.append("split = ?")
+            params.append(split)
+        if rule_id:
+            clauses.append("rule_id = ?")
+            params.append(rule_id)
         if privileged_verified_only:
             clauses.append("privileged_verified = 1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -318,17 +387,50 @@ class ValidationStore:
         easy_anchors_per_subtask: int = 3,
         full: bool = False,
         subtasks: list[str] | None = None,
+        exclude_policy_adaptation: PolicyVersion | None = None,
+        include_adaptation: bool = False,
     ) -> list[ValidationExample]:
-        """Select the stratified validation slice for a candidate evaluation.
+        """Select the stratified held-out validation slice for a candidate evaluation.
 
-        Always includes 100% of ``safety_invariant``, ``hard_regression``, and
-        ``boundary_case`` examples, plus a deterministic rotating sample of
-        ``easy_anchor`` examples per subtask (or all when ``full=True``).
+        Excludes ``split == "adaptation"`` samples (and any sample/screen_group
+        explicitly bound as an adaptation source in ``exclude_policy_adaptation``)
+        so rules are never scored on the exact frames used to derive them.
         """
         all_ex = self.list_examples()
         if subtasks:
             allowed = set(subtasks)
             all_ex = [e for e in all_ex if e.subtask in allowed]
+
+        if not include_adaptation:
+            bound_uris = (
+                exclude_policy_adaptation.adaptation_sample_uris()
+                if exclude_policy_adaptation is not None
+                else set()
+            )
+            # Collect screen_groups of any adaptation samples so near-duplicate
+            # scroll frames cannot leak across adaptation -> eval for the same subtask.
+            adapt_groups: set[tuple[str, str]] = set()
+            for ex in all_ex:
+                is_adapt = ex.split == "adaptation" or (
+                    bool(ex.trajectory_uri) and ex.trajectory_uri in bound_uris
+                )
+                if is_adapt and ex.screen_group:
+                    adapt_groups.add((ex.subtask, ex.screen_group))
+
+            filtered: list[ValidationExample] = []
+            for ex in all_ex:
+                if ex.split == "adaptation":
+                    continue
+                if ex.trajectory_uri and ex.trajectory_uri in bound_uris:
+                    continue
+                if (
+                    ex.bucket != "safety_invariant"
+                    and ex.screen_group
+                    and (ex.subtask, ex.screen_group) in adapt_groups
+                ):
+                    continue
+                filtered.append(ex)
+            all_ex = filtered
 
         selected: list[ValidationExample] = []
         anchors_by_subtask: dict[str, list[ValidationExample]] = {}
@@ -428,16 +530,23 @@ class ValidationStore:
         examples = self.list_examples()
         by_bucket: dict[str, int] = {b: 0 for b in VALID_BUCKETS}
         by_subtask: dict[str, int] = {}
+        by_split: dict[str, int] = {s: 0 for s in VALID_SPLITS}
+        by_rule_id: dict[str, int] = {}
         verified_distill = 0
         for ex in examples:
             by_bucket[ex.bucket] = by_bucket.get(ex.bucket, 0) + 1
             by_subtask[ex.subtask] = by_subtask.get(ex.subtask, 0) + 1
+            by_split[ex.split] = by_split.get(ex.split, 0) + 1
+            if ex.rule_id:
+                by_rule_id[ex.rule_id] = by_rule_id.get(ex.rule_id, 0) + 1
             if ex.privileged_verified:
                 verified_distill += 1
         return {
             "total_examples": len(examples),
             "by_bucket": by_bucket,
+            "by_split": by_split,
             "by_subtask": by_subtask,
+            "by_rule_id": by_rule_id,
             "verified_distillation_ready": verified_distill,
         }
 
@@ -512,13 +621,14 @@ async def evaluate_policy_on_examples(
     """Run ``policy`` against ``examples`` and return detailed per-example & bucket metrics."""
     run_id = eval_run_id or f"eval_{policy.version_id}_{int(time.time())}"
 
-    # Ensure model & adapter state match the policy under test
+    # Ensure model state matches the policy under test; per-subtask LoRAs load lazily below
     st = (await vlm.status()).get("model", {})
     if st.get("state") != "loaded" or st.get("model_key") != policy.model_key:
         await vlm.load_model(policy.model_key, wait=True)
-    if policy.adapter_name:
-        if st.get("adapter") != policy.adapter_name:
-            await vlm.load_adapter(policy.adapter_name)
+    loaded_adapter: str | None = st.get("adapter")
+    if policy.adapter_name and loaded_adapter != policy.adapter_name:
+        await vlm.load_adapter(policy.adapter_name)
+        loaded_adapter = policy.adapter_name
 
     results: list[dict[str, Any]] = []
     bucket_counts: dict[str, list[int]] = {}
@@ -526,6 +636,10 @@ async def evaluate_policy_on_examples(
 
     for ex in examples:
         spec = get_subtask_spec(ex.subtask)
+        target_adapter = policy.adapter_for(ex.subtask)
+        if target_adapter and target_adapter != loaded_adapter:
+            await vlm.load_adapter(target_adapter)
+            loaded_adapter = target_adapter
         img = load_example_image(ex.image_path, ex.crop_bbox_0_1000)
         prompt = ex.prompt_override or policy.prompt_for(ex.subtask)
 
@@ -555,7 +669,7 @@ async def evaluate_policy_on_examples(
                 "max_new_tokens": spec.max_new_tokens,
                 "temperature": 0.0,
             },
-            use_adapter=bool(policy.adapter_name),
+            use_adapter=bool(target_adapter),
         )
         latency_ms = (time.monotonic() - t0) * 1000.0
         raw_text = str(res.get("text", "")) if res.get("status") == "success" else ""
@@ -590,6 +704,9 @@ async def evaluate_policy_on_examples(
                 "example_id": ex.example_id,
                 "subtask": ex.subtask,
                 "bucket": ex.bucket,
+                "split": ex.split,
+                "rule_id": ex.rule_id,
+                "trajectory_uri": ex.trajectory_uri,
                 "passed": passed,
                 "score": round(score, 4),
                 "reason": reason,
@@ -645,6 +762,7 @@ def compare_paired_evaluations(
     safety_regressed: list[str] = []
     unchanged_pass: list[str] = []
     unchanged_fail: list[str] = []
+    regressed_by_rule: dict[str, list[str]] = {}
 
     for ex_id, cr in cand_by_id.items():
         br = base_by_id.get(ex_id)
@@ -657,16 +775,36 @@ def compare_paired_evaluations(
             regressed.append(ex_id)
             if cr.get("bucket") == "safety_invariant":
                 safety_regressed.append(ex_id)
+            rid = str(cr.get("rule_id") or br.get("rule_id") or "").strip()
+            if rid:
+                regressed_by_rule.setdefault(rid, []).append(ex_id)
         elif bp and cp:
             unchanged_pass.append(ex_id)
         else:
             unchanged_fail.append(ex_id)
 
+    superseded_rules = candidate_policy.superseded_rule_ids()
+    rule_conflicts = [
+        {
+            "rule_id": rid,
+            "regressed_count": len(eids),
+            "regressed_example_ids": eids,
+            "superseded_by_candidate": rid in superseded_rules,
+        }
+        for rid, eids in sorted(regressed_by_rule.items())
+    ]
+
     budget_violations = candidate_policy.check_budgets()
     net_gain = len(fixed) - len(regressed)
+    cand_has_adapter = bool(candidate_policy.adapter_name) or any(
+        candidate_policy.subtask_adapters.values()
+    )
+    base_has_adapter = bool(baseline_policy.adapter_name) or any(
+        baseline_policy.subtask_adapters.values()
+    )
     prompt_shorter_or_lora = (
         candidate_policy.total_prompt_chars() < baseline_policy.total_prompt_chars()
-        or (candidate_policy.adapter_name and not baseline_policy.adapter_name)
+        or (cand_has_adapter and not base_has_adapter)
     )
     can_promote = (
         not budget_violations
@@ -679,6 +817,12 @@ def compare_paired_evaluations(
         reasons.append("budget_exceeded: " + "; ".join(budget_violations))
     if safety_regressed:
         reasons.append(f"safety_regressions={len(safety_regressed)}")
+    if rule_conflicts:
+        conflict_desc = ", ".join(
+            f"{rc['rule_id']}({rc['regressed_count']}{'*superseded' if rc['superseded_by_candidate'] else ''})"
+            for rc in rule_conflicts
+        )
+        reasons.append(f"rule_conflicts=[{conflict_desc}]")
     if net_gain < 0:
         reasons.append(f"net_regression={net_gain}")
     elif net_gain == 0 and not prompt_shorter_or_lora:
@@ -696,6 +840,7 @@ def compare_paired_evaluations(
         "fixed": fixed,
         "regressed": regressed,
         "safety_regressed": safety_regressed,
+        "rule_conflicts": rule_conflicts,
         "unchanged_pass": len(unchanged_pass),
         "unchanged_fail": len(unchanged_fail),
         "net_gain": net_gain,
@@ -724,10 +869,11 @@ async def validate_and_maybe_promote(
         easy_anchors_per_subtask=easy_anchors_per_subtask,
         full=full,
         subtasks=subtasks,
+        exclude_policy_adaptation=candidate,
     )
     if not examples:
         return {
-            "error": "No validation examples in store. Seed or audit trajectories first.",
+            "error": "No held-out eval examples in store. Seed or audit trajectories first.",
             "can_promote": False,
             "promoted": False,
         }
@@ -750,6 +896,7 @@ async def validate_and_maybe_promote(
         "fixed": cmp["fixed"],
         "regressed": cmp["regressed"],
         "safety_regressed": cmp["safety_regressed"],
+        "rule_conflicts": cmp["rule_conflicts"],
         "can_promote": cmp["can_promote"],
         "decision_reason": cmp["decision_reason"],
     }

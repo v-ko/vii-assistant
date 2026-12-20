@@ -267,19 +267,40 @@ async def verify_post_unit(
         )
         verifiers["verify_ad_cues"] = await _run_subtask("verify_ad_cues", q_ad)
 
-        fid_tmpl = (
-            policy.prompt_for("verify_extraction_fidelity")
+        ext_title = str(extracted.get("title", "")).strip()
+        if ext_title:
+            hl_tmpl = (
+                policy.prompt_for("verify_title_is_card_headline")
+                if policy is not None
+                else get_subtask_spec("verify_title_is_card_headline").default_prompt
+            )
+            q_hl = hl_tmpl.format(title=repr(ext_title[:160]))
+            verifiers["verify_title_is_card_headline"] = await _run_subtask(
+                "verify_title_is_card_headline", q_hl
+            )
+        else:
+            verifiers["verify_title_is_card_headline"] = {
+                "parse_ok": True,
+                "parsed": {
+                    "is_card_headline": True,
+                    "source_location": "card_headline",
+                    "reason": "no extracted title to check",
+                },
+                "raw": "",
+                "checkpoint_hit": False,
+            }
+
+        body_tmpl = (
+            policy.prompt_for("verify_body_not_omitted")
             if policy is not None
-            else get_subtask_spec("verify_extraction_fidelity").default_prompt
+            else get_subtask_spec("verify_body_not_omitted").default_prompt
         )
-        q_fid = fid_tmpl.format(
-            author=repr(str(extracted.get("author", ""))[:80]),
-            title=repr(str(extracted.get("title", ""))[:180]),
+        q_body = body_tmpl.format(
+            title=repr(ext_title[:160]),
             body_text=repr(str(extracted.get("body_text", ""))[:220]),
-            is_ad=bool(extracted.get("is_ad", False)),
         )
-        verifiers["verify_extraction_fidelity"] = await _run_subtask(
-            "verify_extraction_fidelity", q_fid
+        verifiers["verify_body_not_omitted"] = await _run_subtask(
+            "verify_body_not_omitted", q_body
         )
     finally:
         if ckpt_id is not None:
@@ -288,14 +309,15 @@ async def verify_post_unit(
             except Exception:  # noqa: BLE001
                 pass
 
-    # Derive structured mistake tags by comparing atomic verifiers against extract_post output
+    # Derive structured mistake tags by comparing the 4 binary verifiers against extract_post output
     mistakes: list[str] = []
     if any(not v["parse_ok"] for v in verifiers.values()):
         mistakes.append("verifier_parse_error")
 
     vh = verifiers["verify_post_header"].get("parsed") or {}
     va = verifiers["verify_ad_cues"].get("parsed") or {}
-    vf = verifiers["verify_extraction_fidelity"].get("parsed") or {}
+    vhl = verifiers["verify_title_is_card_headline"].get("parsed") or {}
+    vbd = verifiers["verify_body_not_omitted"].get("parsed") or {}
 
     if verifiers["verify_post_header"]["parse_ok"] and vh.get("has_header") is False:
         mistakes.append("headerless_clipped_top")
@@ -308,12 +330,22 @@ async def verify_post_unit(
         elif ext_is_ad and not v_is_ad:
             mistakes.append("false_ad_flag")
 
-    if verifiers["verify_extraction_fidelity"]["parse_ok"] and not vf.get(
-        "matches", True
+    if (
+        verifiers["verify_title_is_card_headline"]["parse_ok"]
+        and vhl.get("is_card_headline") is False
     ):
-        kind = str(vf.get("error_kind") or "wrong_or_hallucinated")
-        if kind != "ok":
-            mistakes.append(kind)
+        loc = str(vhl.get("source_location") or "embedded_graphic")
+        mistakes.append(
+            "graphic_text_as_title"
+            if loc == "embedded_graphic"
+            else "wrong_or_hallucinated"
+        )
+
+    if (
+        verifiers["verify_body_not_omitted"]["parse_ok"]
+        and vbd.get("body_omitted") is True
+    ):
+        mistakes.append("missing_body")
 
     vlm_caught = bool(mistakes)
     caught_silently = vlm_caught and len(unit.anomalies) == 0
@@ -380,7 +412,8 @@ async def verify_branch(
     parse_stats: dict[str, dict[str, int]] = {
         "verify_post_header": {"ok": 0, "total": 0},
         "verify_ad_cues": {"ok": 0, "total": 0},
-        "verify_extraction_fidelity": {"ok": 0, "total": 0},
+        "verify_title_is_card_headline": {"ok": 0, "total": 0},
+        "verify_body_not_omitted": {"ok": 0, "total": 0},
     }
     kv_hits_total = 0
     kv_attempts_total = 0
@@ -535,7 +568,10 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
         ver = r.get("verifiers") or {}
         vh = (ver.get("verify_post_header") or {}).get("parsed") or {}
         va = (ver.get("verify_ad_cues") or {}).get("parsed") or {}
-        vf = (ver.get("verify_extraction_fidelity") or {}).get("parsed") or {}
+        vhl = (ver.get("verify_title_is_card_headline") or {}).get("parsed") or {}
+        vbd = (ver.get("verify_body_not_omitted") or {}).get("parsed") or {}
+        # Backwards compat if rendering an older JSON report that used verify_extraction_fidelity
+        vf_legacy = (ver.get("verify_extraction_fidelity") or {}).get("parsed") or {}
 
         tags = list(r.get("mistakes") or []) + [
             t
@@ -562,7 +598,18 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
         h_ok = vh.get("has_header") is True
         a_is_ad = va.get("is_ad") is True
         a_match = a_is_ad == bool(ext.get("is_ad", False))
-        f_ok = vf.get("matches") is True
+        hl_ok = (
+            vhl.get("is_card_headline") is not False
+            if vhl
+            else vf_legacy.get("matches") is not False
+        )
+        hl_label = (
+            "✓ card"
+            if hl_ok
+            else f"✗ {vhl.get('source_location') or vf_legacy.get('error_kind') or 'graphic'}"
+        )
+        bd_ok = vbd.get("body_omitted") is not True
+        bd_label = "✓ complete" if bd_ok else "✗ omitted"
 
         ad_cues_str = ", ".join(va.get("cues") or [])
         ad_note = f"{'AD' if a_is_ad else 'Organic'}" + (
@@ -591,11 +638,15 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
                   </div>
                   <div class="v-chip {'v-pass' if a_match else 'v-fail'}">
                     <span class="v-k">Ad Cues</span>
-                    <span class="v-v">{'✓ ' if a_match else '✗ '}{_esc(ad_note[:38])}</span>
+                    <span class="v-v">{'✓ ' if a_match else '✗ '}{_esc(ad_note[:30])}</span>
                   </div>
-                  <div class="v-chip {'v-pass' if f_ok else 'v-fail'}">
-                    <span class="v-k">Fidelity</span>
-                    <span class="v-v">{'✓ ok' if f_ok else '✗ ' + _esc(vf.get('error_kind', 'err'))}</span>
+                  <div class="v-chip {'v-pass' if hl_ok else 'v-fail'}">
+                    <span class="v-k">Headline</span>
+                    <span class="v-v">{_esc(hl_label)}</span>
+                  </div>
+                  <div class="v-chip {'v-pass' if bd_ok else 'v-fail'}">
+                    <span class="v-k">Body</span>
+                    <span class="v-v">{_esc(bd_label)}</span>
                   </div>
                 </div>
               </div>
@@ -748,7 +799,7 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
   .m-extracted {{ font-size: 12px; word-break: break-word; }}
   .m-extracted .k {{ color: var(--muted-foreground, #9ca3af); margin-right: 4px; }}
   .m-extracted .meta {{ display: block; font-size: 11px; color: var(--muted-foreground, #9ca3af); font-family: var(--font-mono, monospace); }}
-  .v-grid {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }}
+  .v-grid {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }}
   .v-chip {{
     border-radius: 6px; padding: 4px 7px; font-size: 11px; border: 1px solid transparent;
     display: flex; flex-direction: column; gap: 1px; min-width: 0;
@@ -776,12 +827,12 @@ def render_verification_report_html(report: dict[str, Any]) -> str:
     <div class="kpi">
       <div class="kpi-label">Posts Verified</div>
       <div class="kpi-val">{total}</div>
-      <div class="kpi-sub">3 atomic checks / post</div>
+      <div class="kpi-sub">4 binary checks / post</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">VLM Clean Rate</div>
       <div class="kpi-val c-ok">{clean_pct}%</div>
-      <div class="kpi-sub">{clean}/{total} passed all 3</div>
+      <div class="kpi-sub">{clean}/{total} passed all 4</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Flagged by VLM</div>
