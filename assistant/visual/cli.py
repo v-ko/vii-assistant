@@ -788,6 +788,101 @@ def export_distill(
         archive.close()
 
 
+@main.command("verify-branch")
+@click.option("--branch", required=True, help="Recorded SivKit trajectory branch name.")
+@click.option("--inference-url", default=DEFAULT_INFERENCE_URL)
+@click.option(
+    "--max-posts", type=int, default=0, help="Limit posts verified (0 = all)."
+)
+@click.option(
+    "--no-kv-cache",
+    is_flag=True,
+    default=False,
+    help="Disable per-crop KV prefix checkpoint reuse on desk.",
+)
+@click.option(
+    "--unload-after",
+    is_flag=True,
+    default=False,
+    help="Unload the VLM from desk cleanly after verification completes.",
+)
+@click.option(
+    "--json-out",
+    default="",
+    help="Optional path to write full JSON verification report.",
+)
+@click.option(
+    "--html-out",
+    default="",
+    help="Optional path to write self-contained visual HTML mistake report.",
+)
+def verify_branch_cmd(
+    branch: str,
+    inference_url: str,
+    max_posts: int,
+    no_kv_cache: bool,
+    unload_after: bool,
+    json_out: str,
+    html_out: str,
+) -> None:
+    """Run atomic VLM verification subtasks (header, ad cues, fidelity) over a recorded branch."""
+    from assistant.visual.verifier import render_verification_report_html, verify_branch
+
+    archive = TrajectoryArchive()
+    vlm = VlmClient(inference_url)
+
+    async def _run() -> dict[str, Any]:
+        try:
+            return await verify_branch(
+                archive,
+                vlm,
+                branch,
+                max_posts=max_posts or None,
+                use_kv_checkpoints=not no_kv_cache,
+                include_thumbnails=bool(html_out),
+            )
+        finally:
+            if unload_after:
+                try:
+                    await vlm.unload_model()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Failed to unload model after verify-branch: %s", exc)
+            await vlm.close()
+
+    try:
+        report = asyncio.run(_run())
+    finally:
+        archive.close()
+
+    if html_out:
+        out_p = Path(html_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(render_verification_report_html(report), encoding="utf-8")
+
+    # Strip large base64 thumbnails from stdout summary unless writing JSON file
+    if json_out:
+        jp = Path(json_out)
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+    summary = {k: v for k, v in report.items() if k != "results"}
+    summary["flagged_seqs"] = [
+        {
+            "seq": r["seq"],
+            "mistakes": r["mistakes"],
+            "caught_silently": r["caught_silently"],
+            "title": (r.get("extracted") or {}).get("title", "")[:60],
+        }
+        for r in (report.get("results") or [])
+        if r.get("mistakes") or r.get("heuristic_anomalies")
+    ]
+    if html_out:
+        summary["html_report"] = str(Path(html_out).resolve())
+    click.echo(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
 @main.command("calibrate")
 @click.option(
     "--models",

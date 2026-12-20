@@ -77,6 +77,35 @@ LOCATE_ELEMENT_TEMPLATE = (
     'Reply JSON: {{"bbox": [x1, y1, x2, y2], "found": true/false}}'
 )
 
+VERIFY_POST_HEADER_QUESTION = (
+    "Look at the TOP of this cropped feed card. Is a real post header "
+    "(author/account/community name, optionally with a timestamp or Promoted/Ad label) "
+    "visibly present at the top of the card, or was the header scrolled/clipped off above the top edge?\n"
+    'Reply JSON only: {"has_header": true, "reason": "short 3-8 word cue"}'
+)
+
+VERIFY_AD_CUES_QUESTION = (
+    "Inspect this cropped feed card for ANY visual advertising/sponsored cues:\n"
+    '- A "Promoted", "Sponsored", or "Ad" label near the top\n'
+    '- A commercial CTA button ("Learn More", "View More", "Shop Now", "Sign Up", "Install", "Download", "Get Started")\n'
+    '- An advertiser domain bar below the media (e.g. "adobe.com", "example.com")\n'
+    'Reply JSON only: {"is_ad": false, "cues": ["short cue"], "reason": "short explanation"}'
+)
+
+VERIFY_EXTRACTION_FIDELITY_TEMPLATE = (
+    "Compare this cropped feed card against the extracted fields below:\n"
+    "- author: {author}\n"
+    "- title: {title}\n"
+    "- body_text: {body_text}\n"
+    "- is_ad: {is_ad}\n"
+    "Check ONLY for major extraction mistakes:\n"
+    '- "ok": title and author accurately come from the card\'s actual header/headline\n'
+    '- "graphic_text_as_title": title or author was copied from inside an embedded photo, infographic, meme, or screenshot instead of the real post headline/header\n'
+    '- "missing_body": a clearly visible multi-line body text paragraph below the headline was omitted\n'
+    '- "wrong_or_hallucinated": author/title text does not match what is visibly on the card\n'
+    'Reply JSON only: {{"matches": true, "error_kind": "ok", "reason": "short explanation"}}'
+)
+
 PLAN_FRAME_ACTION_QUESTION = (
     "You are steering a visual feed reader one viewport at a time (0..1000 grid, y=0 top, y=1000 bottom). "
     "Using the current screenshot and COMPACT MEMORY STATE below, choose EXACTLY ONE next action:\n"
@@ -870,6 +899,144 @@ def score_plan_frame_action(
     return True, 1.0, f"action={action}"
 
 
+def _coerce_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        v = val.strip().lower()
+        if v in ("true", "1", "yes"):
+            return True
+        if v in ("false", "0", "no"):
+            return False
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return default
+
+
+def parse_verify_post_header(raw_text: str) -> tuple[dict[str, Any] | None, bool]:
+    parsed = extract_json_obj(raw_text)
+    if parsed is None or "has_header" not in parsed:
+        return None, False
+    return {
+        "has_header": _coerce_bool(parsed.get("has_header")),
+        "reason": str(parsed.get("reason", "")).strip(),
+    }, True
+
+
+def anomalies_verify_post_header(
+    parsed: dict[str, Any] | None, raw_text: str, meta: dict[str, Any]
+) -> list[str]:
+    return ["malformed_json"] if parsed is None else []
+
+
+def score_verify_post_header(
+    parsed: dict[str, Any] | None, reference: dict[str, Any]
+) -> tuple[bool, float, str]:
+    if parsed is None:
+        return False, 0.0, "malformed_json"
+    if "expected_has_header" in reference:
+        exp = bool(reference["expected_has_header"])
+        got = bool(parsed.get("has_header"))
+        if got != exp:
+            return False, 0.0, f"has_header_mismatch:expected={exp} got={got}"
+    return True, 1.0, "ok"
+
+
+def parse_verify_ad_cues(raw_text: str) -> tuple[dict[str, Any] | None, bool]:
+    parsed = extract_json_obj(raw_text)
+    if parsed is None or "is_ad" not in parsed:
+        return None, False
+    raw_cues = parsed.get("cues") or []
+    cues = (
+        [str(c).strip() for c in raw_cues if str(c).strip()]
+        if isinstance(raw_cues, list)
+        else ([str(raw_cues).strip()] if str(raw_cues).strip() else [])
+    )
+    return {
+        "is_ad": _coerce_bool(parsed.get("is_ad")),
+        "cues": cues[:6],
+        "reason": str(parsed.get("reason", "")).strip(),
+    }, True
+
+
+def anomalies_verify_ad_cues(
+    parsed: dict[str, Any] | None, raw_text: str, meta: dict[str, Any]
+) -> list[str]:
+    return ["malformed_json"] if parsed is None else []
+
+
+def score_verify_ad_cues(
+    parsed: dict[str, Any] | None, reference: dict[str, Any]
+) -> tuple[bool, float, str]:
+    if parsed is None:
+        return False, 0.0, "malformed_json"
+    if "expected_is_ad" in reference:
+        exp = bool(reference["expected_is_ad"])
+        got = bool(parsed.get("is_ad"))
+        if got != exp:
+            return False, 0.0, f"is_ad_mismatch:expected={exp} got={got}"
+    return True, 1.0, "ok"
+
+
+_VALID_FIDELITY_KINDS = {
+    "ok",
+    "graphic_text_as_title",
+    "missing_body",
+    "wrong_or_hallucinated",
+}
+
+
+def parse_verify_extraction_fidelity(
+    raw_text: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    parsed = extract_json_obj(raw_text)
+    if parsed is None:
+        return None, False
+    if "matches" not in parsed and "error_kind" not in parsed:
+        return None, False
+    kind = str(parsed.get("error_kind", "ok")).strip().lower()
+    if kind not in _VALID_FIDELITY_KINDS:
+        kind = (
+            "ok"
+            if _coerce_bool(parsed.get("matches"), True)
+            else "wrong_or_hallucinated"
+        )
+    matches = _coerce_bool(parsed.get("matches"), kind == "ok")
+    if not matches and kind == "ok":
+        kind = "wrong_or_hallucinated"
+    elif matches and kind != "ok":
+        matches = False
+    return {
+        "matches": matches,
+        "error_kind": kind,
+        "reason": str(parsed.get("reason", "")).strip(),
+    }, True
+
+
+def anomalies_verify_extraction_fidelity(
+    parsed: dict[str, Any] | None, raw_text: str, meta: dict[str, Any]
+) -> list[str]:
+    return ["malformed_json"] if parsed is None else []
+
+
+def score_verify_extraction_fidelity(
+    parsed: dict[str, Any] | None, reference: dict[str, Any]
+) -> tuple[bool, float, str]:
+    if parsed is None:
+        return False, 0.0, "malformed_json"
+    if "expected_matches" in reference:
+        exp = bool(reference["expected_matches"])
+        got = bool(parsed.get("matches"))
+        if got != exp:
+            return False, 0.0, f"matches_mismatch:expected={exp} got={got}"
+    if "expected_error_kind" in reference:
+        exp_k = str(reference["expected_error_kind"]).strip().lower()
+        got_k = str(parsed.get("error_kind", "")).strip().lower()
+        if got_k != exp_k:
+            return False, 0.0, f"error_kind_mismatch:expected={exp_k} got={got_k}"
+    return True, 1.0, "ok"
+
+
 # ── Subtask Registry ────────────────────────────────────────────────────────
 
 
@@ -935,6 +1102,36 @@ SUBTASK_SPECS: dict[str, SubtaskSpec] = {
         anomaly_detector=anomalies_plan_frame_action,
         scorer=score_plan_frame_action,
         uses_crop_bbox=False,
+    ),
+    "verify_post_header": SubtaskSpec(
+        name="verify_post_header",
+        default_prompt=VERIFY_POST_HEADER_QUESTION,
+        max_prompt_chars=700,
+        max_new_tokens=64,
+        parser=parse_verify_post_header,
+        anomaly_detector=anomalies_verify_post_header,
+        scorer=score_verify_post_header,
+        uses_crop_bbox=True,
+    ),
+    "verify_ad_cues": SubtaskSpec(
+        name="verify_ad_cues",
+        default_prompt=VERIFY_AD_CUES_QUESTION,
+        max_prompt_chars=750,
+        max_new_tokens=80,
+        parser=parse_verify_ad_cues,
+        anomaly_detector=anomalies_verify_ad_cues,
+        scorer=score_verify_ad_cues,
+        uses_crop_bbox=True,
+    ),
+    "verify_extraction_fidelity": SubtaskSpec(
+        name="verify_extraction_fidelity",
+        default_prompt=VERIFY_EXTRACTION_FIDELITY_TEMPLATE,
+        max_prompt_chars=900,
+        max_new_tokens=96,
+        parser=parse_verify_extraction_fidelity,
+        anomaly_detector=anomalies_verify_extraction_fidelity,
+        scorer=score_verify_extraction_fidelity,
+        uses_crop_bbox=True,
     ),
 }
 

@@ -687,3 +687,149 @@ def test_link_probe_multi_point_permalink_and_link_supervision() -> None:
     )
     ok_good, _, _ = ext.scorer(p_good, {"require_title_bbox": True})
     assert ok_good
+
+
+def test_atomic_vlm_verifiers_and_visual_report(tmp_path: Path) -> None:
+    """Atomic VLM verifiers share crop KV prefix, catch silent misses (missed_ad/headerless/graphic), and render HTML."""
+    from assistant.visual.verifier import render_verification_report_html, verify_branch
+
+    # 1. SubtaskSpec parsers & scorers for all 3 atomic verifiers
+    vh_spec = get_subtask_spec("verify_post_header")
+    p_h, ok_h = vh_spec.parser(
+        '{"has_header": false, "reason": "no author row at top"}'
+    )
+    assert ok_h and p_h == {"has_header": False, "reason": "no author row at top"}
+    assert vh_spec.scorer(p_h, {"expected_has_header": False})[0]
+    assert not vh_spec.scorer(p_h, {"expected_has_header": True})[0]
+
+    va_spec = get_subtask_spec("verify_ad_cues")
+    p_a, ok_a = va_spec.parser(
+        '{"is_ad": true, "cues": ["View More", "adobe.com"], "reason": "commercial CTA bar"}'
+    )
+    assert ok_a and p_a is not None and p_a["is_ad"] is True
+    assert va_spec.scorer(p_a, {"expected_is_ad": True})[0]
+
+    vf_spec = get_subtask_spec("verify_extraction_fidelity")
+    p_f, ok_f = vf_spec.parser(
+        '{"matches": false, "error_kind": "graphic_text_as_title", "reason": "read PDF mockup text"}'
+    )
+    assert ok_f and p_f is not None and p_f["error_kind"] == "graphic_text_as_title"
+    assert vf_spec.scorer(
+        p_f, {"expected_matches": False, "expected_error_kind": "graphic_text_as_title"}
+    )[0]
+
+    # 2. End-to-end verify_branch on an archived silent miss (like seq=54 Strategic Supply Agreement)
+    archive = TrajectoryArchive(tmp_path / "arch")
+    branch, req_id, run_id = archive.start_run_branch(
+        workflow="feed_gather",
+        model="qwen3_vl_4b",
+    )
+    frame = _make_frame()
+    shot_ref = archive.save_blob(frame.png_bytes, ext="png")
+    archive.record_step(
+        branch,
+        run_id=run_id,
+        seq=1,
+        step_name="extract_post",
+        prompt_text=EXTRACT_POST_QUESTION,
+        response_text=json.dumps(
+            {
+                "is_ad": False,
+                "author": "",
+                "timestamp_text": "",
+                "vote_count": "",
+                "title": "Strategic Supply Agreement",
+                "body_text": "",
+                "title_bbox": [360, 240, 680, 300],
+                "media_bboxes": [],
+            }
+        ),
+        tool_arguments={
+            "post_bbox": [240, 60, 700, 480],
+            "post_url": "https://alb.reddit.com/cr?x=1",
+            "link_probe_attempted": True,
+        },
+        result_text="author='' ad=False",
+        input_attachments=[shot_ref],
+    )
+    archive.finish_run(branch, request_id=req_id, run_id=run_id, status="done")
+
+    class _MockVerifierVlm:
+        def __init__(self) -> None:
+            self.created: list[str] = []
+            self.deleted: list[str] = []
+
+        async def load_model(self, model_key: str, wait: bool = True) -> dict[str, Any]:
+            return {"status": "loaded", "model_key": model_key}
+
+        async def create_checkpoint(
+            self, checkpoint_id: str, messages: Any, images: Any, **kwargs: Any
+        ) -> dict[str, Any]:
+            self.created.append(checkpoint_id)
+            return {"status": "ok", "stored": True}
+
+        async def delete_checkpoint(self, checkpoint_id: str) -> dict[str, Any]:
+            self.deleted.append(checkpoint_id)
+            return {"status": "ok"}
+
+        async def generate(
+            self,
+            messages: Any,
+            images: Any,
+            checkpoint_id: str | None = None,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            q = messages[-1]["content"][0]["text"]
+            if "Look at the TOP of this cropped feed card" in q:
+                return {
+                    "status": "success",
+                    "checkpoint_hit": checkpoint_id is not None,
+                    "text": json.dumps(
+                        {"has_header": False, "reason": "header scrolled off top"}
+                    ),
+                }
+            if "advertising/sponsored cues" in q:
+                return {
+                    "status": "success",
+                    "checkpoint_hit": checkpoint_id is not None,
+                    "text": json.dumps(
+                        {
+                            "is_ad": True,
+                            "cues": ["View More", "adobe.com"],
+                            "reason": "CTA button + domain bar",
+                        }
+                    ),
+                }
+            return {
+                "status": "success",
+                "checkpoint_hit": checkpoint_id is not None,
+                "text": json.dumps(
+                    {
+                        "matches": False,
+                        "error_kind": "graphic_text_as_title",
+                        "reason": "title came from PDF graphic",
+                    }
+                ),
+            }
+
+    vlm = _MockVerifierVlm()
+    reg = PolicyRegistry(tmp_path / "policy")
+    report = asyncio.run(
+        verify_branch(archive, vlm, branch, policy=reg.get_active())  # type: ignore[arg-type]
+    )
+    archive.close()
+
+    assert len(vlm.created) == 1 and vlm.deleted == vlm.created
+    assert report["posts_verified"] == 1
+    assert report["posts_clean_vlm"] == 0
+    assert report["silent_misses_caught"] == 1
+    assert report["kv_hits"] == 3 and report["kv_attempts"] == 3
+    mistakes = report["results"][0]["mistakes"]
+    assert "headerless_clipped_top" in mistakes
+    assert "missed_ad" in mistakes
+    assert "graphic_text_as_title" in mistakes
+
+    html_doc = render_verification_report_html(report)
+    assert "Silent Misses Caught" in html_doc
+    assert "Strategic Supply Agreement" in html_doc
+    assert "data:image/jpeg;base64," in html_doc
