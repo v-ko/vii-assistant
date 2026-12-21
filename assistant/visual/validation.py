@@ -563,11 +563,12 @@ class ValidationStore:
         count = 0
         with out_path.open("w", encoding="utf-8") as fh:
             for ex in examples:
-                prompt = ex.prompt_override or (
+                base_p = (
                     policy.prompt_for(ex.subtask)
                     if policy is not None
                     else SUBTASK_SPECS[ex.subtask].default_prompt
                 )
+                prompt = compose_example_prompt(ex.subtask, base_p, ex.prompt_override)
                 row = {
                     "sample_id": ex.example_id,
                     "subtask": ex.subtask,
@@ -587,6 +588,26 @@ class ValidationStore:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
                 count += 1
         return count
+
+
+def compose_example_prompt(
+    subtask: str,
+    policy_prompt: str,
+    prompt_override: str,
+) -> str:
+    """Combine a policy's subtask prompt with an example's dynamic prompt/memory suffix.
+
+    - For ``plan_frame_action``, ``prompt_override`` stores the archived
+      ``COMPACT MEMORY STATE ...`` block so candidate policy edits are evaluated
+      against the same per-step memory context.
+    - For ``locate_element`` (or any full override), ``prompt_override`` replaces the prompt.
+    """
+    override = (prompt_override or "").strip()
+    if not override:
+        return policy_prompt
+    if subtask == "plan_frame_action" and override.startswith("COMPACT MEMORY STATE"):
+        return f"{policy_prompt}\n\n{override}"
+    return override
 
 
 def load_example_image(
@@ -641,7 +662,9 @@ async def evaluate_policy_on_examples(
             await vlm.load_adapter(target_adapter)
             loaded_adapter = target_adapter
         img = load_example_image(ex.image_path, ex.crop_bbox_0_1000)
-        prompt = ex.prompt_override or policy.prompt_for(ex.subtask)
+        prompt = compose_example_prompt(
+            ex.subtask, policy.prompt_for(ex.subtask), ex.prompt_override
+        )
 
         if use_privileged:
             has_mask = ex.privileged_bbox_0_1000 is not None

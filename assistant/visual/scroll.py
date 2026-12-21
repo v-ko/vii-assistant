@@ -202,6 +202,7 @@ class CalibratedVisualScroller:
         min_delta_y: int = 80,
         max_delta_y: int = 960,
         max_step_viewport_ratio: float = 0.45,
+        max_measurable_substep_ratio: float = 0.42,
         stall_threshold: int = 2,
     ) -> None:
         self.px_per_unit: float = initial_px_per_unit
@@ -210,6 +211,7 @@ class CalibratedVisualScroller:
         self.min_delta_y: int = min_delta_y
         self.max_delta_y: int = max_delta_y
         self.max_step_viewport_ratio: float = max_step_viewport_ratio
+        self.max_measurable_substep_ratio: float = max_measurable_substep_ratio
         self.stall_threshold: int = stall_threshold
         self.consecutive_stationary: int = 0
         self.total_scrolled_px: float = 0.0
@@ -278,6 +280,141 @@ class CalibratedVisualScroller:
             calibrated_px_per_unit=round(self.px_per_unit, 3),
         )
 
+    async def _scroll_measured_distance(
+        self,
+        surface,
+        frame_before: CapturedFrame,
+        *,
+        desired_px: float,
+        direction: int,
+        safe_x_ratio: float = 0.50,
+        safe_y_ratio: float = 0.55,
+        max_substeps: int = 4,
+    ) -> ScrollStepOutcome:
+        """Scroll by ``desired_px`` while decomposing large jumps into OpenCV-measurable sub-steps.
+
+        ``estimate_vertical_scroll_px`` requires overlapping horizontal bands between consecutive
+        frames; single-shot jumps >~45% of viewport height push bands off-screen and falsely
+        report ``uncertain dy=0px``. Splitting large requests into <= ``max_measurable_substep_ratio``
+        sub-steps preserves 4-band visual odometry, refines ``px_per_unit`` on each sub-step,
+        and returns the exact cumulative displacement.
+        """
+        viewport_h = max(1, frame_before.raw_height)
+        target_total_px = min(
+            abs(desired_px), viewport_h * self.max_step_viewport_ratio
+        )
+        substep_cap_px = max(80.0, viewport_h * self.max_measurable_substep_ratio)
+
+        # Single-shot fast path when the desired displacement fits within measurable overlap.
+        if target_total_px <= substep_cap_px + 1.0:
+            delta_y = self.compute_delta_for_px(
+                target_total_px, direction=direction, viewport_h=viewport_h
+            )
+            return await self._scroll_signed(
+                surface,
+                frame_before,
+                delta_y=delta_y,
+                safe_x_ratio=safe_x_ratio,
+                safe_y_ratio=safe_y_ratio,
+            )
+
+        expected_sign = 1.0 if direction < 0 else -1.0
+        cur_frame = frame_before
+        cumulative_dy = 0.0
+        cumulative_delta_y = 0
+        sub_outcomes: list[ScrollStepOutcome] = []
+
+        for sub_idx in range(max_substeps):
+            remaining_px = target_total_px - (cumulative_dy * expected_sign)
+            if remaining_px < 18.0:
+                break
+            remaining_slots = max_substeps - sub_idx
+            # Divide remaining evenly when it fits in 2+ equal measurable chunks
+            chunk_px = min(
+                substep_cap_px,
+                (
+                    remaining_px
+                    if remaining_px <= substep_cap_px
+                    else remaining_px / max(2, math.ceil(remaining_px / substep_cap_px))
+                ),
+            )
+            if remaining_slots == 1:
+                chunk_px = min(substep_cap_px, remaining_px)
+
+            delta_y = self.compute_delta_for_px(
+                chunk_px, direction=direction, viewport_h=viewport_h
+            )
+            sub_out = await self._scroll_signed(
+                surface,
+                cur_frame,
+                delta_y=delta_y,
+                safe_x_ratio=safe_x_ratio,
+                safe_y_ratio=safe_y_ratio,
+            )
+            sub_outcomes.append(sub_out)
+            cur_frame = sub_out.frame_after
+            cumulative_delta_y += sub_out.requested_delta_y
+            cumulative_dy += sub_out.estimate.dy_px
+
+            # Stop immediately if the page genuinely stopped moving or stalled.
+            if sub_out.estimate.status == "stationary" or sub_out.stalled:
+                break
+            # If a sub-step was uncertain, stop instead of blindly over-scrolling.
+            if sub_out.estimate.status == "uncertain":
+                break
+
+        if len(sub_outcomes) == 1:
+            return sub_outcomes[0]
+
+        moved_subs = [o for o in sub_outcomes if o.estimate.status == "moved"]
+        last_out = sub_outcomes[-1]
+        if moved_subs:
+            agg_status = "moved" if abs(cumulative_dy) >= 8.0 else "stationary"
+            agg_conf = round(
+                float(sum(o.estimate.confidence for o in moved_subs) / len(moved_subs)),
+                4,
+            )
+            agg_agree = min(o.estimate.band_agreement for o in moved_subs)
+            agg_tested = max(o.estimate.bands_tested for o in moved_subs)
+            agg_margin = round(
+                float(
+                    sum(o.estimate.peak_margin for o in moved_subs) / len(moved_subs)
+                ),
+                4,
+            )
+            agg_stalled = False
+        else:
+            agg_status = last_out.estimate.status
+            agg_conf = last_out.estimate.confidence
+            agg_agree = last_out.estimate.band_agreement
+            agg_tested = last_out.estimate.bands_tested
+            agg_margin = last_out.estimate.peak_margin
+            agg_stalled = last_out.stalled
+
+        agg_est = ScrollEstimate(
+            dy_px=round(cumulative_dy, 1),
+            confidence=agg_conf,
+            status=agg_status,
+            band_agreement=agg_agree,
+            bands_tested=agg_tested,
+            peak_margin=agg_margin,
+        )
+        log.info(
+            "Composite scroll (%d sub-steps, total_delta_y=%d, target=%.0fpx) -> est=%s (px_per_unit=%.2f)",
+            len(sub_outcomes),
+            cumulative_delta_y,
+            target_total_px,
+            agg_est,
+            self.px_per_unit,
+        )
+        return ScrollStepOutcome(
+            frame_after=cur_frame,
+            estimate=agg_est,
+            requested_delta_y=cumulative_delta_y,
+            stalled=agg_stalled,
+            calibrated_px_per_unit=round(self.px_per_unit, 3),
+        )
+
     async def scroll_down(
         self,
         surface,
@@ -287,23 +424,25 @@ class CalibratedVisualScroller:
         safe_x_ratio: float = 0.50,
         safe_y_ratio: float = 0.55,
     ) -> ScrollStepOutcome:
-        """Scroll downward by ``desired_px`` (capped to a human-sized overlapping step)."""
+        """Scroll downward by ``desired_px`` (decomposing large moves into measurable sub-steps)."""
         if not self.calibrated and desired_px is None:
-            delta_y = self.probe_delta_y
-        elif desired_px is not None:
-            delta_y = self.compute_delta_for_px(
-                desired_px, direction=-1, viewport_h=frame_before.raw_height
+            return await self._scroll_signed(
+                surface,
+                frame_before,
+                delta_y=self.probe_delta_y,
+                safe_x_ratio=safe_x_ratio,
+                safe_y_ratio=safe_y_ratio,
             )
-        else:
-            delta_y = self.compute_delta_for_px(
-                frame_before.raw_height * self.max_step_viewport_ratio,
-                direction=-1,
-                viewport_h=frame_before.raw_height,
-            )
-        return await self._scroll_signed(
+        target_px = (
+            desired_px
+            if desired_px is not None
+            else frame_before.raw_height * self.max_step_viewport_ratio
+        )
+        return await self._scroll_measured_distance(
             surface,
             frame_before,
-            delta_y=delta_y,
+            desired_px=target_px,
+            direction=-1,
             safe_x_ratio=safe_x_ratio,
             safe_y_ratio=safe_y_ratio,
         )
@@ -317,14 +456,12 @@ class CalibratedVisualScroller:
         safe_x_ratio: float = 0.50,
         safe_y_ratio: float = 0.55,
     ) -> ScrollStepOutcome:
-        """Small upward micro-correction when an unread post's header was overshot."""
-        delta_y = self.compute_delta_for_px(
-            desired_px, direction=+1, viewport_h=frame_before.raw_height
-        )
-        return await self._scroll_signed(
+        """Upward scroll correction (also decomposed if larger than measurable band overlap)."""
+        return await self._scroll_measured_distance(
             surface,
             frame_before,
-            delta_y=delta_y,
+            desired_px=desired_px,
+            direction=+1,
             safe_x_ratio=safe_x_ratio,
             safe_y_ratio=safe_y_ratio,
         )

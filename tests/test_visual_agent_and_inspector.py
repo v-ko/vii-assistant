@@ -845,3 +845,161 @@ def test_inspector_operation_graph_analysis_markdown_reviews_and_terminal_expand
     tvs.toggleExpanded()
     assert tvs.expanded is False
     assert seen == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_calibrated_scroller_decomposes_large_agent_jumps_for_opencv_odometry():
+    """Regression for 11:00 Row B stall: 77% viewport jump must split into measurable sub-steps."""
+    import hashlib
+    import io
+
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    from assistant.visual.models import CapturedFrame
+    from assistant.visual.scroll import CalibratedVisualScroller
+
+    # Build a richly textured 2400px-tall synthetic feed canvas so every 860px slice has unique texture
+    rng = np.random.default_rng(42)
+    canvas_arr = rng.integers(30, 225, size=(2400, 800, 3), dtype=np.uint8)
+    canvas = Image.fromarray(canvas_arr)
+    draw = ImageDraw.Draw(canvas)
+    for y in range(40, 2360, 120):
+        draw.rectangle([140, y, 660, y + 80], outline=(255, 255, 255), width=3)
+        draw.text((160, y + 20), f"POST CARD #{y}", fill=(255, 240, 120))
+
+    class _RealisticScrollSurface:
+        def __init__(self, px_per_unit: float = 0.5) -> None:
+            self.offset_y = 0.0
+            self.px_per_unit = px_per_unit
+            self.scroll_calls: list[int] = []
+
+        def _capture(self) -> CapturedFrame:
+            top = int(round(max(0.0, min(2400 - 860, self.offset_y))))
+            crop = canvas.crop((0, top, 800, top + 860))
+            buf = io.BytesIO()
+            crop.save(buf, format="PNG")
+            png = buf.getvalue()
+            return CapturedFrame(
+                png_bytes=png,
+                raw_width=800,
+                raw_height=860,
+                logical_width=800,
+                logical_height=860,
+                dpr=1.0,
+                timestamp=0.0,
+                sha256=hashlib.sha256(png).hexdigest(),
+            )
+
+        async def scroll(self, lx: int, ly: int, delta_y: int, *, steps: int = 4):
+            self.scroll_calls.append(delta_y)
+            # delta_y < 0 scrolls down (increases offset_y)
+            self.offset_y = max(
+                0.0, min(2400 - 860, self.offset_y - delta_y * self.px_per_unit)
+            )
+
+        async def wait_visual_settle(self) -> CapturedFrame:
+            return self._capture()
+
+    surf = _RealisticScrollSurface(px_per_unit=0.5)
+    f0 = surf._capture()
+    scroller = CalibratedVisualScroller(max_step_viewport_ratio=0.80, max_delta_y=1600)
+
+    # Request the exact 77.3% jump (~665px on 860px viewport) that stalled Row B before
+    out = await scroller.scroll_down(surf, f0, desired_px=665.0)
+    assert len(surf.scroll_calls) >= 2  # decomposed into measurable sub-steps
+    assert out.estimate.status == "moved"
+    assert out.stalled is False
+    assert abs(out.estimate.dy_px - surf.offset_y) <= 8.0
+    assert out.estimate.dy_px > 500.0
+    assert abs(scroller.px_per_unit - 0.5) < 0.05
+
+    # Small scroll <= 42% viewport stays single-shot (1 scroll call)
+    prev_calls = len(surf.scroll_calls)
+    out2 = await scroller.scroll_down(surf, out.frame_after, desired_px=240.0)
+    assert len(surf.scroll_calls) == prev_calls + 1
+    assert out2.estimate.status == "moved"
+    assert abs(out2.estimate.dy_px - 240.0) <= 10.0
+
+
+@pytest.mark.asyncio
+async def test_replay_step_privileged_preserves_plan_frame_action_memory_block(
+    tmp_path: Path,
+):
+    """Regression: plan_frame_action replays must keep COMPACT MEMORY STATE for replay & eval."""
+    from assistant.visual.registry import PolicyRegistry
+    from assistant.visual.supervision import replay_step_privileged
+    from assistant.visual.validation import ValidationStore, compose_example_prompt
+
+    archive = TrajectoryArchive(tmp_path / "traj")
+    branch, req_id, run_id = archive.start_run_branch(
+        workflow="feed_gather", model="qwen3_vl_4b"
+    )
+    frame = _make_textured_frame(2)
+    blob = archive.save_blob(
+        frame.png_bytes, width=frame.raw_width, height=frame.raw_height
+    )
+    memory_block = (
+        "COMPACT MEMORY STATE (1-frame steering — 0..1000 vertical grid):\n"
+        "- Goal: Collect 30 posts from Reddit (2/30 collected)\n"
+        "- Prior-frame content above y≈240 was already read (skip partial tails above it)."
+    )
+    archive.record_step(
+        branch,
+        run_id=run_id,
+        seq=9,
+        step_name="plan_frame_action",
+        prompt_text=f"OLD PLANNER TEMPLATE\n\n{memory_block}",
+        response_text='{"action": "extract", "bbox": [242, 80, 703, 234], "reason": "bad tail"}',
+        result_text="extract [242, 80, 703, 234]",
+        input_attachments=[blob],
+    )
+    archive.finish_run(branch, request_id=req_id, run_id=run_id, status="done")
+
+    seen_prompts: list[str] = []
+
+    class _MockVlm:
+        async def status(self):
+            return {
+                "model": {
+                    "state": "loaded",
+                    "model_key": "gui_owl_1_5_4b",
+                    "adapter": None,
+                }
+            }
+
+        async def load_model(self, *a, **kw):
+            return {"state": "loaded"}
+
+        async def generate(self, messages, images, **kw):
+            seen_prompts.append(messages[-1]["content"][0]["text"])
+            return {
+                "status": "success",
+                "text": '{"action": "scroll", "anchor_y": 240, "target_y": 80, "reason": "skip read tail"}',
+            }
+
+    reg = PolicyRegistry(tmp_path / "policy")
+    store = ValidationStore(tmp_path / "policy")
+    res = await replay_step_privileged(
+        archive,
+        _MockVlm(),  # type: ignore[arg-type]
+        branch,
+        seq=9,
+        privileged_hint="Skip clipped tails above already_read_above_y.",
+        policy=reg.get_active(),
+        store=store,
+        register_example=True,
+    )
+    archive.close()
+
+    assert seen_prompts and "COMPACT MEMORY STATE" in seen_prompts[0]
+    assert "Prior-frame content above y≈240" in seen_prompts[0]
+    assert res["privileged"]["passed"] is True
+
+    ex = store.get_example(res["registered_example_id"])
+    assert ex is not None
+    assert ex.prompt_override.startswith("COMPACT MEMORY STATE")
+    composed = compose_example_prompt(
+        "plan_frame_action", "NEW CANDIDATE PLANNER", ex.prompt_override
+    )
+    assert composed.startswith("NEW CANDIDATE PLANNER\n\nCOMPACT MEMORY STATE")

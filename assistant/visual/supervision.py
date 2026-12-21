@@ -334,11 +334,21 @@ async def replay_step_privileged(
 
     spec = get_subtask_spec(unit.subtask)
     active_policy = policy or PolicyRegistry().get_active()
-    base_prompt = (
-        unit.prompt_text
-        if unit.subtask == "locate_element"
-        else active_policy.prompt_for(unit.subtask)
-    )
+    memory_block = ""
+    if unit.subtask == "plan_frame_action":
+        marker = "COMPACT MEMORY STATE"
+        idx = unit.prompt_text.find(marker)
+        if idx >= 0:
+            memory_block = unit.prompt_text[idx:].strip()
+
+    if unit.subtask == "locate_element":
+        base_prompt = unit.prompt_text
+    elif unit.subtask == "plan_frame_action" and memory_block:
+        base_prompt = f"{active_policy.prompt_for(unit.subtask)}\n\n{memory_block}"
+    elif unit.subtask == "plan_frame_action" and unit.prompt_text:
+        base_prompt = unit.prompt_text
+    else:
+        base_prompt = active_policy.prompt_for(unit.subtask)
     sys_prompt = active_policy.system_prompt
 
     # Load exact image (applying post crop if extract_post)
@@ -445,7 +455,9 @@ async def replay_step_privileged(
             source_seq=seq,
             screen_group=unit.image_sha256[:16] or Path(unit.image_path).stem,
             prompt_override=(
-                unit.prompt_text if unit.subtask == "locate_element" else ""
+                unit.prompt_text
+                if unit.subtask == "locate_element"
+                else (memory_block if unit.subtask == "plan_frame_action" else "")
             ),
             verified_privileged_hint=privileged_hint if priv_ok else "",
             privileged_bbox_0_1000=mask_bbox_0_1000 if priv_ok else None,
