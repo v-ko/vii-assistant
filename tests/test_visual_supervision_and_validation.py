@@ -961,3 +961,51 @@ def test_adaptation_eval_split_rule_conflicts_and_per_subtask_adapters(
     assert rc["superseded_by_candidate"] is True
     assert "rule_conflicts=" in cmp["decision_reason"]
     store.close()
+
+
+def test_validation_store_portable_and_migrated_blob_paths(tmp_path: Path) -> None:
+    """ValidationStore stores portable blobs/<name> paths and auto-heals moved absolute paths."""
+    import sqlite3
+
+    store_dir = tmp_path / "vii_policy"
+    store = ValidationStore(store_dir)
+    img = _make_png_file(tmp_path / "shot.png", (40, 80, 120))
+    ex = store.upsert_example(
+        subtask="extract_post",
+        image_path=img,
+        reference={"expected_is_ad": False},
+        bucket="easy_anchor",
+    )
+    # Stored path in SQLite is portable relative "blobs/<hash>.png", while resolved path is absolute and exists
+    raw_row = store._conn.execute(
+        "SELECT image_path FROM validation_examples WHERE example_id = ?",
+        (ex.example_id,),
+    ).fetchone()
+    assert raw_row is not None and raw_row["image_path"].startswith("blobs/")
+    assert Path(ex.image_path).is_file()
+    blob_name = Path(ex.image_path).name
+
+    # Simulate legacy stale absolute path from pre-rename ~/.local/share/vii-assistant/...
+    stale_abs = f"/nonexistent/old/vii-assistant/visual_policy/blobs/{blob_name}"
+    store._conn.execute(
+        "UPDATE validation_examples SET image_path = ? WHERE example_id = ?",
+        (stale_abs, ex.example_id),
+    )
+    store._conn.commit()
+    store.close()
+
+    # Re-opening ValidationStore automatically heals the stale absolute path
+    reopened = ValidationStore(store_dir)
+    healed = reopened.get_example(ex.example_id)
+    assert healed is not None
+    assert Path(healed.image_path).is_file()
+    healed_raw = (
+        sqlite3.connect(str(store_dir / "validation.db"))
+        .execute(
+            "SELECT image_path FROM validation_examples WHERE example_id = ?",
+            (ex.example_id,),
+        )
+        .fetchone()
+    )
+    assert healed_raw is not None and healed_raw[0] == f"blobs/{blob_name}"
+    reopened.close()

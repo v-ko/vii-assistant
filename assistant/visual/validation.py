@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import random
 import shutil
 import sqlite3
@@ -36,6 +37,8 @@ from assistant.visual.subtasks import (
     get_subtask_spec,
 )
 from assistant.visual.vlm_client import VlmClient, resize_for_vlm
+
+log = logging.getLogger(__name__)
 
 VALID_BUCKETS = (
     "safety_invariant",
@@ -175,9 +178,57 @@ class ValidationStore:
                 "ALTER TABLE validation_examples ADD COLUMN trajectory_uri TEXT NOT NULL DEFAULT ''"
             )
         self._conn.commit()
+        self._migrate_blob_paths()
+
+    def _migrate_blob_paths(self) -> None:
+        """Normalize absolute or stale moved blob paths to portable ``blobs/<name>`` paths."""
+        rows = self._conn.execute(
+            "SELECT example_id, image_path FROM validation_examples"
+        ).fetchall()
+        updates: list[tuple[str, str]] = []
+        for row in rows:
+            raw = str(row["image_path"] or "")
+            if not raw or raw.startswith("blobs/"):
+                continue
+            p = Path(raw)
+            if p.is_absolute():
+                candidate = self.blobs_dir / p.name
+                if candidate.is_file():
+                    updates.append((f"blobs/{p.name}", row["example_id"]))
+        if updates:
+            self._conn.executemany(
+                "UPDATE validation_examples SET image_path = ? WHERE example_id = ?",
+                updates,
+            )
+            self._conn.commit()
+            log.info(
+                "Normalized %d ValidationStore blob paths to portable blobs/<name> entries.",
+                len(updates),
+            )
+
+    def _resolve_image_path(self, stored_path: str) -> str:
+        """Resolve portable ``blobs/<name>`` or stale moved absolute paths against ``self.root_dir``."""
+        raw = str(stored_path or "").strip()
+        if not raw:
+            return ""
+        p = Path(raw)
+        if not p.is_absolute():
+            rel = self.root_dir / p
+            if rel.is_file():
+                return str(rel)
+            fallback = self.blobs_dir / p.name
+            if fallback.is_file():
+                return str(fallback)
+            return str(rel)
+        if p.is_file():
+            return str(p)
+        fallback = self.blobs_dir / p.name
+        if fallback.is_file():
+            return str(fallback)
+        return str(p)
 
     def _snapshot_image(self, src_path: str | Path) -> str:
-        """Copy image into immutable validation blobs dir so temp files can't vanish."""
+        """Copy image into immutable validation blobs dir and return portable ``blobs/<name>``."""
         src = Path(src_path)
         if not src.is_file():
             raise FileNotFoundError(f"Validation image not found: {src}")
@@ -187,7 +238,7 @@ class ValidationStore:
         dst = self.blobs_dir / f"{digest[:24]}{ext}"
         if not dst.is_file():
             shutil.copy2(src, dst)
-        return str(dst)
+        return f"blobs/{dst.name}"
 
     def _row_to_example(self, row: sqlite3.Row) -> ValidationExample:
         crop = json.loads(row["crop_bbox_json"]) if row["crop_bbox_json"] else None
@@ -207,7 +258,7 @@ class ValidationStore:
         return ValidationExample(
             example_id=row["example_id"],
             subtask=row["subtask"],
-            image_path=row["image_path"],
+            image_path=self._resolve_image_path(row["image_path"]),
             bucket=row["bucket"],
             split=row["split"] if "split" in row_keys and row["split"] else "eval",
             rule_id=row["rule_id"] if "rule_id" in row_keys else "",
