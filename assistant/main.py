@@ -121,6 +121,15 @@ def main(
         capture_qt=True,
     )
 
+    # Workaround for Qt bug: QML WebEngineView renders black/stale after
+    # minimize-restore with GPU RHI backends (PYSIDE-3323). Software rendering
+    # is unaffected.
+    if not os.environ.get("QT_QUICK_BACKEND"):
+        os.environ["QT_QUICK_BACKEND"] = "software"
+        logging.getLogger(__name__).info(
+            "Forcing software QML backend (WebEngineView minimize-restore workaround)"
+        )
+
     from PySide6.QtWebEngineQuick import QtWebEngineQuick
 
     from assistant.app.init_app import init_app
