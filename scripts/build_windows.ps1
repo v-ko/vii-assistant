@@ -29,6 +29,8 @@ param(
     [string]$BuildRoot = (Join-Path $env:LOCALAPPDATA "vii-assistant-build"),
     [switch]$SkipWebBuild,
     [switch]$SkipInstaller,
+    [switch]$SkipDeps,
+    [switch]$NoClean,
     [switch]$Fast
 )
 
@@ -124,7 +126,12 @@ if (Test-Path $SivkitDir) {
     Copy-Item -Recurse -Force $SivkitDir $StagedSivkitDir
 }
 
-if ($uv) {
+$PyInstallerExe = Join-Path $VenvDir "Scripts\pyinstaller.exe"
+$CanSkipDeps = $SkipDeps -and (Test-Path $VenvPython) -and (Test-Path $PyInstallerExe)
+
+if ($CanSkipDeps) {
+    Write-Host "==> Skipping dependency reinstall (-SkipDeps; reusing $VenvDir)..." -ForegroundColor Cyan
+} elseif ($uv) {
     if (-not (Test-Path $VenvPython)) {
         Write-Host "==> Creating Python 3.13 build venv with uv..." -ForegroundColor Cyan
         & uv venv $VenvDir --python 3.13
@@ -170,11 +177,20 @@ if ($uv) {
 # Smoke-check core imports in the build venv before running PyInstaller
 if ($StagedSivkitDir) {
     $env:VII_SIVKIT_SRC = $StagedSivkitDir
-    $env:PYTHONPATH = $StagedSivkitDir
+    $env:PYTHONPATH = "$RepoRoot;$StagedSivkitDir"
+} else {
+    $env:PYTHONPATH = $RepoRoot
 }
 Write-Host "==> Verifying build venv imports..." -ForegroundColor Cyan
-& $VenvPython -c "import sivkit, sivkit.storage.starlette_sync, sivkit.libs.action, sivkit.platform.qt_widgets.qt_main_loop, fastapi, uvicorn, onnxruntime, PySide6.QtWebEngineQuick, assistant.app.init_app, assistant.inference.server; print('Imports OK:', sivkit.__file__)"
+& $VenvPython -c "import sivkit, sivkit.updater, sivkit.storage.starlette_sync, sivkit.libs.action, sivkit.platform.qt_widgets.qt_main_loop, fastapi, uvicorn, onnxruntime, PySide6.QtWebEngineQuick, assistant.app.init_app, assistant.inference.server; print('Imports OK:', sivkit.__file__)"
 if ($LASTEXITCODE -ne 0) { throw "Build venv import check failed" }
+
+# 2b. Stamp assistant/_build_info.json from .git/HEAD (no Windows git.exe on UNC paths)
+$BuildInfoPath = Join-Path $RepoRoot "assistant\_build_info.json"
+$StampedUpdateUrl = if ($env:VII_UPDATE_URL) { $env:VII_UPDATE_URL } else { "http://127.0.0.1:4199/updates/vii-assistant/latest.json" }
+Write-Host "==> Stamping build provenance ($BuildInfoPath)..." -ForegroundColor Cyan
+& $VenvPython -c "from pathlib import Path; from sivkit.updater import read_git_head, write_build_info; sha, br = read_git_head(Path(r'$RepoRoot')); info = write_build_info(Path(r'$BuildInfoPath'), version=r'$AppVersion', commit=sha, branch=br, update_url=r'$StampedUpdateUrl'); print('Stamped:', info.version, info.short_commit, info.branch)"
+if ($LASTEXITCODE -ne 0) { throw "Failed to stamp _build_info.json" }
 
 # 3. Stop any running vii-assistant.exe from DistRoot (otherwise Windows locks .pyd/.dll files)
 Get-Process -Name "vii-assistant" -ErrorAction SilentlyContinue | Where-Object {
@@ -185,12 +201,45 @@ Get-Process -Name "vii-assistant" -ErrorAction SilentlyContinue | Where-Object {
 }
 
 # 4. Run PyInstaller (--onedir)
-$PyInstallerExe = Join-Path $VenvDir "Scripts\pyinstaller.exe"
 Write-Host "==> Running PyInstaller..." -ForegroundColor Cyan
-& $PyInstallerExe --clean --noconfirm --workpath $WorkDir --distpath $DistRoot $SpecPath
+$pyiArgs = @("--noconfirm", "--workpath", $WorkDir, "--distpath", $DistRoot)
+if (-not $NoClean) {
+    $pyiArgs = @("--clean") + $pyiArgs
+}
+$pyiArgs += $SpecPath
+& $PyInstallerExe @pyiArgs
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed (exit $LASTEXITCODE)" }
 
 $AppDistDir = Join-Path $DistRoot "vii-assistant"
+
+# Write patchable bundle marker (used by `install_windows.ps1 -Patch` to detect
+# whether an existing install can be fast-patched via robocopy or needs a rebuild).
+$fpParts = @()
+foreach ($fpFile in @(
+    (Join-Path $RepoRoot "pyproject.toml"),
+    (Join-Path $SivkitDir "pyproject.toml"),
+    (Join-Path $RepoRoot "deploy\vii-assistant.spec"),
+    (Join-Path $RepoRoot "deploy\pyinstaller_entry.py")
+)) {
+    if (Test-Path $fpFile) {
+        $fpContent = Get-Content -Path $fpFile -Raw
+        if ($fpFile.EndsWith("pyproject.toml")) {
+            $fpContent = [regex]::Replace($fpContent, '(?m)^\s*version\s*=.*$', '')
+        }
+        $fpParts += "$(Split-Path -Leaf $fpFile):$fpContent"
+    }
+}
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $fpBytes = [System.Text.Encoding]::UTF8.GetBytes(($fpParts -join "`n---`n"))
+    $bundleFingerprint = ([System.BitConverter]::ToString($sha256.ComputeHash($fpBytes)) -replace '-', '').ToLowerInvariant()
+} finally {
+    $sha256.Dispose()
+}
+$patchMarkerPath = Join-Path $AppDistDir "_internal\.patchable.json"
+$patchMarkerJson = (@{ schema = 1; fingerprint = $bundleFingerprint } | ConvertTo-Json -Compress)
+[System.IO.File]::WriteAllText($patchMarkerPath, $patchMarkerJson, [System.Text.UTF8Encoding]::new($false))
+
 Write-Host "==> App bundle ready: $AppDistDir\vii-assistant.exe" -ForegroundColor Green
 
 if ($SkipInstaller) {

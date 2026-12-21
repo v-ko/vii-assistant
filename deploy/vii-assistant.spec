@@ -41,6 +41,24 @@ def _discover_package_modules(pkg_parent: Path, pkg_name: str) -> list[str]:
     return sorted(set(modules))
 
 
+def _collect_tree_datas(src_dir: Path, dst_root: str) -> list[tuple[str, str]]:
+    """Collect a directory tree as PyInstaller datas, excluding __pycache__ and bytecode."""
+    if not src_dir.is_dir():
+        return []
+    entries: list[tuple[str, str]] = []
+    for file_path in sorted(src_dir.rglob("*")):
+        if not file_path.is_file():
+            continue
+        rel = file_path.relative_to(src_dir)
+        if "__pycache__" in rel.parts or file_path.suffix in {".pyc", ".pyo"}:
+            continue
+        dst_dir = str(Path(dst_root) / rel.parent).replace("\\", "/")
+        if dst_dir.endswith("/."):
+            dst_dir = dst_dir[:-2]
+        entries.append((str(file_path), dst_dir))
+    return entries
+
+
 sivkit_hiddenimports = (
     _discover_package_modules(SIVKIT_SRC, "sivkit")
     if SIVKIT_SRC is not None
@@ -50,18 +68,19 @@ pathex = [str(REPO_ROOT)]
 if SIVKIT_SRC is not None:
     pathex.append(str(SIVKIT_SRC))
 
-datas = [
-    (str(REPO_ROOT / "assistant" / "components"), "assistant/components"),
-    (str(REPO_ROOT / "agents"), "agents"),
-]
-
 web_dist = REPO_ROOT / "assistant" / "web" / "_web_app_dist"
-if web_dist.is_dir():
-    datas.append((str(web_dist), "assistant/web/_web_app_dist"))
-else:
+if not web_dist.is_dir():
     print(
         f"WARNING: {web_dist} not found — run `npm run build:vii` to bundle web pages."
     )
+
+# Bundle first-party source trees (`assistant`, `agents`, `sivkit`) unpacked under
+# `_internal/` so fast in-place patching can update them via robocopy without re-running
+# PyInstaller whenever third-party dependencies have not changed.
+datas = _collect_tree_datas(REPO_ROOT / "assistant", "assistant")
+datas += _collect_tree_datas(REPO_ROOT / "agents", "agents")
+if SIVKIT_SRC is not None:
+    datas += _collect_tree_datas(SIVKIT_SRC / "sivkit", "sivkit")
 
 icon_path = REPO_ROOT / "deploy" / "vii-assistant.ico"
 
@@ -117,7 +136,7 @@ excludes = [
 onnxruntime_binaries = collect_dynamic_libs("onnxruntime")
 
 a = Analysis(
-    [str(REPO_ROOT / "assistant" / "main.py")],
+    [str(REPO_ROOT / "deploy" / "pyinstaller_entry.py")],
     pathex=pathex,
     binaries=onnxruntime_binaries,
     datas=datas,
@@ -125,6 +144,7 @@ a = Analysis(
     + collect_submodules("uvicorn")
     + collect_submodules("onnxruntime")
     + [
+        "assistant.main",
         "assistant.inference.server",
         "assistant.inference.runtime_manager",
         "assistant.inference.llama_model_proxy",
@@ -143,6 +163,19 @@ a = Analysis(
     excludes=excludes,
     noarchive=False,
 )
+
+# Remove first-party packages from PYZ so Python's PathFinder always loads the unpacked
+# `_internal/assistant` and `_internal/sivkit` trees instead of shadowed PYZ bytecode.
+def _is_first_party_module(mod_name: str) -> bool:
+    return (
+        mod_name == "assistant"
+        or mod_name.startswith("assistant.")
+        or mod_name == "sivkit"
+        or mod_name.startswith("sivkit.")
+    )
+
+
+a.pure[:] = [item for item in a.pure if not _is_first_party_module(item[0])]
 
 pyz = PYZ(a.pure)
 

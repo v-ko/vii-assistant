@@ -24,6 +24,22 @@ while [[ $# -gt 0 ]]; do
       PS_ARGS+=("-DevOnly")
       shift
       ;;
+    --patch|-Patch)
+      PS_ARGS+=("-Patch")
+      shift
+      ;;
+    --direct|-Direct)
+      PS_ARGS+=("-Direct")
+      shift
+      ;;
+    --skip-deps|-SkipDeps)
+      PS_ARGS+=("-SkipDeps")
+      shift
+      ;;
+    --no-clean|-NoClean)
+      PS_ARGS+=("-NoClean")
+      shift
+      ;;
     --release|-Release)
       PS_ARGS+=("-Release")
       shift

@@ -5,6 +5,7 @@ node_modules
 *.review.snapshot.json
 *.review.snapshot.json.tmp-*
 assistant/web/_web_app_dist/
+assistant/_build_info.json
 web-app/dist-phone/
 phone-app/android/app/google-services.json
 /archive/

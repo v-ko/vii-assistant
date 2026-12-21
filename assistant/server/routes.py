@@ -55,6 +55,47 @@ async def health_check() -> dict[str, Any]:
     return {"status": "ok", "service": "screenshot-assistant", "version": "0.1.0"}
 
 
+class ApplyUpdateBody(BaseModel):
+    allow_dirty: bool = False
+
+
+@router.get("/update/status")
+async def update_status(refresh: bool = False) -> dict[str, Any]:
+    """Return current sivkit.updater status for this Vii desktop instance."""
+    updater = getattr(vii, "_updater", None)
+    if updater is None:
+        return {
+            "app": "vii-assistant",
+            "state": "disabled",
+            "message": "Updater disabled",
+            "can_apply": False,
+            "updating": False,
+        }
+    if refresh:
+        st = await updater.async_check_now(refresh=True)
+        return st.to_dict()
+    return updater.status.to_dict()
+
+
+@router.post("/update/apply")
+async def update_apply(body: ApplyUpdateBody | None = None) -> dict[str, Any]:
+    """Trigger out-of-process update apply via the configured update manifest."""
+    updater = getattr(vii, "_updater", None)
+    if updater is None:
+        raise HTTPException(status_code=503, detail="Updater is disabled.")
+    allow_dirty = bool(body.allow_dirty) if body is not None else False
+    result = await updater.async_apply_update(allow_dirty=allow_dirty)
+    if not result.get("ok"):
+        status_code = int(result.get("status_code") or 409)
+        if status_code < 400 or status_code >= 600:
+            status_code = 409
+        raise HTTPException(
+            status_code=status_code,
+            detail=str(result.get("error") or "Update could not be applied."),
+        )
+    return result
+
+
 @router.post("/mcp")
 @router.post("/mcp/")
 async def mcp_post(request: Request) -> Response:

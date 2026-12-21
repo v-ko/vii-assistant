@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from importlib import metadata as importlib_metadata
+import sys
 from typing import Any
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from sivkit.storage.starlette_sync import StarletteSyncEndpoint
+from sivkit.updater import UpdateClient
 
 from assistant.actions.recording import set_call_active, set_transcribing_active
 from assistant.actions.terminal import toggle_terminal
@@ -20,7 +23,7 @@ from assistant.app.headless_app import ViiHeadlessApp
 from assistant.app.qml_app import ViiQmlApp
 from assistant.app.view_state import AppViewState
 from assistant.components.chat_window.hub import DesktopChatHub
-from assistant.constants import MAX_SAVED_RECORDINGS, RECORDINGS_DIR
+from assistant.constants import MAX_SAVED_RECORDINGS, PACKAGE_DIR, RECORDINGS_DIR
 from assistant.procedures.recording import toggle_recording
 from assistant.procedures.snippet import handle_snippet_result, start_snippet
 from assistant.projections import project_inference_status
@@ -38,6 +41,42 @@ from assistant.services.transcription_chunking import (
 )
 from assistant.services.transcription_lock import transcription_lock
 from assistant.services.transcription_orchestrator import TranscriptionOrchestrator
+
+
+class _UpdateSignalBridge(QObject):
+    """Thread-safe queued bridge from UpdateClient's polling thread to the Qt main thread."""
+
+    status_received = Signal(object)
+
+
+def _wire_updater(facade, app_state, qt_app: ViiQmlApp) -> None:
+    """Create and start sivkit.updater.UpdateClient and mirror status into update_status_VS."""
+    try:
+        app_version = importlib_metadata.version("vii-assistant")
+    except importlib_metadata.PackageNotFoundError:
+        app_version = "0.1.0"
+
+    client = UpdateClient.from_env(
+        "vii-assistant",
+        repo_dir=PACKAGE_DIR.parent,
+        build_info_path=(
+            PACKAGE_DIR / "_build_info.json" if getattr(sys, "frozen", False) else None
+        ),
+        env_prefix="VII",
+        version=app_version,
+    )
+    facade._updater = client
+    app_state.update_status_VS.apply_status(client.status)
+
+    bridge = _UpdateSignalBridge(parent=qt_app)
+    bridge.status_received.connect(
+        app_state.update_status_VS.apply_status,
+        Qt.ConnectionType.QueuedConnection,
+    )
+    qt_app._update_signal_bridge = bridge
+    client.add_listener(bridge.status_received.emit)
+    client.start_polling()
+    qt_app.aboutToQuit.connect(client.stop_polling)
 
 
 def _wire_inference_status(
@@ -216,6 +255,9 @@ def init_app(facade) -> ViiQmlApp:
         auto_start_session=True,
         terminal_state=qt_app.terminal_state,
     )
+
+    # Phase 5b: App update polling (sivkit.updater)
+    _wire_updater(facade, app_state, qt_app)
     return qt_app
 
 

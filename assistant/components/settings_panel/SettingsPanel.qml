@@ -157,6 +157,38 @@ Rectangle {
                 ToolTip.text: "Model (" + modelStatusItem.state + ")"
                               + (modelStatusItem.key ? ": " + modelStatusItem.key : "")
             }
+
+            Button {
+                id: updateActionBtn
+                objectName: "updateActionBtn"
+                visible: updateStatusVS ? updateStatusVS.has_action : false
+                enabled: updateStatusVS ? (updateStatusVS.can_apply && !updateStatusVS.updating) : false
+                highlighted: updateStatusVS ? (updateStatusVS.state === "update_available" || updateStatusVS.state === "restart_required") : false
+                Layout.fillWidth: true
+                Layout.preferredHeight: 28
+                Layout.topMargin: 4
+                text: {
+                    if (!updateStatusVS) return ""
+                    if (updateStatusVS.updating) return "Updating\u2026"
+                    if (updateStatusVS.state === "dirty") return "Update (dirty)"
+                    if (updateStatusVS.behind > 1) return "\u2191 Update (" + updateStatusVS.behind + ")"
+                    return "\u2191 Update"
+                }
+                onClicked: appVM.applyUpdate()
+                ToolTip.visible: hovered
+                ToolTip.text: {
+                    if (!updateStatusVS) return ""
+                    var tip = updateStatusVS.message || updateStatusVS.state
+                    if (updateStatusVS.running_short_commit && updateStatusVS.latest_short_commit
+                            && updateStatusVS.running_short_commit !== updateStatusVS.latest_short_commit) {
+                        tip += " (" + updateStatusVS.running_short_commit + " \u2192 " + updateStatusVS.latest_short_commit + ")"
+                    }
+                    if (updateStatusVS.commit_summary) {
+                        tip += "\n" + updateStatusVS.commit_summary
+                    }
+                    return tip
+                }
+            }
         }
 
         Button {

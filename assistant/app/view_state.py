@@ -6,6 +6,7 @@ from assistant.app.inference_status_view_state import InferenceStatusViewState
 from assistant.app.phone_view_state import PhoneViewState
 from assistant.app.screen_info import ScreenInfoVS
 from assistant.app.settings_view_state import AssistantSettingsViewState
+from assistant.app.update_status_view_state import UpdateStatusViewState
 from assistant.components.context_viewer.view_state import ContextViewerState
 from assistant.components.recording_overlay.view_state import RecordingOverlayViewState
 from assistant.components.settings_modal.view_state import SettingsModalViewState
@@ -26,6 +27,7 @@ class AppViewState(QObject):
     overlay_VS: OverlayViewState
     settings_modal_VS: SettingsModalViewState
     inference_status_VS: InferenceStatusViewState
+    update_status_VS: UpdateStatusViewState
     phone_VS: PhoneViewState
     snippet_overlays: list[SnippetOverlayViewState]
 
@@ -35,6 +37,7 @@ class AppViewState(QObject):
         self.context_VS = ContextViewerState(parent=self)
         self.overlay_VS = OverlayViewState(parent=self)
         self.inference_status_VS = InferenceStatusViewState(parent=self)
+        self.update_status_VS = UpdateStatusViewState(parent=self)
         self.phone_VS = PhoneViewState(parent=self)
         self._recording_overlay_VS: RecordingOverlayViewState | None = None
         self.settings_modal_VS = SettingsModalViewState(parent=self)

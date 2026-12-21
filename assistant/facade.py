@@ -26,6 +26,7 @@ from assistant.utils.misc import get_screen_by_name
 if TYPE_CHECKING:
     from sivkit.storage.blob_store import BlobStore
     from sivkit.storage.starlette_sync import StarletteSyncEndpoint
+    from sivkit.updater import UpdateClient
 
     from assistant.agents.dictation import PhoneDictationService
     from assistant.agents.service import AgentSessionService
@@ -59,6 +60,7 @@ class Facade:
     _desktop_chat_hub: DesktopChatHub | None = None
     _fcm_push: FcmPushService | None = None
     _chat_blobs: BlobStore | None = None
+    _updater: UpdateClient | None = None
 
     def __init__(self):
         self._config_store = InMemoryStore()

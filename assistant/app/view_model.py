@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
 from PySide6.QtGui import QGuiApplication
@@ -167,6 +168,37 @@ class AppViewModel(QObject):
     @Slot()
     def openLogsFolder(self):
         open_logs_folder()
+
+    # ── Update slots ─────────────────────────────────────────────
+
+    @Slot()
+    def checkForUpdates(self):
+        updater = getattr(vii, "_updater", None)
+        if updater is None:
+            return
+        threading.Thread(
+            target=lambda: updater.check_now(refresh=True),
+            name="vii-update-check",
+            daemon=True,
+        ).start()
+
+    @Slot()
+    def applyUpdate(self):
+        updater = getattr(vii, "_updater", None)
+        if updater is None:
+            return
+
+        def _run() -> None:
+            result = updater.apply_update(allow_dirty=False)
+            if not result.get("ok"):
+                log.warning("Vii update apply rejected/failed: %s", result)
+                updater.check_now(refresh=False)
+
+        threading.Thread(
+            target=_run,
+            name="vii-update-apply",
+            daemon=True,
+        ).start()
 
     # ── Experiment slots ─────────────────────────────────────────
 

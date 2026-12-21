@@ -109,6 +109,7 @@ class ViiQmlApp(QApplication):
         ctx = self.engine.rootContext()
         ctx.setContextProperty("settingsState", self.view_state.settings_VS)
         ctx.setContextProperty("inferenceStatusVS", self.view_state.inference_status_VS)
+        ctx.setContextProperty("updateStatusVS", self.view_state.update_status_VS)
         ctx.setContextProperty("phoneVS", self.view_state.phone_VS)
         ctx.setContextProperty("contextState", self.view_state.context_VS)
         ctx.setContextProperty("contextModel", self.context_model)
@@ -168,6 +169,14 @@ class ViiQmlApp(QApplication):
         self.terminal_action.triggered.connect(toggle_terminal)
         tray_menu.addAction(self.terminal_action)
 
+        self.update_action = QAction("Check for Updates", self)
+        self.update_action.triggered.connect(self._on_tray_update_triggered)
+        tray_menu.addAction(self.update_action)
+        self.view_state.update_status_VS.status_changed.connect(
+            self._sync_tray_update_action
+        )
+        self._sync_tray_update_action()
+
         quit_action = QAction("Quit", self)
         quit_action.triggered.connect(self.quit)
         tray_menu.addAction(quit_action)
@@ -175,6 +184,32 @@ class ViiQmlApp(QApplication):
         self.tray_icon.setContextMenu(tray_menu)
         self.tray_icon.activated.connect(self._on_tray_icon_activated)
         self.tray_icon.show()
+
+    def _sync_tray_update_action(self) -> None:
+        action = getattr(self, "update_action", None)
+        if action is None:
+            return
+        vs = self.view_state.update_status_VS
+        if vs.updating:
+            action.setText("Updating Vii…")
+            action.setEnabled(False)
+        elif vs.state in ("update_available", "restart_required"):
+            suffix = f" ({vs.behind})" if vs.behind > 1 else ""
+            action.setText(f"Update & Restart Vii{suffix}")
+            action.setEnabled(True)
+        elif vs.state == "dirty":
+            action.setText("Update Available (dirty tree)")
+            action.setEnabled(True)
+        else:
+            action.setText("Check for Updates")
+            action.setEnabled(True)
+
+    def _on_tray_update_triggered(self) -> None:
+        vs = self.view_state.update_status_VS
+        if vs.can_apply:
+            self.app_view_model.applyUpdate()
+        else:
+            self.app_view_model.checkForUpdates()
 
     def _glyph_icon(self, glyph: str, size: int = 64) -> QIcon:
         pixmap = QPixmap(size, size)
