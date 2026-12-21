@@ -42,10 +42,55 @@ type TimelineItem =
   | { kind: "message"; entity: Message }
   | { kind: "tool_call"; entity: ToolCall };
 
-function sortRuns(runs: Run[]): Run[] {
-  return [...runs].sort(
-    (a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id),
-  );
+function parseTimestampMs(iso: string): number | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  return Number.isNaN(ts) ? null : ts;
+}
+
+interface SequenceableItem {
+  seq: number;
+  created_at: string;
+}
+
+function orderRunIds(
+  runs: readonly Run[],
+  itemsByRun: Map<string, readonly SequenceableItem[]>,
+): string[] {
+  const runsById = new Map<string, Run>();
+  for (const run of runs) runsById.set(run.id, run);
+
+  const buckets: Array<{ runId: string; ts: number | null; minSeq: number }> = [];
+  for (const [runId, items] of itemsByRun.entries()) {
+    if (items.length === 0) continue;
+    let ts = parseTimestampMs(runsById.get(runId)?.created_at ?? "");
+    let minSeq = Infinity;
+    for (const item of items) {
+      if (item.seq < minSeq) minSeq = item.seq;
+      const itemTs = parseTimestampMs(item.created_at);
+      if (itemTs !== null && (ts === null || itemTs < ts)) ts = itemTs;
+    }
+    buckets.push({ runId, ts, minSeq });
+  }
+
+  const allHaveTs = buckets.every((b) => b.ts !== null);
+  buckets.sort((a, b) => {
+    if (allHaveTs) {
+      const tsDiff = (a.ts as number) - (b.ts as number);
+      if (tsDiff !== 0) return tsDiff;
+      const seqDiff = a.minSeq - b.minSeq;
+      if (seqDiff !== 0) return seqDiff;
+      return a.runId.localeCompare(b.runId);
+    }
+    const seqDiff = a.minSeq - b.minSeq;
+    if (seqDiff !== 0) return seqDiff;
+    const aTs = a.ts ?? Number.POSITIVE_INFINITY;
+    const bTs = b.ts ?? Number.POSITIVE_INFINITY;
+    if (aTs !== bTs) return aTs - bTs;
+    return a.runId.localeCompare(b.runId);
+  });
+
+  return buckets.map((b) => b.runId);
 }
 
 function sortItems(items: TimelineItem[]): TimelineItem[] {
@@ -363,11 +408,14 @@ export function projectTrajectoryMessages(store: InMemoryStore): ChatMessage[] {
     }
   }
 
-  const orderedRunIds = sortRuns(runs).map((r) => r.id);
-  const seenRunIds = new Set(orderedRunIds);
-  for (const runId of [...itemsByRun.keys()].sort()) {
-    if (!seenRunIds.has(runId)) orderedRunIds.push(runId);
+  const itemsForOrdering = new Map<string, SequenceableItem[]>();
+  for (const [runId, items] of itemsByRun.entries()) {
+    itemsForOrdering.set(
+      runId,
+      items.map((item) => item.entity),
+    );
   }
+  const orderedRunIds = orderRunIds(runs, itemsForOrdering);
 
   const out: ChatMessage[] = [];
 
@@ -490,11 +538,7 @@ export function extractLatestAssistantText(store: InMemoryStore): string {
       messagesByRun.set(entity.run_id, list);
     }
   }
-  const orderedRunIds = sortRuns(runs).map((r) => r.id);
-  const seen = new Set(orderedRunIds);
-  for (const runId of [...messagesByRun.keys()].sort()) {
-    if (!seen.has(runId)) orderedRunIds.push(runId);
-  }
+  const orderedRunIds = orderRunIds(runs, messagesByRun);
   for (let i = orderedRunIds.length - 1; i >= 0; i--) {
     const msgs = messagesByRun.get(orderedRunIds[i]);
     if (!msgs || msgs.length === 0) continue;

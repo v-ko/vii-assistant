@@ -662,3 +662,121 @@ test("projectTrajectoryMessages strips Vii voice headers into voicePrompt badges
   assert.deepEqual(projected[3].parts, [{ type: "text", text: "[Voiceover] plain typed message" }]);
   assert.equal(projected[3].voicePrompt, undefined);
 });
+
+test("projectTrajectoryMessages and extractLatestAssistantText keep imported and inherited history before newer runs", () => {
+  // 1. Imported T3 thread: historical items have run_id="" followed by newer local Run entities.
+  const importedStore = new InMemoryStore();
+  importedStore.insertOne(
+    Message.create({
+      id: "imp-1",
+      run_id: "",
+      seq: 0,
+      role: "user",
+      kind: "text",
+      text: "Old imported question",
+      created_at: "2026-12-11T12:00:00Z",
+    }),
+  );
+  importedStore.insertOne(
+    Message.create({
+      id: "imp-2",
+      run_id: "",
+      seq: 1,
+      role: "assistant",
+      kind: "text",
+      text: "Old imported answer",
+      created_at: "2026-12-11T12:00:05Z",
+    }),
+  );
+  importedStore.insertOne(
+    Run.create({ id: "run-1", agent: "copilot", status: "done", created_at: "2026-12-20T12:12:35Z" }),
+  );
+  importedStore.insertOne(
+    Message.create({
+      id: "new-1",
+      run_id: "run-1",
+      seq: 2,
+      role: "user",
+      kind: "text",
+      text: "New follow-up",
+      created_at: "2026-12-20T12:12:32Z",
+    }),
+  );
+  importedStore.insertOne(
+    Message.create({
+      id: "new-2",
+      run_id: "run-1",
+      seq: 3,
+      role: "assistant",
+      kind: "text",
+      text: "Fresh reply",
+      created_at: "2026-12-20T12:14:07Z",
+    }),
+  );
+
+  const importedProjected = projectTrajectoryMessages(importedStore);
+  assert.deepEqual(
+    importedProjected.map((m) => m.parts[0]?.type === "text" && m.parts[0].text),
+    ["Old imported question", "Old imported answer", "New follow-up", "Fresh reply"],
+  );
+  assert.equal(extractLatestAssistantText(importedStore), "Fresh reply");
+
+  // 2. Forked T3 thread: inherited items reference a parent run_id with no local Run entity,
+  //    and missing timestamps still fall back cleanly to seq order.
+  const forkedStore = new InMemoryStore();
+  forkedStore.insertOne(
+    Message.create({
+      id: "parent-1",
+      run_id: "run:parent:1",
+      seq: 0,
+      role: "user",
+      kind: "text",
+      text: "Parent prompt",
+      created_at: "",
+    }),
+  );
+  forkedStore.insertOne(
+    Message.create({
+      id: "parent-2",
+      run_id: "run:parent:1",
+      seq: 1,
+      role: "assistant",
+      kind: "text",
+      text: "Parent answer",
+      created_at: "",
+    }),
+  );
+  forkedStore.insertOne(
+    Run.create({ id: "run:fork:1", agent: "copilot", status: "done", created_at: "2026-12-20T12:20:00Z" }),
+  );
+  forkedStore.insertOne(
+    Message.create({
+      id: "fork-1",
+      run_id: "run:fork:1",
+      seq: 2,
+      role: "user",
+      kind: "text",
+      text: "Fork prompt",
+      created_at: "2026-12-20T12:20:00Z",
+    }),
+  );
+  forkedStore.insertOne(
+    Message.create({
+      id: "fork-2",
+      run_id: "run:fork:1",
+      seq: 3,
+      role: "assistant",
+      kind: "text",
+      text: "Fork answer",
+      created_at: "2026-12-20T12:20:10Z",
+    }),
+  );
+
+  const forkedProjected = projectTrajectoryMessages(forkedStore);
+  assert.deepEqual(
+    forkedProjected.map((m) => m.parts[0]?.type === "text" && m.parts[0].text),
+    ["Parent prompt", "Parent answer", "Fork prompt", "Fork answer"],
+  );
+  assert.equal(extractLatestAssistantText(forkedStore), "Fork answer");
+});
+
