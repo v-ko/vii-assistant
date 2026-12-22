@@ -1003,3 +1003,88 @@ async def test_replay_step_privileged_preserves_plan_frame_action_memory_block(
         "plan_frame_action", "NEW CANDIDATE PLANNER", ex.prompt_override
     )
     assert composed.startswith("NEW CANDIDATE PLANNER\n\nCOMPACT MEMORY STATE")
+
+
+@pytest.mark.asyncio
+async def test_extract_post_flat_media_bboxes_and_vlm_client_503_recovery(monkeypatch):
+    """Regressions from Dec 22 19:00 run: flat 4-int media_bboxes + mid-run 503 reload recovery."""
+    from PIL import Image
+
+    from assistant.visual.subtasks import parse_extract_post
+    from assistant.visual.vlm_client import VlmClient
+
+    # 1. Flat 4-int media_bboxes is normalized to [[x1, y1, x2, y2]]
+    parsed, ok = parse_extract_post(
+        '{"is_ad": false, "author": "r/test", "title": "Hi", "body_text": "", '
+        '"media_bboxes": [10, 120, 950, 880]}'
+    )
+    assert ok and parsed is not None
+    assert parsed["media_bboxes"] == [[10, 120, 950, 880]]
+
+    # Nested 2D media_bboxes still works unchanged
+    parsed2, ok2 = parse_extract_post(
+        '{"is_ad": false, "author": "r/test", "title": "Hi", "body_text": "", '
+        '"media_bboxes": [[10, 120, 450, 880], [460, 120, 950, 880]]}'
+    )
+    assert ok2 and parsed2 is not None
+    assert parsed2["media_bboxes"] == [[10, 120, 450, 880], [460, 120, 950, 880]]
+
+    # 2. VlmClient.generate recovers once on 503 when desk unloaded our model mid-run
+    client = VlmClient("http://127.0.0.1:19999")
+    client._last_model_key = "qwen3_vl_4b"
+    reloaded: list[str] = []
+    sent_payloads: list[dict[str, Any]] = []
+
+    async def fake_status():
+        return {"model": {"state": "unloaded", "model_key": None}}
+
+    async def fake_load_model(model_key: str, wait: bool = True):
+        reloaded.append(model_key)
+        client._last_model_key = model_key
+        return {"state": "loaded", "model_key": model_key}
+
+    class _FakeResp:
+        def __init__(self, code: int, body: dict[str, Any]) -> None:
+            self.status_code = code
+            self._body = body
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _FakeAsyncClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None):
+            sent_payloads.append(dict(json or {}))
+            if len(sent_payloads) == 1:
+                return _FakeResp(503, {"detail": "Model not loaded"})
+            return _FakeResp(200, {"status": "success", "text": '{"ok": true}'})
+
+    monkeypatch.setattr(client, "status", fake_status)
+    monkeypatch.setattr(client, "load_model", fake_load_model)
+    monkeypatch.setattr(
+        "assistant.visual.vlm_client.httpx.AsyncClient", _FakeAsyncClient
+    )
+
+    img = Image.new("RGB", (64, 64), (10, 20, 30))
+    res = await client.generate(
+        [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        [img],
+        checkpoint_id="stale_ckpt_1",
+    )
+    assert res["status"] == "success"
+    assert reloaded == ["qwen3_vl_4b"]
+    assert len(sent_payloads) == 2
+    assert sent_payloads[0].get("checkpoint_id") == "stale_ckpt_1"
+    assert "checkpoint_id" not in sent_payloads[1]

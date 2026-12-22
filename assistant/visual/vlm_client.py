@@ -46,6 +46,8 @@ class VlmClient:
         self._timeout = httpx.Timeout(
             connect=10.0, read=timeout_s, write=30.0, pool=10.0
         )
+        self._last_model_key: str | None = None
+        self._last_adapter: str | None = None
 
     async def status(self) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=15.0) as client:
@@ -68,6 +70,7 @@ class VlmClient:
         except Exception:  # noqa: BLE001
             cur = {}
         if cur.get("state") == "loaded" and cur.get("model_key") == model_key:
+            self._last_model_key = model_key
             return cur
         if cur.get("state") == "loaded" and cur.get("model_key") not in (
             None,
@@ -103,6 +106,7 @@ class VlmClient:
             state = st.get("state")
             loaded_key = st.get("model_key")
             if state == "loaded" and loaded_key == model_key:
+                self._last_model_key = model_key
                 return st
             elapsed_since_post = time.monotonic() - last_post_at
             if state == "loaded" and loaded_key not in (None, "", model_key):
@@ -135,6 +139,8 @@ class VlmClient:
         async with httpx.AsyncClient(timeout=60.0) as client:
             resp = await client.delete(f"{self.base_url}/model")
             resp.raise_for_status()
+            self._last_model_key = None
+            self._last_adapter = None
             return resp.json()
 
     async def list_adapters(self) -> dict[str, Any]:
@@ -149,13 +155,36 @@ class VlmClient:
                 f"{self.base_url}/adapter/load", json={"adapter": adapter}
             )
             resp.raise_for_status()
+            self._last_adapter = adapter
             return resp.json()
 
     async def unload_adapter(self) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.delete(f"{self.base_url}/adapter")
             resp.raise_for_status()
+            self._last_adapter = None
             return resp.json()
+
+    async def _recover_from_503_if_unloaded(self) -> bool:
+        """If ``desk`` unloaded our active model mid-run, reload it once and report recovery."""
+        target_model = self._last_model_key
+        if not target_model:
+            return False
+        target_adapter = self._last_adapter
+        try:
+            st = (await self.status()).get("model", {})
+        except Exception:  # noqa: BLE001
+            return False
+        if st.get("state") != "unloaded":
+            return False
+        log.warning(
+            "desk returned 503 with model unloaded mid-run; reloading %r and retrying once",
+            target_model,
+        )
+        await self.load_model(target_model, wait=True)
+        if target_adapter:
+            await self.load_adapter(target_adapter)
+        return True
 
     async def create_checkpoint(
         self,
@@ -174,10 +203,20 @@ class VlmClient:
         }
         if chat_template_params:
             payload["chat_template_params"] = chat_template_params
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            resp = await client.post(f"{self.base_url}/vlm/checkpoints", json=payload)
-            resp.raise_for_status()
-            return resp.json()
+        for attempt in range(2):
+            async with httpx.AsyncClient(timeout=self._timeout) as client:
+                resp = await client.post(
+                    f"{self.base_url}/vlm/checkpoints", json=payload
+                )
+                if (
+                    resp.status_code == 503
+                    and attempt == 0
+                    and await self._recover_from_503_if_unloaded()
+                ):
+                    continue
+                resp.raise_for_status()
+                return resp.json()
+        raise RuntimeError("Unreachable checkpoint retry loop")
 
     async def delete_checkpoint(self, checkpoint_id: str) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=15.0) as client:
@@ -211,7 +250,17 @@ class VlmClient:
         if checkpoint_id:
             payload["checkpoint_id"] = checkpoint_id
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            resp = await client.post(f"{self.base_url}/vlm/generate", json=payload)
-            resp.raise_for_status()
-            return resp.json()
+        for attempt in range(2):
+            async with httpx.AsyncClient(timeout=self._timeout) as client:
+                resp = await client.post(f"{self.base_url}/vlm/generate", json=payload)
+                if (
+                    resp.status_code == 503
+                    and attempt == 0
+                    and await self._recover_from_503_if_unloaded()
+                ):
+                    # Any server-side KV checkpoints were cleared by the unload; fall back to fresh prompt
+                    payload.pop("checkpoint_id", None)
+                    continue
+                resp.raise_for_status()
+                return resp.json()
+        raise RuntimeError("Unreachable generate retry loop")

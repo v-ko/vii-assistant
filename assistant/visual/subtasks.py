@@ -480,11 +480,16 @@ def parse_extract_post(raw_text: str) -> tuple[dict[str, Any] | None, bool]:
     if parsed is None:
         return None, False
     tb = coerce_bbox(parsed.get("title_bbox"))
-    mboxes = [
-        list(mb)
-        for raw_mb in (parsed.get("media_bboxes") or [])
-        if (mb := coerce_bbox(raw_mb)) is not None
-    ]
+    raw_mboxes = parsed.get("media_bboxes") or []
+    single_mb = coerce_bbox(raw_mboxes)
+    if single_mb is not None:
+        mboxes = [list(single_mb)]
+    elif isinstance(raw_mboxes, (list, tuple)):
+        mboxes = [
+            list(mb) for raw_mb in raw_mboxes if (mb := coerce_bbox(raw_mb)) is not None
+        ]
+    else:
+        mboxes = []
     author = str(parsed.get("author", "")).strip()
     ts = str(parsed.get("timestamp_text", "")).strip()
     raw_is_ad = parsed.get("is_ad", False)
