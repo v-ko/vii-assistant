@@ -72,16 +72,43 @@ export const stopListening = () => callVoice("stopListening");
 export const cancelListening = () => callVoice("cancelListening");
 export const speak = (id: string, text: string) => callVoice("speak", { id, text });
 export const stopSpeaking = () => callVoice("stopSpeaking");
+export type WavStartEvent = {
+  id: string;
+  prepMs: number;
+  gapMs: number;
+  chained: boolean;
+};
+
 export const playWavNative = (
   id: string,
   wavBase64: string,
   rate: number,
   musicMode: MusicMode,
-) => callVoice<{ started?: boolean; cancelled?: boolean }>(
+  expectMore = false,
+) => callVoice<{ started?: boolean; queued?: boolean; prepMs?: number; cancelled?: boolean }>(
   "playWav",
-  { id, wavBase64, rate, musicMode },
+  { id, wavBase64, rate, musicMode, expectMore },
   30_000,
 );
+export const enqueueWavNative = (
+  id: string,
+  wavBase64: string,
+  rate: number,
+  musicMode: MusicMode,
+  expectMore = false,
+) => callVoice<{
+  started?: boolean;
+  queued?: boolean;
+  chained?: boolean;
+  prepMs?: number;
+  cancelled?: boolean;
+}>(
+  "enqueueWav",
+  { id, wavBase64, rate, musicMode, expectMore },
+  30_000,
+);
+export const setWavStreamExpectingMoreNative = (expectMore: boolean) =>
+  callVoice("setWavStreamExpectingMore", { expectMore });
 export const setWavPlaybackRateNative = (rate: number) =>
   callVoice("setWavPlaybackRate", { rate });
 export const stopWavNative = () => callVoice<{ positionMs?: number }>("stopWav");
@@ -135,6 +162,24 @@ export const onAppResumed = (cb: () => void): ListenerHandle | undefined =>
 
 export const onNetworkChanged = (cb: () => void): ListenerHandle | undefined =>
   sivkitBridge.addListener(VOICE, "networkChanged", cb);
+
+export const onWavStarted = (
+  cb: (payload: WavStartEvent) => void,
+): ListenerHandle | undefined =>
+  sivkitBridge.addListener(
+    VOICE,
+    "wavStarted",
+    (d: { id?: string; prepMs?: number; gapMs?: number; chained?: boolean }) => {
+      if (d.id) {
+        cb({
+          id: d.id,
+          prepMs: Number(d.prepMs ?? 0),
+          gapMs: Number(d.gapMs ?? 0),
+          chained: Boolean(d.chained),
+        });
+      }
+    },
+  );
 
 export const onWavEnded = (cb: (id: string) => void): ListenerHandle | undefined =>
   sivkitBridge.addListener(VOICE, "wavEnded", (d: { id?: string }) => {

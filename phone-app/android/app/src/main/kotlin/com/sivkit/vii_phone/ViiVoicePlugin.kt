@@ -44,6 +44,7 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -140,14 +141,27 @@ class ViiVoicePlugin : SivkitPlugin {
     private val focusListener = AudioManager.OnAudioFocusChangeListener { }
     private var currentMusicMode = "duck"
 
-    // Native WAV reply playback (avoids WebView HTMLAudioElement grabbing permanent AUDIOFOCUS_GAIN).
+    // Native WAV reply playback (avoids WebView HTMLAudioElement grabbing permanent AUDIOFOCUS_GAIN,
+    // and pre-decodes/chains queued chunks natively so chunk boundaries stay gapless while screen-locked).
+    private data class PreparedWav(
+        val id: String,
+        val player: MediaPlayer,
+        val tempFile: File,
+        val prepMs: Long,
+        var chained: Boolean = false,
+    )
+
     private val wavIoExecutor = Executors.newSingleThreadExecutor()
     private val cueExecutor = Executors.newSingleThreadExecutor()
     private var replyPlayer: MediaPlayer? = null
     private var replyPlaybackId: String? = null
     private var replyTempFile: File? = null
+    private val replyPreparedQueue = ArrayDeque<PreparedWav>()
+    private var replyPendingPrepCount: Int = 0
     private var replyPlaybackRate: Float = 1.0f
     private var playWavGeneration: Int = 0
+    private var wavExpectingMore: Boolean = false
+    private var lastWavEndedElapsedMs: Long = 0L
     private var playbackFocusRequest: AudioFocusRequest? = null
     private var playbackFocusMode: String? = null
     private val playbackFocusListener = AudioManager.OnAudioFocusChangeListener { }
@@ -275,6 +289,8 @@ class ViiVoicePlugin : SivkitPlugin {
             "speak" -> speak(call)
             "stopSpeaking" -> stopSpeaking(call)
             "playWav" -> playWav(call)
+            "enqueueWav" -> enqueueWav(call)
+            "setWavStreamExpectingMore" -> setWavStreamExpectingMore(call)
             "setWavPlaybackRate" -> setWavPlaybackRate(call)
             "stopWav" -> stopWav(call)
             "playCue" -> playCue(call)
@@ -650,9 +666,12 @@ class ViiVoicePlugin : SivkitPlugin {
         }
     }
 
+    private fun isUnitPlaybackRate(rate: Float): Boolean = abs(rate - 1.0f) < 0.01f
+
     private fun scheduleAbandonPlaybackFocus() {
         mainHandler.removeCallbacks(abandonPlaybackFocusRunnable)
-        mainHandler.postDelayed(abandonPlaybackFocusRunnable, PLAYBACK_FOCUS_LINGER_MS)
+        val delayMs = if (wavExpectingMore) STREAMING_FOCUS_LINGER_MS else PLAYBACK_FOCUS_LINGER_MS
+        mainHandler.postDelayed(abandonPlaybackFocusRunnable, delayMs)
     }
 
     private fun abandonPlaybackFocusInternal() {
@@ -671,8 +690,28 @@ class ViiVoicePlugin : SivkitPlugin {
         }
     }
 
+    private fun releasePreparedWav(item: PreparedWav) {
+        try {
+            item.player.setOnCompletionListener(null)
+            item.player.setOnErrorListener(null)
+            item.player.setNextMediaPlayer(null)
+        } catch (_: Exception) {}
+        try {
+            if (item.player.isPlaying) item.player.stop()
+        } catch (_: Exception) {}
+        try {
+            item.player.release()
+        } catch (_: Exception) {}
+        try {
+            item.tempFile.delete()
+        } catch (_: Exception) {}
+    }
+
     private fun stopWavInternal(abandonFocusImmediately: Boolean): Int {
         playWavGeneration++
+        replyPendingPrepCount = 0
+        wavExpectingMore = false
+        lastWavEndedElapsedMs = 0L
         val mp = replyPlayer
         var posMs = 0
         replyPlayer = null
@@ -684,6 +723,7 @@ class ViiVoicePlugin : SivkitPlugin {
             try {
                 mp.setOnCompletionListener(null)
                 mp.setOnErrorListener(null)
+                mp.setNextMediaPlayer(null)
                 if (mp.isPlaying) mp.stop()
             } catch (_: Exception) {}
             try {
@@ -695,13 +735,182 @@ class ViiVoicePlugin : SivkitPlugin {
         try {
             temp?.delete()
         } catch (_: Exception) {}
+        while (replyPreparedQueue.isNotEmpty()) {
+            releasePreparedWav(replyPreparedQueue.removeFirst())
+        }
         if (abandonFocusImmediately) {
             abandonPlaybackFocusInternal()
         }
         return posMs
     }
 
-    private fun playWav(call: SivkitCall) {
+    private fun attachWavListeners(item: PreparedWav) {
+        val mp = item.player
+        mp.setOnCompletionListener { finished ->
+            if (replyPlayer !== finished) return@setOnCompletionListener
+            val finishedId = replyPlaybackId ?: item.id
+            val oldFile = replyTempFile
+            lastWavEndedElapsedMs = SystemClock.elapsedRealtime()
+            replyPlayer = null
+            replyPlaybackId = null
+            replyTempFile = null
+            try {
+                finished.release()
+            } catch (_: Exception) {}
+            try {
+                oldFile?.delete()
+            } catch (_: Exception) {}
+            if (!destroyed) {
+                host?.emit(name, "wavEnded", mapOf("id" to finishedId))
+            }
+            if (replyPreparedQueue.isNotEmpty()) {
+                val next = replyPreparedQueue.removeFirst()
+                startPreparedNow(next, chainedAlready = next.chained)
+            } else if (replyPendingPrepCount == 0) {
+                scheduleAbandonPlaybackFocus()
+            }
+        }
+        mp.setOnErrorListener { failed, what, extra ->
+            if (replyPlayer === failed) {
+                val failedId = replyPlaybackId ?: item.id
+                val oldFile = replyTempFile
+                lastWavEndedElapsedMs = SystemClock.elapsedRealtime()
+                replyPlayer = null
+                replyPlaybackId = null
+                replyTempFile = null
+                try {
+                    failed.release()
+                } catch (_: Exception) {}
+                try {
+                    oldFile?.delete()
+                } catch (_: Exception) {}
+                if (!destroyed) {
+                    host?.emit(
+                        name,
+                        "wavError",
+                        mapOf("id" to failedId, "error" to "MediaPlayer error $what/$extra"),
+                    )
+                }
+                if (replyPreparedQueue.isNotEmpty()) {
+                    val next = replyPreparedQueue.removeFirst()
+                    startPreparedNow(next, chainedAlready = false)
+                } else if (replyPendingPrepCount == 0) {
+                    abandonPlaybackFocusInternal()
+                }
+                return@setOnErrorListener true
+            }
+            val queuedIdx = replyPreparedQueue.indexOfFirst { it.player === failed }
+            if (queuedIdx >= 0) {
+                val removed = replyPreparedQueue.removeAt(queuedIdx)
+                if (queuedIdx == 0 && removed.chained) {
+                    try {
+                        replyPlayer?.setNextMediaPlayer(null)
+                    } catch (_: Exception) {}
+                }
+                releasePreparedWav(removed)
+                if (queuedIdx == 0) {
+                    tryChainNextPlayer()
+                }
+                if (!destroyed) {
+                    host?.emit(
+                        name,
+                        "wavError",
+                        mapOf("id" to removed.id, "error" to "MediaPlayer error $what/$extra"),
+                    )
+                }
+            }
+            true
+        }
+    }
+
+    private fun tryChainNextPlayer() {
+        val active = replyPlayer ?: return
+        val next = replyPreparedQueue.firstOrNull() ?: return
+        if (next.chained || !isUnitPlaybackRate(replyPlaybackRate)) return
+        try {
+            active.setNextMediaPlayer(next.player)
+            next.chained = true
+        } catch (e: Exception) {
+            next.chained = false
+            Log.w(TAG, "MediaPlayer.setNextMediaPlayer failed for ${next.id}: ${e.message}")
+        }
+    }
+
+    private fun startPreparedNow(item: PreparedWav, chainedAlready: Boolean) {
+        val nowMs = SystemClock.elapsedRealtime()
+        val gapMs = if (lastWavEndedElapsedMs > 0L) (nowMs - lastWavEndedElapsedMs).coerceAtLeast(0L) else 0L
+        lastWavEndedElapsedMs = 0L
+        replyPlayer = item.player
+        replyPlaybackId = item.id
+        replyTempFile = item.tempFile
+
+        var startedCleanly = false
+        try {
+            if (!chainedAlready) {
+                if (!isUnitPlaybackRate(replyPlaybackRate)) {
+                    try {
+                        // Setting non-zero speed on a Prepared player starts playback immediately.
+                        item.player.playbackParams = item.player.playbackParams
+                            .setSpeed(replyPlaybackRate)
+                            .setPitch(1.0f)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed setting MediaPlayer playback speed: ${e.message}")
+                    }
+                }
+                if (!item.player.isPlaying) {
+                    item.player.start()
+                }
+            } else if (!item.player.isPlaying) {
+                item.player.start()
+            }
+            startedCleanly = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed starting prepared wav ${item.id}: ${e.message}")
+            replyPlayer = null
+            replyPlaybackId = null
+            replyTempFile = null
+            releasePreparedWav(item)
+            if (!destroyed) {
+                host?.emit(
+                    name,
+                    "wavError",
+                    mapOf("id" to item.id, "error" to "native wav start failed: ${e.message}"),
+                )
+            }
+            if (replyPreparedQueue.isNotEmpty()) {
+                val next = replyPreparedQueue.removeFirst()
+                startPreparedNow(next, chainedAlready = false)
+            } else if (replyPendingPrepCount == 0) {
+                abandonPlaybackFocusInternal()
+            }
+            return
+        }
+
+        if (startedCleanly) {
+            tryChainNextPlayer()
+            Log.d(
+                TAG,
+                "wavStarted id=${item.id} prepMs=${item.prepMs} gapMs=$gapMs chained=$chainedAlready queued=${replyPreparedQueue.size}",
+            )
+            if (!destroyed) {
+                host?.emit(
+                    name,
+                    "wavStarted",
+                    mapOf(
+                        "id" to item.id,
+                        "prepMs" to item.prepMs,
+                        "gapMs" to gapMs,
+                        "chained" to chainedAlready,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun prepareAndEnqueueWav(
+        call: SivkitCall,
+        replaceActive: Boolean,
+    ) {
         val ctx = host?.context
         if (destroyed || ctx == null) {
             call.reject("voice plugin destroyed")
@@ -712,6 +921,7 @@ class ViiVoicePlugin : SivkitPlugin {
         val rate = ((call.args["rate"] as? Number)?.toFloat() ?: 1.0f).coerceIn(0.5f, 2.0f)
         val rawMode = call.getString("musicMode", "pause")
         val mode = if (rawMode == "duck" || rawMode == "off") rawMode else "pause"
+        val expectMore = call.getBoolean("expectMore", false)
         if (id.isEmpty() || wavBase64.isEmpty()) {
             call.reject("missing id or wavBase64")
             return
@@ -722,109 +932,114 @@ class ViiVoicePlugin : SivkitPlugin {
                 call.reject("voice plugin destroyed")
                 return@post
             }
-            // Stop any active playback immediately; hold focus briefly while the next chunk decodes.
-            stopWavInternal(abandonFocusImmediately = false)
-            val gen = ++playWavGeneration
+            if (replaceActive) {
+                // Stop any active playback immediately; hold focus briefly while the next chunk decodes.
+                stopWavInternal(abandonFocusImmediately = false)
+            }
+            val gen = if (replaceActive) ++playWavGeneration else playWavGeneration
             replyPlaybackRate = rate
+            wavExpectingMore = expectMore
+            replyPendingPrepCount++
             acquirePlaybackFocusInternal(mode)
 
             wavIoExecutor.execute {
+                val prepStartMs = SystemClock.elapsedRealtime()
                 val safeId = id.replace(Regex("[^a-zA-Z0-9._-]"), "_")
                 val outFile = File(ctx.cacheDir, "${REPLY_FILE_PREFIX}${safeId}_${gen}.wav")
+                var mp: MediaPlayer? = null
                 try {
                     val bytes = Base64.decode(wavBase64, Base64.DEFAULT)
                     outFile.writeBytes(bytes)
+                    val player = MediaPlayer()
+                    mp = player
+                    player.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    player.setDataSource(outFile.absolutePath)
+                    player.prepare()
+                    player.setVolume(1.0f, 1.0f)
                 } catch (e: Exception) {
+                    try {
+                        mp?.release()
+                    } catch (_: Exception) {}
                     outFile.delete()
                     mainHandler.post {
                         if (gen == playWavGeneration) {
-                            abandonPlaybackFocusInternal()
+                            replyPendingPrepCount = (replyPendingPrepCount - 1).coerceAtLeast(0)
+                            if (replyPlayer == null && replyPreparedQueue.isEmpty() && replyPendingPrepCount == 0) {
+                                abandonPlaybackFocusInternal()
+                            }
                         }
-                        call.reject("failed to decode wav: ${e.message}")
+                        call.reject("failed to prepare wav: ${e.message}")
                     }
                     return@execute
                 }
+                val prepMs = (SystemClock.elapsedRealtime() - prepStartMs).coerceAtLeast(0L)
+                val preparedPlayer = mp!!
 
                 mainHandler.post {
                     if (destroyed || gen != playWavGeneration) {
+                        try {
+                            preparedPlayer.release()
+                        } catch (_: Exception) {}
                         outFile.delete()
                         call.resolve(mapOf("cancelled" to true))
                         return@post
                     }
-                    val mp = MediaPlayer()
-                    try {
-                        mp.setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                .build(),
+                    replyPendingPrepCount = (replyPendingPrepCount - 1).coerceAtLeast(0)
+                    val item = PreparedWav(
+                        id = id,
+                        player = preparedPlayer,
+                        tempFile = outFile,
+                        prepMs = prepMs,
+                    )
+                    attachWavListeners(item)
+                    if (replyPlayer == null) {
+                        startPreparedNow(item, chainedAlready = false)
+                        call.resolve(mapOf("started" to true, "queued" to false, "prepMs" to prepMs))
+                    } else {
+                        replyPreparedQueue.addLast(item)
+                        if (replyPreparedQueue.size == 1) {
+                            tryChainNextPlayer()
+                        }
+                        call.resolve(
+                            mapOf(
+                                "started" to false,
+                                "queued" to true,
+                                "chained" to item.chained,
+                                "prepMs" to prepMs,
+                            ),
                         )
-                        mp.setDataSource(outFile.absolutePath)
-                        mp.prepare()
-                        mp.setVolume(1.0f, 1.0f)
-                        try {
-                            mp.playbackParams = mp.playbackParams
-                                .setSpeed(replyPlaybackRate)
-                                .setPitch(1.0f)
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Failed setting MediaPlayer playback speed: ${e.message}")
-                        }
-                        mp.setOnCompletionListener { finished ->
-                            if (replyPlayer === finished) {
-                                replyPlayer = null
-                                replyPlaybackId = null
-                                val oldFile = replyTempFile
-                                replyTempFile = null
-                                try {
-                                    finished.release()
-                                } catch (_: Exception) {}
-                                try {
-                                    oldFile?.delete()
-                                } catch (_: Exception) {}
-                                scheduleAbandonPlaybackFocus()
-                                if (!destroyed) {
-                                    host?.emit(name, "wavEnded", mapOf("id" to id))
-                                }
-                            }
-                        }
-                        mp.setOnErrorListener { failed, what, extra ->
-                            if (replyPlayer === failed) {
-                                replyPlayer = null
-                                replyPlaybackId = null
-                                val oldFile = replyTempFile
-                                replyTempFile = null
-                                try {
-                                    failed.release()
-                                } catch (_: Exception) {}
-                                try {
-                                    oldFile?.delete()
-                                } catch (_: Exception) {}
-                                abandonPlaybackFocusInternal()
-                                if (!destroyed) {
-                                    host?.emit(
-                                        name,
-                                        "wavError",
-                                        mapOf("id" to id, "error" to "MediaPlayer error $what/$extra"),
-                                    )
-                                }
-                            }
-                            true
-                        }
-                        replyPlayer = mp
-                        replyPlaybackId = id
-                        replyTempFile = outFile
-                        mp.start()
-                        call.resolve(mapOf("started" to true))
-                    } catch (e: Exception) {
-                        try {
-                            mp.release()
-                        } catch (_: Exception) {}
-                        outFile.delete()
-                        abandonPlaybackFocusInternal()
-                        call.reject("native wav playback failed: ${e.message}")
                     }
                 }
             }
+        }
+    }
+
+    private fun playWav(call: SivkitCall) {
+        prepareAndEnqueueWav(call, replaceActive = true)
+    }
+
+    private fun enqueueWav(call: SivkitCall) {
+        prepareAndEnqueueWav(call, replaceActive = false)
+    }
+
+    private fun setWavStreamExpectingMore(call: SivkitCall) {
+        val expectMore = call.getBoolean("expectMore", false)
+        mainHandler.post {
+            wavExpectingMore = expectMore
+            if (!expectMore &&
+                replyPlayer == null &&
+                replyPreparedQueue.isEmpty() &&
+                replyPendingPrepCount == 0 &&
+                playbackFocusRequest != null
+            ) {
+                scheduleAbandonPlaybackFocus()
+            }
+            call.resolve()
         }
     }
 
@@ -834,6 +1049,17 @@ class ViiVoicePlugin : SivkitPlugin {
             replyPlaybackRate = rate
             val mp = replyPlayer
             if (mp != null) {
+                val next = replyPreparedQueue.firstOrNull()
+                if (next != null) {
+                    if (!isUnitPlaybackRate(rate) && next.chained) {
+                        try {
+                            mp.setNextMediaPlayer(null)
+                        } catch (_: Exception) {}
+                        next.chained = false
+                    } else if (isUnitPlaybackRate(rate) && !next.chained) {
+                        tryChainNextPlayer()
+                    }
+                }
                 try {
                     if (mp.isPlaying) {
                         mp.playbackParams = mp.playbackParams.setSpeed(rate).setPitch(1.0f)
@@ -1126,11 +1352,15 @@ class ViiVoicePlugin : SivkitPlugin {
 
     private fun primeVolumeMediaSessionRouting() {
         // Prime Android's MediaSession routing with a brief silent AudioTrack burst (no focus stolen)
-        // when not actively recording or playing a reply, so screen-off volume keys route to our
-        // VolumeProvider even after a background music app resumes.
-        if (destroyed || volumeMediaSession == null || wantListening || replyPlayer != null) return
+        // when not actively recording or playing/preparing a reply, so screen-off volume keys route
+        // to our VolumeProvider even after a background music app resumes.
+        if (destroyed || volumeMediaSession == null || wantListening ||
+            replyPlayer != null || replyPreparedQueue.isNotEmpty() || replyPendingPrepCount > 0
+        ) return
         cueExecutor.execute {
-            if (!destroyed && volumeMediaSession != null && !wantListening && replyPlayer == null) {
+            if (!destroyed && volumeMediaSession != null && !wantListening &&
+                replyPlayer == null && replyPreparedQueue.isEmpty() && replyPendingPrepCount == 0
+            ) {
                 playSynthesizedTone(listOf(ToneSeg(0.0, 0.0, 35, 0.0)))
             }
         }
@@ -1350,6 +1580,7 @@ class ViiVoicePlugin : SivkitPlugin {
         private const val TAG = "ViiVoicePlugin"
         private const val NETWORK_CHANGE_DEBOUNCE_MS = 300L
         private const val PLAYBACK_FOCUS_LINGER_MS = 450L
+        private const val STREAMING_FOCUS_LINGER_MS = 2500L
         private const val CUE_SAMPLE_RATE = 24_000
         private const val REASSERT_ON_BACKGROUND_MS = 150L
         private const val REASSERT_AFTER_FOCUS_MS = 700L

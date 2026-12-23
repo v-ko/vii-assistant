@@ -3,6 +3,8 @@ import test from "node:test";
 import {
   type AudioPlayer,
   computeHeardPosition,
+  type EnqueueWavCallbacks,
+  type EnqueueWavOptions,
   type InterruptionReport,
   VoicePlaybackController,
   type VoiceReplyLike,
@@ -245,4 +247,166 @@ test("VoicePlaybackController streams chunks incrementally, resumes after underr
   assert.equal(report.heardTail, "First we check auth then we check");
   assert.equal(interrupts.length, 1);
   assert.equal(controller.isPlaying, false);
+});
+
+class FakeQueuedNativePlayer implements AudioPlayer {
+  positionMs = 0;
+  playbackRate = 1.0;
+  expectingMoreHistory: boolean[] = [];
+  enqueuedCount = 0;
+  stoppedCount = 0;
+  private active: { callbacks: EnqueueWavCallbacks; chained: boolean } | null = null;
+  private queue: Array<{ callbacks: EnqueueWavCallbacks }> = [];
+
+  setPlaybackRate(rate: number): void {
+    this.playbackRate = rate;
+  }
+
+  setExpectingMore(expectMore: boolean): void {
+    this.expectingMoreHistory.push(expectMore);
+  }
+
+  async playWav(_audioBytes: ArrayBuffer, onEnded: () => void): Promise<void> {
+    this.stop();
+    this.active = { callbacks: { onEnded }, chained: false };
+  }
+
+  async enqueueWav(
+    _audioBytes: ArrayBuffer,
+    callbacks: EnqueueWavCallbacks,
+    options?: EnqueueWavOptions,
+  ): Promise<void> {
+    this.enqueuedCount++;
+    if (options?.expectMore !== undefined) {
+      this.expectingMoreHistory.push(options.expectMore);
+    }
+    if (!this.active) {
+      this.active = { callbacks, chained: false };
+      callbacks.onStarted?.({ prepMs: 4, gapMs: 0, chained: false });
+    } else {
+      this.queue.push({ callbacks });
+    }
+  }
+
+  get queuedDepth(): number {
+    return this.queue.length;
+  }
+
+  get isActive(): boolean {
+    return this.active !== null;
+  }
+
+  /** Simulates Android MediaPlayer.setNextMediaPlayer advancing natively without JS round-trip. */
+  finishCurrentChunkNatively(): void {
+    const cur = this.active;
+    if (!cur) return;
+    this.active = null;
+    cur.callbacks.onEnded();
+    const next = this.queue.shift();
+    if (next) {
+      this.active = { callbacks: next.callbacks, chained: true };
+      next.callbacks.onStarted?.({ prepMs: 3, gapMs: 0, chained: true });
+    }
+  }
+
+  currentPositionMs(): number {
+    return this.active ? this.positionMs : 0;
+  }
+
+  stop(): number {
+    const pos = this.currentPositionMs();
+    if (this.active || this.queue.length > 0) this.stoppedCount++;
+    this.active = null;
+    this.queue.length = 0;
+    return pos;
+  }
+
+  playClick(): void {}
+  unlock(): void {}
+  dispose(): void {
+    this.stop();
+  }
+}
+
+test("VoicePlaybackController eagerly double-buffers chunks into native queue for gapless screen-locked transitions", async () => {
+  const player = new FakeQueuedNativePlayer();
+  const markedPlayed: Array<[string, number | undefined]> = [];
+  const interrupts: InterruptionReport[] = [];
+  const diagnostics: string[] = [];
+
+  const controller = new VoicePlaybackController({
+    fetchBlob: async () => new ArrayBuffer(32),
+    player,
+    onStateChange: () => {},
+    onMarkPlayed: (replyId, offset) => markedPlayed.push([replyId, offset]),
+    onInterrupted: (report) => interrupts.push(report),
+    onDiagnostic: (line) => diagnostics.push(line),
+  });
+
+  // 1. Reply starts streaming with chunk 0 -> immediately enqueued & playing natively.
+  const s0 = makeReply({
+    id: "vreply:q1",
+    status: "streaming",
+    audio_path: "blobs/q0.wav",
+    duration_ms: 850,
+    chunks: [{ index: 0, audio_path: "blobs/q0.wav", duration_ms: 850, offset_ms: 0 }],
+  });
+  controller.handleSyncedReplies([s0], "t3:a", true, false);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(player.enqueuedCount, 1);
+  assert.equal(player.queuedDepth, 0);
+  assert.equal(player.isActive, true);
+  assert.equal(player.expectingMoreHistory.at(-1), true);
+
+  // 2. Chunk 1 arrives WHILE chunk 0 is still playing -> eagerly enqueued natively ahead of boundary!
+  const s1 = makeReply({
+    id: "vreply:q1",
+    status: "ready",
+    audio_path: "blobs/qfull.wav",
+    duration_ms: 2000,
+    chunks: [
+      { index: 0, audio_path: "blobs/q0.wav", duration_ms: 850, offset_ms: 0 },
+      { index: 1, audio_path: "blobs/q1.wav", duration_ms: 1150, offset_ms: 850 },
+    ],
+  });
+  controller.handleSyncedReplies([s1], "t3:a", true, false);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(player.enqueuedCount, 2);
+  assert.equal(player.queuedDepth, 1);
+  assert.equal(player.expectingMoreHistory.at(-1), false);
+
+  // 3. Native MediaPlayer transitions from chunk 0 -> chunk 1 with 0ms gap.
+  player.finishCurrentChunkNatively();
+  assert.equal(player.isActive, true);
+  assert.equal(player.queuedDepth, 0);
+  assert.equal(markedPlayed.length, 0);
+  assert.ok(diagnostics.some((d) => d.includes("chunk #1") && d.includes("chained=true")));
+
+  // 4. Barge-in mid-chunk-1 still tracks exact cumulative word offset (850 + 700 = 1550ms).
+  player.positionMs = 700;
+  const report = controller.interrupt({ report: true });
+  assert.ok(report);
+  assert.equal(report.positionMs, 1550);
+  assert.equal(report.heardTail, "First we check auth then we check");
+  assert.equal(interrupts.length, 1);
+  assert.equal(player.isActive, false);
+
+  // 5. Full natural completion marks reply played only after the last chained chunk finishes.
+  const s2 = makeReply({
+    id: "vreply:q2",
+    status: "ready",
+    audio_path: "",
+    duration_ms: 2000,
+    chunks: [
+      { index: 0, audio_path: "blobs/a0.wav", duration_ms: 850, offset_ms: 0 },
+      { index: 1, audio_path: "blobs/a1.wav", duration_ms: 1150, offset_ms: 850 },
+    ],
+  });
+  await controller.playReply(s2);
+  assert.equal(player.enqueuedCount, 4);
+  assert.equal(player.queuedDepth, 1);
+  player.finishCurrentChunkNatively();
+  assert.equal(markedPlayed.length, 0);
+  player.finishCurrentChunkNatively();
+  assert.deepEqual(markedPlayed.at(-1), ["vreply:q2", s2.speech.length]);
 });

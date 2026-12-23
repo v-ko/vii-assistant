@@ -2108,6 +2108,9 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
         phoneActions.setVoiceError(state, msg);
         playbackRef.current?.playCue("error");
       },
+      onDiagnostic: (line) => {
+        phoneActions.appendLog(state, line);
+      },
     });
   }
   const playback = playbackRef.current;

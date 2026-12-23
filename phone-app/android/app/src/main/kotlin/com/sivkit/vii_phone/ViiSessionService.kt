@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -23,6 +24,7 @@ import androidx.core.content.ContextCompat
 class ViiSessionService : Service() {
 
     private var cpuWakeLock: PowerManager.WakeLock? = null
+    private var wifiWakeLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -36,6 +38,23 @@ class ViiSessionService : Service() {
         val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
         cpuWakeLock = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vii:session-cpu")?.apply {
             setReferenceCounted(false)
+        }
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wifi != null) {
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiWakeLock = try {
+                wifi.createWifiLock(mode, "vii:session-wifi").apply {
+                    setReferenceCounted(false)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to create WifiLock: ${e.message}")
+                null
+            }
         }
     }
 
@@ -92,20 +111,33 @@ class ViiSessionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun updateWakeLock(hold: Boolean) {
-        val lock = cpuWakeLock ?: return
         if (hold) {
             // Bounded safety timeout refreshed whenever session state updates; released on stop/destroy.
-            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+            cpuWakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+            val wifiLock = wifiWakeLock
+            if (wifiLock != null && !wifiLock.isHeld) {
+                try {
+                    wifiLock.acquire()
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "Failed to acquire WifiLock: ${e.message}")
+                }
+            }
         } else {
             releaseWakeLock()
         }
     }
 
     private fun releaseWakeLock() {
-        val lock = cpuWakeLock ?: return
-        if (lock.isHeld) {
+        val lock = cpuWakeLock
+        if (lock != null && lock.isHeld) {
             try {
                 lock.release()
+            } catch (_: RuntimeException) {}
+        }
+        val wifiLock = wifiWakeLock
+        if (wifiLock != null && wifiLock.isHeld) {
+            try {
+                wifiLock.release()
             } catch (_: RuntimeException) {}
         }
     }

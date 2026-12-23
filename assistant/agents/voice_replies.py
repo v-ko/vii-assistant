@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import logging
+import time
 import uuid
 import wave
 from collections import deque
@@ -460,9 +461,30 @@ class VoiceReplyService:
                 pcm_parts: list[bytes] = []
                 chunk_entries: list[dict[str, Any]] = []
                 all_words: list[WordTiming] = []
+                stream_started_at = time.monotonic()
+                last_chunk_at = stream_started_at
+                first_chunk_ms: int | None = None
                 try:
                     async for chunk in stream_fn(clean_speech, voice=voice):
+                        chunk_arrived_at = time.monotonic()
+                        synth_gap_ms = round((chunk_arrived_at - last_chunk_at) * 1000)
+                        if first_chunk_ms is None:
+                            first_chunk_ms = round(
+                                (chunk_arrived_at - stream_started_at) * 1000
+                            )
+                        blob_t0 = time.monotonic()
                         chunk_blob = self._blob_store.add(chunk.audio_bytes, "wav")
+                        blob_ms = round((time.monotonic() - blob_t0) * 1000)
+                        last_chunk_at = time.monotonic()
+                        log.info(
+                            "TTS stream %s chunk #%d: dur=%dms synth_gap=%dms blob=%dms bytes=%d",
+                            reply_id,
+                            chunk.index,
+                            chunk.duration_ms,
+                            synth_gap_ms,
+                            blob_ms,
+                            len(chunk.audio_bytes),
+                        )
                         sample_rate = chunk.sample_rate
                         audio_mime = chunk.mime
                         pcm_parts.append(chunk.pcm16)
@@ -528,6 +550,15 @@ class VoiceReplyService:
                         )
                         audio_path = self._blob_store.add(combined_wav, "wav")
                     status = "ready"
+                    total_wall_ms = round((time.monotonic() - stream_started_at) * 1000)
+                    log.info(
+                        "TTS stream %s ready: chunks=%d first_chunk=%dms total_dur=%dms total_wall=%dms",
+                        reply_id,
+                        len(chunk_entries),
+                        first_chunk_ms or 0,
+                        duration_ms,
+                        total_wall_ms,
+                    )
                 elif audio_error is None:
                     audio_error = "TTS server returned empty audio stream"
             else:

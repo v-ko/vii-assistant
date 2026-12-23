@@ -33,8 +33,30 @@ export interface InterruptionReport {
   heardCharOffset: number;
 }
 
+export interface QueuedWavMeta {
+  prepMs?: number;
+  gapMs?: number;
+  chained?: boolean;
+}
+
+export interface EnqueueWavCallbacks {
+  onStarted?: (meta?: QueuedWavMeta) => void;
+  onEnded: () => void;
+  onError?: (error: string) => void;
+}
+
+export interface EnqueueWavOptions {
+  expectMore?: boolean;
+}
+
 export interface AudioPlayer {
   playWav(audioBytes: ArrayBuffer, onEnded: () => void): Promise<void>;
+  enqueueWav?(
+    audioBytes: ArrayBuffer,
+    callbacks: EnqueueWavCallbacks,
+    options?: EnqueueWavOptions,
+  ): Promise<void>;
+  setExpectingMore?(expectMore: boolean): void;
   setPlaybackRate?(rate: number): void;
   stop(): number;
   currentPositionMs(): number;
@@ -405,6 +427,7 @@ export interface VoicePlaybackCallbacks {
   onMarkPlayed: (replyId: string, heardCharOffset?: number) => void;
   onInterrupted: (report: InterruptionReport) => void;
   onError?: (message: string) => void;
+  onDiagnostic?: (line: string) => void;
 }
 
 /** Coordinates single-blob and chunk-streamed voice reply playback across sessions. */
@@ -417,10 +440,16 @@ export class VoicePlaybackController {
   private readonly autoPlayedIds = new Set<string>();
   // Chunk-streaming state for an in-flight `status === "streaming"` reply
   private streamingMode = false;
+  private nativeQueueMode = false;
   private nextChunkPos = 0;
+  private completedChunkCount = 0;
   private activeChunkOffsetMs = 0;
   private waitingForChunk = false;
+  private pumpingNativeQueue = false;
+  private pumpNativeQueueAgain = false;
+  private lastChunkEndedAtMs = 0;
   private prefetchedChunks = new Map<string, Promise<ArrayBuffer>>();
+  private chunkFetchMs = new Map<string, number>();
   private lastSyncContext: {
     replies: VoiceReplyLike[];
     activeSessionId: string | null;
@@ -430,6 +459,10 @@ export class VoicePlaybackController {
 
   constructor(callbacks: VoicePlaybackCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  private nowMs(): number {
+    return typeof performance !== "undefined" ? performance.now() : Date.now();
   }
 
   get currentReplyId(): string | null {
@@ -478,7 +511,11 @@ export class VoicePlaybackController {
   private prefetchChunk(path: string): Promise<ArrayBuffer> {
     const existing = this.prefetchedChunks.get(path);
     if (existing) return existing;
-    const promise = this.callbacks.fetchBlob(path);
+    const t0 = this.nowMs();
+    const promise = this.callbacks.fetchBlob(path).then((buf) => {
+      this.chunkFetchMs.set(path, Math.max(0, Math.round(this.nowMs() - t0)));
+      return buf;
+    });
     this.prefetchedChunks.set(path, promise);
     // Avoid unhandled rejection noise if the controller stops before awaiting this prefetch.
     promise.catch(() => {});
@@ -487,10 +524,16 @@ export class VoicePlaybackController {
 
   private clearStreamState(): void {
     this.streamingMode = false;
+    this.nativeQueueMode = false;
     this.nextChunkPos = 0;
+    this.completedChunkCount = 0;
     this.activeChunkOffsetMs = 0;
     this.waitingForChunk = false;
+    this.pumpingNativeQueue = false;
+    this.pumpNativeQueueAgain = false;
+    this.lastChunkEndedAtMs = 0;
     this.prefetchedChunks.clear();
+    this.chunkFetchMs.clear();
   }
 
   async playReply(reply: VoiceReplyLike): Promise<void> {
@@ -519,7 +562,13 @@ export class VoicePlaybackController {
       for (const ch of chunks) {
         this.prefetchChunk(ch.audio_path);
       }
-      await this.playNextStreamChunk(gen);
+      if (typeof this.callbacks.player.enqueueWav === "function") {
+        this.nativeQueueMode = true;
+        this.callbacks.player.setExpectingMore?.(reply.status === "streaming");
+        await this.pumpNativeStreamQueue(gen);
+      } else {
+        await this.playNextStreamChunk(gen);
+      }
       return;
     }
 
@@ -567,6 +616,133 @@ export class VoicePlaybackController {
     this.drainNextQueuedReply();
   }
 
+  private async pumpNativeStreamQueue(gen: number): Promise<void> {
+    const enqueueWav = this.callbacks.player.enqueueWav;
+    if (!enqueueWav || this.generation !== gen || !this.activeReply || !this.nativeQueueMode) {
+      return;
+    }
+    if (this.pumpingNativeQueue) {
+      this.pumpNativeQueueAgain = true;
+      return;
+    }
+    this.pumpingNativeQueue = true;
+    try {
+      while (this.generation === gen && this.activeReply && this.nativeQueueMode) {
+        const reply = this.activeReply;
+        const chunks = reply.chunks ?? [];
+        if (this.nextChunkPos >= chunks.length) {
+          this.callbacks.player.setExpectingMore?.(reply.status === "streaming");
+          if (reply.status !== "streaming" && this.completedChunkCount >= chunks.length) {
+            this.finishActiveReply(reply);
+          }
+          break;
+        }
+
+        const chunk = chunks[this.nextChunkPos];
+        this.nextChunkPos++;
+
+        // Prefetch any remaining chunks in parallel while pushing the current one natively.
+        for (let i = this.nextChunkPos; i < chunks.length; i++) {
+          this.prefetchChunk(chunks[i].audio_path);
+        }
+
+        let audioBytes: ArrayBuffer;
+        try {
+          audioBytes = await this.prefetchChunk(chunk.audio_path);
+        } catch (err: unknown) {
+          if (this.generation !== gen) return;
+          this.callbacks.player.stop();
+          this.activeReply = null;
+          this.playbackStarted = false;
+          this.clearStreamState();
+          this.callbacks.onStateChange(null, null);
+          this.callbacks.onError?.(`Failed to load audio chunk: ${String(err)}`);
+          return;
+        }
+
+        if (this.generation !== gen || !this.activeReply) return;
+
+        const latestReply = this.activeReply;
+        const latestChunks = latestReply.chunks ?? [];
+        const expectMore =
+          latestReply.status === "streaming" || this.nextChunkPos < latestChunks.length;
+        const fetchMs = this.chunkFetchMs.get(chunk.audio_path) ?? 0;
+
+        try {
+          await enqueueWav.call(
+            this.callbacks.player,
+            audioBytes,
+            {
+              onStarted: (meta) => {
+                if (this.generation !== gen || !this.activeReply) return;
+                this.activeChunkOffsetMs = chunk.offset_ms;
+                this.playbackStarted = true;
+                this.autoPlayedIds.add(this.activeReply.id);
+                const jsGapMs =
+                  this.lastChunkEndedAtMs > 0
+                    ? Math.max(0, Math.round(this.nowMs() - this.lastChunkEndedAtMs))
+                    : 0;
+                const nativeGapMs = meta?.gapMs ?? jsGapMs;
+                const prepMs = meta?.prepMs ?? 0;
+                const chained = Boolean(meta?.chained);
+                this.callbacks.onDiagnostic?.(
+                  `tts chunk #${chunk.index}: fetch=${fetchMs}ms prep=${prepMs}ms gap=${nativeGapMs}ms chained=${chained}`,
+                );
+              },
+              onEnded: () => {
+                if (this.generation !== gen || !this.activeReply) return;
+                this.lastChunkEndedAtMs = this.nowMs();
+                this.activeChunkOffsetMs = chunk.offset_ms + chunk.duration_ms;
+                this.completedChunkCount++;
+                const cur = this.activeReply;
+                const curChunks = cur.chunks ?? [];
+                if (
+                  cur.status !== "streaming" &&
+                  this.completedChunkCount >= curChunks.length &&
+                  this.nextChunkPos >= curChunks.length
+                ) {
+                  this.finishActiveReply(cur);
+                }
+              },
+              onError: (errMsg) => {
+                if (this.generation !== gen || !this.activeReply) return;
+                this.callbacks.onDiagnostic?.(`tts chunk #${chunk.index} error: ${errMsg}`);
+                this.lastChunkEndedAtMs = this.nowMs();
+                this.activeChunkOffsetMs = chunk.offset_ms + chunk.duration_ms;
+                this.completedChunkCount++;
+                const cur = this.activeReply;
+                const curChunks = cur.chunks ?? [];
+                if (
+                  cur.status !== "streaming" &&
+                  this.completedChunkCount >= curChunks.length &&
+                  this.nextChunkPos >= curChunks.length
+                ) {
+                  this.finishActiveReply(cur);
+                }
+              },
+            },
+            { expectMore },
+          );
+        } catch (err: unknown) {
+          if (this.generation !== gen) return;
+          this.callbacks.player.stop();
+          this.activeReply = null;
+          this.playbackStarted = false;
+          this.clearStreamState();
+          this.callbacks.onStateChange(null, null);
+          this.callbacks.onError?.(`Audio playback failed: ${String(err)}`);
+          return;
+        }
+      }
+    } finally {
+      this.pumpingNativeQueue = false;
+      if (this.pumpNativeQueueAgain && this.generation === gen && this.activeReply) {
+        this.pumpNativeQueueAgain = false;
+        void this.pumpNativeStreamQueue(gen);
+      }
+    }
+  }
+
   private async playNextStreamChunk(gen: number): Promise<void> {
     if (this.generation !== gen || !this.activeReply || !this.streamingMode) return;
     const reply = this.activeReply;
@@ -606,9 +782,15 @@ export class VoicePlaybackController {
     if (this.generation !== gen || !this.activeReply) return;
 
     try {
+      const gapMs =
+        this.lastChunkEndedAtMs > 0
+          ? Math.max(0, Math.round(this.nowMs() - this.lastChunkEndedAtMs))
+          : 0;
+      const fetchMs = this.chunkFetchMs.get(chunk.audio_path) ?? 0;
       this.activeChunkOffsetMs = chunk.offset_ms;
       await this.callbacks.player.playWav(audioBytes, () => {
         if (this.generation !== gen) return;
+        this.lastChunkEndedAtMs = this.nowMs();
         // Advance cumulative offset past the chunk that just ended in case we pause waiting.
         this.activeChunkOffsetMs = chunk.offset_ms + chunk.duration_ms;
         void this.playNextStreamChunk(gen);
@@ -616,6 +798,9 @@ export class VoicePlaybackController {
       if (this.generation === gen) {
         this.playbackStarted = true;
         this.autoPlayedIds.add(reply.id);
+        this.callbacks.onDiagnostic?.(
+          `tts chunk #${chunk.index}: fetch=${fetchMs}ms gap=${gapMs}ms chained=false`,
+        );
       }
     } catch (err: unknown) {
       if (this.generation !== gen) return;
@@ -702,8 +887,18 @@ export class VoicePlaybackController {
         for (let i = this.nextChunkPos; i < chunks.length; i++) {
           this.prefetchChunk(chunks[i].audio_path);
         }
-        if (this.waitingForChunk) {
-          const gen = this.generation;
+        const gen = this.generation;
+        if (this.nativeQueueMode) {
+          this.callbacks.player.setExpectingMore?.(updated.status === "streaming");
+          if (this.nextChunkPos < chunks.length) {
+            void this.pumpNativeStreamQueue(gen);
+          } else if (
+            updated.status !== "streaming" &&
+            this.completedChunkCount >= chunks.length
+          ) {
+            this.finishActiveReply(updated);
+          }
+        } else if (this.waitingForChunk) {
           if (this.nextChunkPos < chunks.length || updated.status !== "streaming") {
             void this.playNextStreamChunk(gen);
           }
