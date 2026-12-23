@@ -90,8 +90,25 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _is_wsl_unc_path(path: Path) -> bool:
+    raw = str(path).replace("/", "\\").lower()
+    return raw.startswith("\\\\wsl$\\") or raw.startswith("\\\\wsl.localhost\\")
+
+
 def find_local_t3_server(t3_home: Path | None = None) -> T3ServerEndpoint | None:
-    """Return the running local T3 Code server endpoint from server-runtime.json."""
+    """Return the running T3 Code server endpoint (explicit URL or server-runtime.json)."""
+    explicit_origin = os.environ.get("VII_T3_SERVER_URL", "").strip()
+    if explicit_origin and t3_home is None:
+        origin = explicit_origin.rstrip("/")
+        ws_origin = origin.replace("https://", "wss://", 1).replace(
+            "http://", "ws://", 1
+        )
+        return T3ServerEndpoint(
+            origin=origin,
+            ws_origin=ws_origin,
+            pid=0,
+            server_version="",
+        )
     home = t3_home or default_t3_home()
     runtime_path = home / "userdata" / "server-runtime.json"
     if not runtime_path.is_file():
@@ -110,7 +127,9 @@ def find_local_t3_server(t3_home: Path | None = None) -> T3ServerEndpoint | None
         or not origin
     ):
         return None
-    if not _pid_alive(pid):
+    # On Windows pointing at a WSL T3CODE_HOME (\\wsl$\...), server-runtime.json holds
+    # a Linux PID that cannot be probed via Win32 OpenProcess.
+    if not (_is_wsl_unc_path(home)) and not _pid_alive(pid):
         return None
     ws_origin = origin.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
     return T3ServerEndpoint(

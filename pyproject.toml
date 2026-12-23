@@ -20,6 +20,7 @@ dependencies = [
   "agent-client-protocol>=1.0.0",
   "fastapi",
   "uvicorn",
+  "cryptography",
   "json-repair",
 ]
 

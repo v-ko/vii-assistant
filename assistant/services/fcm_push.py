@@ -7,6 +7,8 @@ import base64
 import json
 import logging
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -14,6 +16,17 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+
+try:
+    from cryptography.hazmat.primitives import (
+        hashes as _crypto_hashes,
+        serialization as _crypto_serialization,
+    )
+    from cryptography.hazmat.primitives.asymmetric import padding as _crypto_padding
+except ImportError:
+    _crypto_hashes = None  # type: ignore[assignment]
+    _crypto_serialization = None  # type: ignore[assignment]
+    _crypto_padding = None  # type: ignore[assignment]
 
 from assistant.services.config_file_adapter import CONFIG_DIR
 
@@ -42,19 +55,17 @@ def _b64url(data: bytes) -> str:
 
 def _sign_rs256_sync(signing_input: bytes, private_key_pem: str) -> bytes:
     """Sign bytes with RS256 using cryptography if installed, else openssl."""
-    try:
-        from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import padding
-
-        key = serialization.load_pem_private_key(
+    if (
+        _crypto_serialization is not None
+        and _crypto_padding is not None
+        and _crypto_hashes is not None
+    ):
+        key = _crypto_serialization.load_pem_private_key(
             private_key_pem.encode("utf-8"), password=None
         )
-        return key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())  # type: ignore[union-attr]
-    except ImportError:
-        pass
-
-    import subprocess
-    import sys
+        return key.sign(  # type: ignore[union-attr]
+            signing_input, _crypto_padding.PKCS1v15(), _crypto_hashes.SHA256()
+        )
 
     key_path: str | None = None
     try:

@@ -1062,7 +1062,9 @@ def test_t3_token_issue_uses_create_no_window_on_windows(
         return json.dumps({"token": "tok-win", "sessionId": "sid-1"})
 
     monkeypatch.setattr(t3_conn.subprocess, "check_output", fake_check_output)
-    monkeypatch.setattr(t3_conn.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(
+        t3_conn.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False
+    )
     monkeypatch.setattr(t3_conn.sys, "platform", "win32")
 
     provider = T3TokenProvider(
@@ -1079,3 +1081,64 @@ def test_t3_token_issue_uses_create_no_window_on_windows(
     assert len(captured) == 2
     assert "creationflags" not in captured[1]["kwargs"]
 
+
+def test_t3_windows_project_matching_and_scratch_sort() -> None:
+    """Windows backslash/case paths match project roots and sort scratch last."""
+    emitted: list[dict[str, Any]] = []
+
+    class _Events:
+        def catalog_updated(self, catalog: dict[str, Any]) -> None:
+            emitted.append(catalog)
+
+    backend = T3Backend(events=_Events())  # type: ignore[arg-type]
+    backend._projects = {
+        "p-root": {
+            "id": "p-root",
+            "title": "Root",
+            "workspaceRoot": r"C:\Users\Me\Code",
+        },
+        "p-sub": {
+            "id": "p-sub",
+            "title": "Misli",
+            "workspaceRoot": r"C:\Users\Me\Code\misli\\",
+        },
+        "p-scratch": {
+            "id": "p-scratch",
+            "title": "Alpha Scratch",
+            "workspaceRoot": r"C:\Users\Me\.t3\userdata\Scratch\tmp",
+        },
+    }
+
+    assert backend._match_project_id(r"c:\users\me\code\misli\vii-assistant") == "p-sub"
+    assert backend._match_project_id("C:/Users/Me/Code/misli") == "p-sub"
+    assert backend._match_project_id(r"C:\Users\Me\Code\other") == "p-root"
+    assert backend._match_project_id(r"C:\Users\Me\Code2\repo") is None
+
+    backend._emit_catalog()
+    assert len(emitted) == 1
+    assert [p["id"] for p in emitted[0]["projects"]] == [
+        "p-sub",
+        "p-root",
+        "p-scratch",
+    ]
+
+
+def test_t3_find_local_server_explicit_url_and_wsl_unc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VII_T3_SERVER_URL overrides local discovery and WSL UNC paths skip Win32 PID checks."""
+    import assistant.agents.t3_connection as t3_conn
+
+    monkeypatch.setenv("VII_T3_SERVER_URL", "http://127.0.0.1:3773/")
+    ep = find_local_t3_server()
+    assert ep is not None
+    assert ep.origin == "http://127.0.0.1:3773"
+    assert ep.ws_origin == "ws://127.0.0.1:3773"
+    assert ep.pid == 0
+
+    assert t3_conn._is_wsl_unc_path(Path(r"\\wsl$\Ubuntu\home\p10\.t3")) is True
+    assert (
+        t3_conn._is_wsl_unc_path(Path(r"\\wsl.localhost\Ubuntu\home\p10\.t3")) is True
+    )
+    assert t3_conn._is_wsl_unc_path(Path(r"C:\Users\p10\.t3")) is False
+    assert t3_conn._is_wsl_unc_path(Path("/home/p10/.t3")) is False

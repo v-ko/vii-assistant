@@ -52,6 +52,11 @@ def _detect_device() -> str:
     try:
         import onnxruntime as ort
 
+        if hasattr(ort, "preload_dlls"):
+            try:
+                ort.preload_dlls()
+            except Exception:
+                pass
         providers = ort.get_available_providers()
         return "cuda" if "CUDAExecutionProvider" in providers else "cpu"
     except ImportError:
@@ -255,18 +260,3 @@ class TranscriptionService:
         model_dir: str | None = None,
     ) -> TranscriptionResult:
         return self.transcribe_chunk(audio, sample_rate, model_type, model_dir)
-
-    def transcribe_file(
-        self,
-        path: str | Path,
-        model_type: str | None = None,
-        model_dir: str | None = None,
-    ) -> TranscriptionResult:
-        """Transcribe an audio file."""
-        import soundfile as sf
-
-        audio, sr = sf.read(str(path), dtype="float32")
-        # Convert to mono if stereo
-        if audio.ndim > 1:
-            audio = audio.mean(axis=1)
-        return self.transcribe_chunk(audio, sr, model_type, model_dir)

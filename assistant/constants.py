@@ -4,7 +4,11 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QStandardPaths
+try:
+    from PySide6.QtCore import QCoreApplication, QStandardPaths
+except ImportError:
+    QCoreApplication = None  # type: ignore[assignment]
+    QStandardPaths = None  # type: ignore[assignment]
 
 from assistant.paths import (
     APP_DISPLAY_NAME,
@@ -15,7 +19,7 @@ from assistant.paths import (
 
 APP_NAME = APP_NAMESPACE
 
-if not QCoreApplication.applicationName():
+if QCoreApplication is not None and not QCoreApplication.applicationName():
     QCoreApplication.setApplicationName(APP_NAME)
 
 # Root directory for bundled resources (repo root in dev, sys._MEIPASS when frozen)
@@ -53,17 +57,18 @@ INFERENCE_WS_URL = (
     + "/ws/context"
 )
 
-# App data & cache paths (honor VII_DATA_DIR / VII_CACHE_DIR when set, else Qt standard locations)
+# App data & cache paths (honor VII_DATA_DIR / VII_CACHE_DIR when set, else Qt standard locations
+# when PySide6 is installed, falling back to pure-stdlib assistant.paths for headless inference)
 APP_DATA_DIR = (
     resolve_data_dir()
-    if os.environ.get("VII_DATA_DIR", "").strip()
+    if os.environ.get("VII_DATA_DIR", "").strip() or QStandardPaths is None
     else Path(
         QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
     )
 )
 CACHE_DIR = (
     resolve_cache_dir()
-    if os.environ.get("VII_CACHE_DIR", "").strip()
+    if os.environ.get("VII_CACHE_DIR", "").strip() or QStandardPaths is None
     else Path(
         QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)
     )

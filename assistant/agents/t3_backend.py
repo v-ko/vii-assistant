@@ -66,6 +66,24 @@ class _SessionWatch:
     reattach_task: asyncio.Task[None] | None = None
 
 
+def _normalize_project_path(path: str) -> str:
+    """Normalize POSIX or Windows paths for cross-platform project-root matching."""
+    norm = path.strip().replace("\\", "/")
+    if not norm:
+        return ""
+    is_win_path = (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()) or (
+        norm.startswith("//")
+    )
+    if is_win_path:
+        norm = norm.lower()
+    # Strip trailing slashes while preserving "/" and drive root "c:/".
+    if len(norm) > 1 and not (len(norm) == 3 and norm[1:] == ":/"):
+        norm = norm.rstrip("/")
+        if len(norm) == 2 and norm[1] == ":":
+            norm += "/"
+    return norm
+
+
 class T3Backend:
     """Connects Vii desktop to the local T3 Code server over Effect WebSocket RPC."""
 
@@ -1065,16 +1083,20 @@ class T3Backend:
         return f"t3code://threads/{quote(external_id, safe='')}"
 
     def _match_project_id(self, resolved_dir: str) -> str | None:
+        norm_dir = _normalize_project_path(resolved_dir)
+        if not norm_dir:
+            return None
         best_id: str | None = None
         best_len = -1
         for pid, proj in self._projects.items():
-            root = str(proj.get("workspaceRoot") or "")
-            if not root:
+            norm_root = _normalize_project_path(str(proj.get("workspaceRoot") or ""))
+            if not norm_root:
                 continue
-            if resolved_dir == root or resolved_dir.startswith(root.rstrip("/") + "/"):
-                if len(root) > best_len:
+            prefix = norm_root if norm_root.endswith("/") else norm_root + "/"
+            if norm_dir == norm_root or norm_dir.startswith(prefix):
+                if len(norm_root) > best_len:
                     best_id = pid
-                    best_len = len(root)
+                    best_len = len(norm_root)
         return best_id
 
     async def _fetch_provider_catalog(self, conn: T3Connection) -> None:
@@ -1108,7 +1130,8 @@ class T3Backend:
         # Put real projects first alphabetically, with "No project" / scratch last.
         projects.sort(
             key=lambda p: (
-                p["title"].lower() == "no project" or "/scratch" in p["workspaceRoot"],
+                p["title"].lower() == "no project"
+                or "/scratch" in p["workspaceRoot"].replace("\\", "/").lower(),
                 p["title"].lower(),
             )
         )

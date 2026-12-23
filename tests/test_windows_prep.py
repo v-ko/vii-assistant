@@ -194,3 +194,49 @@ def test_app_data_dir_scoped_to_vii():
 
     assert constants.APP_DATA_DIR.name == "vii"
     assert constants.LOGS_DIR == constants.APP_DATA_DIR / "logs"
+
+
+def test_constants_imports_without_pyside6(monkeypatch):
+    """Headless vii-inference must be able to import assistant.constants without PySide6."""
+    import builtins
+    import importlib
+    import sys
+
+    real_import = builtins.__import__
+
+    def _block_pyside6(name, *args, **kwargs):
+        if name == "PySide6" or name.startswith("PySide6."):
+            raise ImportError("PySide6 intentionally unavailable")
+        return real_import(name, *args, **kwargs)
+
+    saved_mod = sys.modules.pop("assistant.constants", None)
+    monkeypatch.setattr(builtins, "__import__", _block_pyside6)
+    try:
+        mod = importlib.import_module("assistant.constants")
+        assert mod.QStandardPaths is None
+        assert mod.APP_DATA_DIR.name == "vii"
+        assert mod.AGENTS_DIR.name == "agents"
+    finally:
+        sys.modules.pop("assistant.constants", None)
+        if saved_mod is not None:
+            sys.modules["assistant.constants"] = saved_mod
+
+
+def test_transcription_detect_device_preloads_onnx_dlls(monkeypatch):
+    """_detect_device calls ort.preload_dlls() before checking CUDAExecutionProvider."""
+    import sys
+    import types
+
+    from assistant.inference import transcription_service
+
+    events: list[str] = []
+    fake_ort = types.SimpleNamespace(
+        preload_dlls=lambda: events.append("preload"),
+        get_available_providers=lambda: (
+            events.append("providers")
+            or ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    assert transcription_service._detect_device() == "cuda"
+    assert events == ["preload", "providers"]
