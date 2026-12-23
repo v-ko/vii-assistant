@@ -889,6 +889,11 @@ class ViiVoicePlugin : SivkitPlugin {
             ToneSeg(620.0, 620.0, 40, 0.20),
             ToneSeg(460.0, 460.0, 52, 0.20),
         )
+        "queued_offline" -> listOf(
+            ToneSeg(523.0, 523.0, 45, 0.20),
+            ToneSeg(0.0, 0.0, 18, 0.0),
+            ToneSeg(659.0, 659.0, 60, 0.22),
+        )
         "send" -> listOf(
             ToneSeg(587.0, 587.0, 45, 0.22),
             ToneSeg(880.0, 880.0, 75, 0.25),
@@ -936,6 +941,10 @@ class ViiVoicePlugin : SivkitPlugin {
             "record_pause" -> {
                 timings = longArrayOf(0, 20, 55, 20)
                 amplitudes = intArrayOf(0, 150, 0, 150)
+            }
+            "queued_offline" -> {
+                timings = longArrayOf(0, 24, 50, 32)
+                amplitudes = intArrayOf(0, 160, 0, 190)
             }
             "send" -> {
                 timings = longArrayOf(0, 45)

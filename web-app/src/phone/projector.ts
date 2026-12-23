@@ -55,22 +55,49 @@ export function projectFullPhoneStore(
   state: PhoneAppViewState,
   store: InMemoryStore,
 ): void {
-  state.sessionsById.clear();
-  state.permissionsById.clear();
-  state.voiceRepliesById.clear();
-  state.decidedPermissionIds.clear();
-  state.agentSettings = null;
+  const seenSessions = new Set<string>();
+  const seenPermissions = new Set<string>();
+  const seenVoiceReplies = new Set<string>();
+  let nextSettings: AgentSettings | null = null;
 
   for (const entity of store.find({})) {
     if (entity instanceof AgentSession) {
-      state.sessionsById.set(entity.id, new AgentSessionVS(entity));
+      seenSessions.add(entity.id);
+      const existing = state.sessionsById.get(entity.id);
+      if (existing) existing.update(entity);
+      else state.sessionsById.set(entity.id, new AgentSessionVS(entity));
     } else if (entity instanceof PermissionRequest) {
-      state.permissionsById.set(entity.id, new PermissionRequestVS(entity));
+      seenPermissions.add(entity.id);
+      const existing = state.permissionsById.get(entity.id);
+      if (existing) existing.update(entity);
+      else state.permissionsById.set(entity.id, new PermissionRequestVS(entity));
     } else if (entity instanceof VoiceReply) {
-      state.voiceRepliesById.set(entity.id, new VoiceReplyVS(entity));
+      seenVoiceReplies.add(entity.id);
+      const existing = state.voiceRepliesById.get(entity.id);
+      if (existing) existing.update(entity);
+      else state.voiceRepliesById.set(entity.id, new VoiceReplyVS(entity));
     } else if (entity instanceof AgentSettings) {
-      state.agentSettings = new AgentSettingsVS(entity);
+      nextSettings = entity;
     }
+  }
+
+  for (const id of Array.from(state.sessionsById.keys())) {
+    if (!seenSessions.has(id)) state.sessionsById.delete(id);
+  }
+  for (const id of Array.from(state.permissionsById.keys())) {
+    if (!seenPermissions.has(id)) {
+      state.permissionsById.delete(id);
+      state.decidedPermissionIds.delete(id);
+    }
+  }
+  for (const id of Array.from(state.voiceRepliesById.keys())) {
+    if (!seenVoiceReplies.has(id)) state.voiceRepliesById.delete(id);
+  }
+  if (nextSettings) {
+    if (state.agentSettings) state.agentSettings.update(nextSettings);
+    else state.agentSettings = new AgentSettingsVS(nextSettings);
+  } else {
+    state.agentSettings = null;
   }
 }
 

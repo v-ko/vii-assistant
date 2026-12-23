@@ -14,9 +14,10 @@ import {
   VoiceReplyVS,
 } from "../shared/entities";
 import type { AudioDevices, MusicMode } from "./native";
+import type { PendingDictationSummary } from "./pendingDictationStore";
 
 export { AgentSessionVS, AgentSettingsVS, PermissionRequestVS, VoiceReplyVS };
-export type { MusicMode };
+export type { MusicMode, PendingDictationSummary };
 export type SttMode = "desktop" | "local";
 export interface LightboxImage {
   src: string;
@@ -85,6 +86,7 @@ export class PhoneAppViewState {
   partial = "";
   startingDictation = false;
   listening = false;
+  offlineRecording = false;
   transcribing = false;
   sending = false;
   speaking = false;
@@ -92,6 +94,8 @@ export class PhoneAppViewState {
   activePlaybackSessionId: string | null = null;
   voiceError = "";
   interruptedTail = "";
+  pendingDictations: PendingDictationSummary[] = [];
+  readonly bufferedDraftsBySession: ObservableMap<string, string> = observable.map();
   autoSpeak: boolean;
   voiceSpeed: number;
   sttMode: SttMode;
@@ -137,6 +141,7 @@ export class PhoneAppViewState {
       partial: observable,
       startingDictation: observable,
       listening: observable,
+      offlineRecording: observable,
       transcribing: observable,
       sending: observable,
       speaking: observable,
@@ -144,6 +149,8 @@ export class PhoneAppViewState {
       activePlaybackSessionId: observable,
       voiceError: observable,
       interruptedTail: observable,
+      pendingDictations: observable.ref,
+      bufferedDraftsBySession: observable,
       autoSpeak: observable,
       voiceSpeed: observable,
       sttMode: observable,
@@ -192,6 +199,10 @@ export class PhoneAppViewState {
     return Array.from(this.voiceRepliesById.values())
       .filter((r) => r.session_id === sessionId)
       .sort((a, b) => a.created_at.localeCompare(b.created_at));
+  }
+
+  pendingDictationsForSession(sessionId: string): PendingDictationSummary[] {
+    return this.pendingDictations.filter((item) => item.sessionId === sessionId);
   }
 
   get sessionsByWorkspace(): [string, AgentSessionVS[]][] {

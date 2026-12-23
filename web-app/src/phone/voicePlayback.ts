@@ -347,6 +347,10 @@ export class WebAudioPlayer implements AudioPlayer {
           playSeg(0, 620, 620, 0.04, 0.055);
           playSeg(0.04, 460, 460, 0.052, 0.055);
           break;
+        case "queued_offline":
+          playSeg(0, 523, 523, 0.045, 0.055);
+          playSeg(0.06, 659, 659, 0.06, 0.06);
+          break;
         case "send":
           playSeg(0, 587, 587, 0.045, 0.06);
           playSeg(0.045, 880, 880, 0.075, 0.07);

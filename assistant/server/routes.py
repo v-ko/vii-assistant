@@ -703,13 +703,21 @@ _MIME_EXTENSIONS = {
     "image/png": "png",
     "image/webp": "webp",
     "image/gif": "gif",
+    "audio/webm": "webm",
+    "audio/ogg": "ogg",
+    "audio/mp4": "m4a",
+    "audio/mpeg": "mp3",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
 }
 
 
 def _infer_blob_extension(path: str, mime: str) -> str:
-    if mime in _MIME_EXTENSIONS:
-        return _MIME_EXTENSIONS[mime]
-    guessed = mimetypes.guess_extension(mime) if mime else None
+    base_mime = mime.split(";", 1)[0].strip().lower() if mime else ""
+    if base_mime in _MIME_EXTENSIONS:
+        return _MIME_EXTENSIONS[base_mime]
+    guessed = mimetypes.guess_extension(base_mime) if base_mime else None
     if guessed:
         return guessed.lstrip(".")
     if "." in path:

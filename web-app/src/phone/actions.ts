@@ -6,6 +6,7 @@ import {
   clampVoiceSpeed,
   joinDraftText,
   type LightboxImage,
+  type PendingDictationSummary,
   type PhoneAppViewState,
   type SttMode,
 } from "./viewState";
@@ -98,10 +99,15 @@ class PhoneActions {
     if (sessionId) state.showNewChat = false;
     state.showAttachTray = false;
     state.lightboxImage = null;
-    state.prompt = "";
+    const buffered = sessionId ? (state.bufferedDraftsBySession.get(sessionId) ?? "") : "";
+    if (sessionId && buffered) {
+      state.bufferedDraftsBySession.delete(sessionId);
+    }
+    state.prompt = buffered;
     state.partial = "";
     state.startingDictation = false;
     state.listening = false;
+    state.offlineRecording = false;
     state.transcribing = false;
     state.sending = false;
     state.voiceError = "";
@@ -123,6 +129,7 @@ class PhoneActions {
     state.partial = "";
     state.startingDictation = false;
     state.listening = false;
+    state.offlineRecording = false;
     state.transcribing = false;
     state.sending = false;
     state.speaking = false;
@@ -130,6 +137,8 @@ class PhoneActions {
     state.activePlaybackSessionId = null;
     state.voiceError = "";
     state.interruptedTail = "";
+    state.pendingDictations = [];
+    state.bufferedDraftsBySession.clear();
   }
 
   // --- Voice / composer state ----------------------------------------------
@@ -159,9 +168,36 @@ class PhoneActions {
         state.prompt = joinDraftText(state.prompt, state.partial);
       }
       state.partial = "";
+      state.offlineRecording = false;
     }
     state.listening = listening;
     if (error !== undefined) state.voiceError = error;
+  }
+
+  @action
+  setOfflineRecording(state: PhoneAppViewState, offline: boolean): void {
+    state.offlineRecording = offline;
+    if (offline) {
+      // Discard incomplete live partial; the complete local audio blob will replace it.
+      state.partial = "";
+    }
+  }
+
+  @action
+  setPendingDictations(state: PhoneAppViewState, items: PendingDictationSummary[]): void {
+    state.pendingDictations = items;
+  }
+
+  @action
+  appendDraftForSession(state: PhoneAppViewState, sessionId: string, text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (state.selectedSessionId === sessionId) {
+      state.prompt = joinDraftText(state.prompt, trimmed);
+    } else {
+      const existing = state.bufferedDraftsBySession.get(sessionId) ?? "";
+      state.bufferedDraftsBySession.set(sessionId, joinDraftText(existing, trimmed));
+    }
   }
 
   @action
@@ -243,12 +279,14 @@ class PhoneActions {
     }
     state.partial = "";
     state.listening = false;
+    state.offlineRecording = false;
   }
 
   @action
   clearDraft(state: PhoneAppViewState): void {
     state.startingDictation = false;
     state.listening = false;
+    state.offlineRecording = false;
     state.transcribing = false;
     state.prompt = "";
     state.partial = "";
@@ -259,6 +297,7 @@ class PhoneActions {
   afterSend(state: PhoneAppViewState): void {
     state.startingDictation = false;
     state.listening = false;
+    state.offlineRecording = false;
     state.transcribing = false;
     state.sending = false;
     state.prompt = "";

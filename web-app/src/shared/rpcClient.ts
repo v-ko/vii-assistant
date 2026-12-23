@@ -176,7 +176,7 @@ export class AgentRpcClient {
     sessionId: string,
     text: string,
     attachments?: MediaRef[],
-    options?: { voice?: boolean; interruptedTail?: string },
+    options?: { voice?: boolean; interruptedTail?: string; clientMessageId?: string },
   ): Promise<{ turn_id: string }> {
     const params: Record<string, unknown> = {
       session_id: sessionId,
@@ -190,6 +190,9 @@ export class AgentRpcClient {
     }
     if (options?.interruptedTail && options.interruptedTail.trim()) {
       params.interrupted_tail = options.interruptedTail.trim();
+    }
+    if (options?.clientMessageId && options.clientMessageId.trim()) {
+      params.client_message_id = options.clientMessageId.trim();
     }
     return this.call<{ turn_id: string }>("send_prompt", params);
   }
@@ -298,6 +301,31 @@ export class AgentRpcClient {
     const params: Record<string, unknown> = {};
     if (dictationId) params.dictation_id = dictationId;
     return this.call<{ ok: boolean }>("dictation.cancel", params);
+  }
+
+  transcribeBlob(
+    blobPath: string,
+    dictationClientId?: string,
+  ): Promise<{ text: string; dictation_client_id?: string; duration_ms: number }> {
+    const params: Record<string, unknown> = { blob_path: blobPath };
+    if (dictationClientId) params.dictation_client_id = dictationClientId;
+    return this.call<{ text: string; dictation_client_id?: string; duration_ms: number }>(
+      "dictation.transcribe_blob",
+      params,
+    );
+  }
+
+  recoverDictation(
+    dictationId: string,
+  ): Promise<{ dictation_id: string; found: boolean; text: string; duration_ms: number }> {
+    return this.call<{
+      dictation_id: string;
+      found: boolean;
+      text: string;
+      duration_ms: number;
+    }>("dictation.recover", {
+      dictation_id: dictationId,
+    });
   }
 
   registerPushToken(token: string): Promise<{ ok: boolean }> {

@@ -13,12 +13,15 @@ import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sivkit.storage.blob_store import BlobStore
 from starlette.websockets import WebSocketDisconnect
 
+from assistant.agents.backend import BackendCapabilities, SessionInfo
 from assistant.agents.dictation import PhoneDictationService
 from assistant.agents.service import AgentSessionService
 from assistant.facade import vii
 from assistant.server import routes
+from assistant.services.audio_decode import decode_audio_to_pcm16
 from assistant.services.spectrum_meter import SpectrumMeter
 from assistant.services.transcription_lock import TranscriptionLock
 
@@ -328,3 +331,416 @@ def test_spectrum_meter_drives_bars_from_40ms_phone_frames() -> None:
     # Silence returns flat zero bars.
     silence = np.zeros(1600, dtype="<i2").tobytes()
     assert meter.feed_pcm(silence) == [0.0] * 10
+
+
+def _write_wav_bytes(
+    *, sample_rate: int = 48000, channels: int = 2, duration_s: float = 2.5
+) -> bytes:
+    import io
+
+    n = int(sample_rate * duration_s)
+    t = np.arange(n, dtype=np.float32) / float(sample_rate)
+    mono = (np.sin(2 * np.pi * 440.0 * t) * 6000.0).astype("<i2")
+    if channels == 2:
+        frames = np.column_stack([mono, mono]).astype("<i2").tobytes()
+    else:
+        frames = mono.tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(frames)
+    return buf.getvalue()
+
+
+def test_decode_audio_to_pcm16_handles_stereo_wav_and_webm_opus(tmp_path: Path) -> None:
+    wav_path = tmp_path / "stereo48k.wav"
+    wav_path.write_bytes(
+        _write_wav_bytes(sample_rate=48000, channels=2, duration_s=1.0)
+    )
+
+    pcm = decode_audio_to_pcm16(wav_path)
+    samples = np.frombuffer(pcm, dtype="<i2")
+    assert 15500 <= len(samples) <= 16500
+    assert int(np.max(np.abs(samples))) > 3000
+
+    # Also test WebM/Opus decoding if PyAV is available.
+    try:
+        import av  # type: ignore[import-untyped]
+    except Exception:
+        av = None
+    if av is not None:
+        webm_path = tmp_path / "dictation.webm"
+        with av.open(str(webm_path), mode="w", format="webm") as out:
+            stream = out.add_stream("libopus", rate=48000)
+            stream.layout = "mono"
+            t = np.arange(48000, dtype=np.float32) / 48000.0
+            pcm_in = (np.sin(2 * np.pi * 440.0 * t) * 6000.0).astype(np.int16)
+            for offset in range(0, len(pcm_in), 960):
+                chunk = pcm_in[offset : offset + 960]
+                frame = av.AudioFrame.from_ndarray(
+                    chunk.reshape(1, -1), format="s16", layout="mono"
+                )
+                frame.sample_rate = 48000
+                for packet in stream.encode(frame):
+                    out.mux(packet)
+            for packet in stream.encode(None):
+                out.mux(packet)
+
+        pcm_webm = decode_audio_to_pcm16(webm_path)
+        webm_samples = np.frombuffer(pcm_webm, dtype="<i2")
+        assert 14000 <= len(webm_samples) <= 17500
+        assert int(np.max(np.abs(webm_samples))) > 1500
+
+    empty_path = tmp_path / "empty.webm"
+    empty_path.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty"):
+        decode_audio_to_pcm16(empty_path)
+
+
+def test_transcribe_blob_upload_idempotency_archival_and_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    lock = TranscriptionLock()
+    fake_client = FakeInferenceClient()
+    recordings_dir = tmp_path / "recordings"
+    blobs_dir = tmp_path / "blobs"
+    blob_store = BlobStore(blobs_dir)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        service = AgentSessionService()
+        dictation = PhoneDictationService(
+            fake_client,  # type: ignore[arg-type]
+            lock=lock,
+            blob_store=blob_store,
+            tail_drain_s=0.0,
+            chunk_duration_s=1.0,
+            overlap_duration_s=0.25,
+            recordings_dir=recordings_dir,
+            max_saved_recordings=2,
+        )
+        monkeypatch.setattr(vii, "_agent_sessions", service)
+        monkeypatch.setattr(vii, "_phone_dictation", dictation)
+        monkeypatch.setattr(vii, "_chat_blobs", blob_store)
+        monkeypatch.setattr(routes, "PAGE_TOKEN", "secret")
+        yield
+        dictation.stop()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(routes.router)
+
+    wav_bytes = _write_wav_bytes(sample_rate=16000, channels=1, duration_s=2.5)
+
+    with TestClient(app) as client:
+        # Upload over /ws/blobs (also verify MIME parameter stripping for audio/wav;codecs=pcm).
+        with client.websocket_connect(
+            "/ws/blobs", subprotocols=["vii-token", "secret"]
+        ) as blob_ws:
+            blob_ws.send_json(
+                {
+                    "op": "put",
+                    "id": "u1",
+                    "path": "dictation.wav",
+                    "mime": "audio/wav;codecs=1",
+                    "size": len(wav_bytes),
+                }
+            )
+            blob_ws.send_bytes(wav_bytes)
+            blob_ws.send_json({"op": "end", "id": "u1"})
+            uploaded = blob_ws.receive_json()
+            assert uploaded["op"] == "ok"
+            blob_path = uploaded["path"]
+            assert blob_path.endswith(".wav")
+
+        with client.websocket_connect(
+            "/ws/agent-rpc", subprotocols=["vii-token", "secret"]
+        ) as rpc_ws:
+            # Lock contention returns busy without consuming the blob.
+            assert lock.acquire("desktop") is True
+            rpc_ws.send_json(
+                {
+                    "id": "b1",
+                    "method": "dictation.transcribe_blob",
+                    "params": {"blob_path": blob_path, "dictation_client_id": "cid-1"},
+                }
+            )
+            assert rpc_ws.receive_json()["error"]["code"] == "busy"
+            lock.release("desktop")
+
+            # Transcribe uploaded blob: decodes, archives via WavRecorder, stitches 3 chunks, cleans up blob.
+            rpc_ws.send_json(
+                {
+                    "id": "b2",
+                    "method": "dictation.transcribe_blob",
+                    "params": {"blob_path": blob_path, "dictation_client_id": "cid-1"},
+                }
+            )
+            res = rpc_ws.receive_json()["result"]
+            assert res["text"] == "alpha beta gamma delta epsilon zeta"
+            assert res["dictation_client_id"] == "cid-1"
+            assert 2400 <= res["duration_ms"] <= 2600
+            assert lock.owner is None
+            assert len(fake_client.calls) == 3
+            assert blob_store.get_path(blob_path) is None
+
+            saved_wavs = sorted(recordings_dir.glob("phone_recording_*.wav"))
+            assert len(saved_wavs) == 1
+            with wave.open(str(saved_wavs[0]), "rb") as wf:
+                assert wf.getnchannels() == 1
+                assert wf.getsampwidth() == 2
+                assert wf.getframerate() == 16000
+                assert wf.getnframes() == int(16000 * 2.5)
+
+            # Retry with the same dictation_client_id hits idempotency cache (0 extra inference calls).
+            rpc_ws.send_json(
+                {
+                    "id": "b3",
+                    "method": "dictation.transcribe_blob",
+                    "params": {"blob_path": blob_path, "dictation_client_id": "cid-1"},
+                }
+            )
+            retry_res = rpc_ws.receive_json()["result"]
+            assert retry_res == res
+            assert len(fake_client.calls) == 3
+
+            # Missing blob and unsafe path return clean errors.
+            rpc_ws.send_json(
+                {
+                    "id": "b4",
+                    "method": "dictation.transcribe_blob",
+                    "params": {"blob_path": "missing/audio.webm"},
+                }
+            )
+            assert rpc_ws.receive_json()["error"]["code"] == "not_found"
+
+            rpc_ws.send_json(
+                {
+                    "id": "b5",
+                    "method": "dictation.transcribe_blob",
+                    "params": {"blob_path": "../escape.wav"},
+                }
+            )
+            assert rpc_ws.receive_json()["error"]["code"] == "invalid_params"
+
+
+def test_graceful_blip_recovery_on_rpc_drop_and_audio_detach(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    lock = TranscriptionLock()
+    fake_client = FakeInferenceClient()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        service = AgentSessionService()
+        dictation = PhoneDictationService(
+            fake_client,  # type: ignore[arg-type]
+            lock=lock,
+            tail_drain_s=0.0,
+            chunk_duration_s=1.0,
+            overlap_duration_s=0.25,
+            recordings_dir=tmp_path,
+            max_saved_recordings=5,
+            max_recovered=2,
+        )
+        monkeypatch.setattr(vii, "_agent_sessions", service)
+        monkeypatch.setattr(vii, "_phone_dictation", dictation)
+        monkeypatch.setattr(routes, "PAGE_TOKEN", "secret")
+        yield
+        dictation.stop()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(routes.router)
+
+    with TestClient(app) as client:
+        with client.websocket_connect(
+            "/ws/call-audio", subprotocols=["vii-token", "secret"]
+        ) as audio_ws:
+            # 1. Drop /ws/agent-rpc mid-sentence after streaming 2.5s of audio.
+            with client.websocket_connect(
+                "/ws/agent-rpc", subprotocols=["vii-token", "secret"]
+            ) as rpc_ws:
+                rpc_ws.send_json(
+                    {"id": "r1", "method": "dictation.start", "params": {}}
+                )
+                dropped_id = rpc_ws.receive_json()["result"]["dictation_id"]
+                audio_ws.send_bytes(_pcm_seconds(2.5))
+                # Drain partial pushes so audio has definitely reached desktop before closing RPC.
+                assert rpc_ws.receive_json()["event"] == "dictation.text"
+                assert rpc_ws.receive_json()["event"] == "dictation.text"
+
+            # Lock is released immediately even while background finalization finishes.
+            assert lock.owner is None
+
+            # Reconnect and recover the finalized transcript!
+            with client.websocket_connect(
+                "/ws/agent-rpc", subprotocols=["vii-token", "secret"]
+            ) as rpc_ws:
+                rpc_ws.send_json(
+                    {
+                        "id": "r2",
+                        "method": "dictation.recover",
+                        "params": {"dictation_id": dropped_id},
+                    }
+                )
+                rec = rpc_ws.receive_json()["result"]
+                assert rec["found"] is True
+                assert rec["dictation_id"] == dropped_id
+                assert rec["text"] == "alpha beta gamma delta epsilon zeta"
+                assert rec["duration_ms"] == 2500
+
+                # Unknown ID returns found=False cleanly.
+                rpc_ws.send_json(
+                    {
+                        "id": "r3",
+                        "method": "dictation.recover",
+                        "params": {"dictation_id": "nonexistent"},
+                    }
+                )
+                miss = rpc_ws.receive_json()["result"]
+                assert miss["found"] is False
+
+        # 2. Detaching /ws/call-audio with received audio emits error, frees lock, and caches transcript.
+        fake_client.calls.clear()
+        with client.websocket_connect(
+            "/ws/agent-rpc", subprotocols=["vii-token", "secret"]
+        ) as rpc_ws:
+            with client.websocket_connect(
+                "/ws/call-audio", subprotocols=["vii-token", "secret"]
+            ) as audio_ws:
+                rpc_ws.send_json(
+                    {"id": "a1", "method": "dictation.start", "params": {}}
+                )
+                audio_drop_id = rpc_ws.receive_json()["result"]["dictation_id"]
+                audio_ws.send_bytes(_pcm_seconds(1.2))
+                assert rpc_ws.receive_json()["event"] == "dictation.text"
+
+            err_push = rpc_ws.receive_json()
+            assert err_push["event"] == "dictation.error"
+            assert err_push["params"]["dictation_id"] == audio_drop_id
+            assert err_push["params"]["code"] == "audio_disconnected"
+            assert lock.owner is None
+
+            rpc_ws.send_json(
+                {
+                    "id": "a2",
+                    "method": "dictation.recover",
+                    "params": {"dictation_id": audio_drop_id},
+                }
+            )
+            rec2 = rpc_ws.receive_json()["result"]
+            assert rec2["found"] is True
+            assert rec2["duration_ms"] == 1200
+            assert "alpha beta gamma" in rec2["text"]
+
+
+def test_send_prompt_client_message_id_deduplication() -> None:
+    class StubBackend:
+        name = "stub"
+        capabilities = BackendCapabilities(can_prompt=True)
+
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, str]] = []
+            self.fail_next = False
+
+        async def send_prompt(
+            self, external_id: str, text: str, attachments=None
+        ) -> str:
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("transient backend failure")
+            self.sent.append((external_id, text))
+            return f"turn-{len(self.sent)}"
+
+    async def _run() -> None:
+        service = AgentSessionService()
+        backend = StubBackend()
+        service.set_backend(backend)  # type: ignore[arg-type]
+        service.sessions_listed(
+            [
+                SessionInfo(
+                    external_id="s1",
+                    title="Test",
+                    status="idle",
+                    provider="stub",
+                    working_directory="/tmp",
+                    modified_at="2026-01-01T00:00:00Z",
+                )
+            ]
+        )
+
+        # First call succeeds and caches turn-1.
+        r1 = await service.handle_rpc(
+            {
+                "id": "1",
+                "method": "send_prompt",
+                "params": {
+                    "session_id": "stub:s1",
+                    "text": "hello world",
+                    "client_message_id": "msg-abc",
+                },
+            }
+        )
+        assert r1["result"] == {"turn_id": "turn-1"}
+        assert len(backend.sent) == 1
+
+        # Retry with the same client_message_id returns turn-1 without re-sending!
+        r2 = await service.handle_rpc(
+            {
+                "id": "2",
+                "method": "send_prompt",
+                "params": {
+                    "session_id": "stub:s1",
+                    "text": "hello world",
+                    "client_message_id": "msg-abc",
+                },
+            }
+        )
+        assert r2["result"] == {"turn_id": "turn-1"}
+        assert len(backend.sent) == 1
+
+        # Different client_message_id sends a new prompt.
+        r3 = await service.handle_rpc(
+            {
+                "id": "3",
+                "method": "send_prompt",
+                "params": {
+                    "session_id": "stub:s1",
+                    "text": "second message",
+                    "client_message_id": "msg-def",
+                },
+            }
+        )
+        assert r3["result"] == {"turn_id": "turn-2"}
+        assert len(backend.sent) == 2
+
+        # Failed send must NOT be cached so the client can retry with the same ID.
+        backend.fail_next = True
+        r4 = await service.handle_rpc(
+            {
+                "id": "4",
+                "method": "send_prompt",
+                "params": {
+                    "session_id": "stub:s1",
+                    "text": "retryable",
+                    "client_message_id": "msg-retry",
+                },
+            }
+        )
+        assert r4["error"]["code"] == "internal"
+        r5 = await service.handle_rpc(
+            {
+                "id": "5",
+                "method": "send_prompt",
+                "params": {
+                    "session_id": "stub:s1",
+                    "text": "retryable",
+                    "client_message_id": "msg-retry",
+                },
+            }
+        )
+        assert r5["result"] == {"turn_id": "turn-3"}
+        assert len(backend.sent) == 3
+
+    asyncio.run(_run())

@@ -49,7 +49,8 @@ export type PhoneSessionHandle = {
   reopenAgentSyncChannel: () => void;
   reopenRpcChannel: () => void;
   reopenBlobsChannel: () => void;
-  enableMicrophone: () => Promise<void>;
+  enableMicrophone: () => Promise<MediaStream>;
+  getMicrophoneStream: () => MediaStream | null;
   muteMicrophone: () => void;
   releaseMicrophone: () => void;
 };
@@ -175,9 +176,18 @@ export function startPhone(
       const track = await acquireMicrophone();
       track.enabled = true;
       if (link) {
-        await link.setAudioTrack(track);
+        try {
+          await link.setAudioTrack(track);
+        } catch {
+          // Local recording can proceed offline even if WebRTC peer link is currently down.
+        }
       }
+      if (!micStream) {
+        throw new Error("Microphone stream unavailable");
+      }
+      return micStream;
     },
+    getMicrophoneStream: () => (liveAudioTrack() ? micStream : null),
     muteMicrophone: () => {
       const track = liveAudioTrack();
       if (track) track.enabled = false;

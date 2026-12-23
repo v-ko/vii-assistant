@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from importlib import metadata as importlib_metadata
 import sys
+from importlib import metadata as importlib_metadata
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -188,6 +188,7 @@ def init_app(facade) -> ViiQmlApp:
     facade._phone_dictation = PhoneDictationService(
         facade.inference_client,
         lock=transcription_lock,
+        blob_store=facade.chat_blobs,
         recordings_dir=RECORDINGS_DIR,
         max_saved_recordings=MAX_SAVED_RECORDINGS,
     )

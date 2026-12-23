@@ -102,13 +102,15 @@ export class AgentControlLink {
     );
   }
 
-  close(): void {
+  close(clearStore = true): void {
     this.closed = true;
     this.clearWait();
     this.sync.dispose();
     if (!this.syncStarted) this.transport.close();
     this.unregisterProjection();
     phoneActions.setSynced(this.state, false);
-    runInProjection(() => clearProjectedPhoneStore(this.state));
+    if (clearStore) {
+      runInProjection(() => clearProjectedPhoneStore(this.state));
+    }
   }
 }

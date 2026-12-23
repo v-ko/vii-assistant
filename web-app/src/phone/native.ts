@@ -18,6 +18,7 @@ export type MusicMode = "pause" | "duck" | "off";
 export type AudioCueKind =
   | "record_start"
   | "record_pause"
+  | "queued_offline"
   | "send"
   | "discard"
   | "interrupt"

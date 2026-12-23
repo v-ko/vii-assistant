@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -43,6 +45,8 @@ from assistant.model.agent_control import (
 log = logging.getLogger(__name__)
 
 DEFAULT_PHONE_MAX_TOOL_RESULT_CHARS = 4000
+DEFAULT_CLIENT_PROMPT_TTL_S = 900.0
+DEFAULT_MAX_CLIENT_PROMPTS = 128
 
 
 @dataclass
@@ -143,6 +147,10 @@ class AgentSessionService:
         self._prompt_preprocessor: (
             Callable[[str, str, bool, str | None], str] | None
         ) = None
+        self._sent_client_prompts: OrderedDict[tuple[str, str], tuple[str, float]] = (
+            OrderedDict()
+        )
+        self._inflight_client_prompts: dict[tuple[str, str], asyncio.Future[str]] = {}
         self._sync_agent_settings()
 
     def set_prompt_preprocessor(
@@ -470,32 +478,87 @@ class AgentSessionService:
         attachments: list[dict[str, Any]] | None = None,
         voice: bool = False,
         interrupted_tail: str | None = None,
+        client_message_id: str | None = None,
     ) -> str:
+        dedup_key: tuple[str, str] | None = None
+        if client_message_id:
+            self._prune_client_prompts()
+            dedup_key = (session_id, client_message_id)
+            cached = self._sent_client_prompts.get(dedup_key)
+            if cached is not None:
+                self._sent_client_prompts.move_to_end(dedup_key)
+                log.info(
+                    "Deduplicated send_prompt retry for session=%s client_message_id=%s -> turn=%s",
+                    session_id,
+                    client_message_id,
+                    cached[0],
+                )
+                return cached[0]
+            inflight = self._inflight_client_prompts.get(dedup_key)
+            if inflight is not None:
+                return await asyncio.shield(inflight)
+
         session = self._require_session(session_id)
         backend = self._require_backend_for(session)
         if not session.can_prompt:
             raise PermissionError(f"Session {session_id} does not support prompts")
-        commit_cb: Callable[[], None] | None = None
-        if self._prompt_preprocessor is not None:
-            prepared = self._prompt_preprocessor(
-                session.id, text, voice, interrupted_tail
-            )
-            if isinstance(prepared, tuple):
-                outgoing_text, commit_cb = prepared
-            else:
-                outgoing_text = prepared
-        else:
-            outgoing_text = text
 
-        if attachments:
-            turn_id = await backend.send_prompt(
-                session.external_id, outgoing_text, attachments=attachments
-            )
-        else:
-            turn_id = await backend.send_prompt(session.external_id, outgoing_text)
-        if commit_cb is not None:
-            commit_cb()
-        return turn_id
+        inflight_fut: asyncio.Future[str] | None = None
+        if dedup_key is not None:
+            inflight_fut = asyncio.get_running_loop().create_future()
+            self._inflight_client_prompts[dedup_key] = inflight_fut
+
+        try:
+            commit_cb: Callable[[], None] | None = None
+            if self._prompt_preprocessor is not None:
+                prepared = self._prompt_preprocessor(
+                    session.id, text, voice, interrupted_tail
+                )
+                if isinstance(prepared, tuple):
+                    outgoing_text, commit_cb = prepared
+                else:
+                    outgoing_text = prepared
+            else:
+                outgoing_text = text
+
+            if attachments:
+                turn_id = await backend.send_prompt(
+                    session.external_id, outgoing_text, attachments=attachments
+                )
+            else:
+                turn_id = await backend.send_prompt(session.external_id, outgoing_text)
+            if commit_cb is not None:
+                commit_cb()
+            if dedup_key is not None:
+                self._cache_client_prompt(dedup_key, turn_id)
+            if inflight_fut is not None and not inflight_fut.done():
+                inflight_fut.set_result(turn_id)
+            return turn_id
+        except Exception as exc:  # noqa: BLE001
+            if inflight_fut is not None and not inflight_fut.done():
+                inflight_fut.set_exception(exc)
+                inflight_fut.exception()
+            raise
+        finally:
+            if dedup_key is not None:
+                self._inflight_client_prompts.pop(dedup_key, None)
+
+    def _cache_client_prompt(self, key: tuple[str, str], turn_id: str) -> None:
+        self._prune_client_prompts()
+        self._sent_client_prompts[key] = (turn_id, time.monotonic())
+        self._sent_client_prompts.move_to_end(key)
+        while len(self._sent_client_prompts) > DEFAULT_MAX_CLIENT_PROMPTS:
+            self._sent_client_prompts.popitem(last=False)
+
+    def _prune_client_prompts(self) -> None:
+        cutoff = time.monotonic() - DEFAULT_CLIENT_PROMPT_TTL_S
+        stale = [
+            key
+            for key, (_turn_id, ts) in self._sent_client_prompts.items()
+            if ts < cutoff
+        ]
+        for key in stale:
+            self._sent_client_prompts.pop(key, None)
 
     async def cancel_turn(self, session_id: str) -> None:
         session = self._require_session(session_id)
@@ -597,12 +660,14 @@ class AgentSessionService:
             if not isinstance(raw_voice, bool):
                 raise ValueError("voice must be a boolean")
             interrupted_tail = _optional_str(params, "interrupted_tail")
+            client_message_id = _optional_str(params, "client_message_id")
             turn_id = await self.send_prompt(
                 session_id,
                 text,
                 attachments=attachments,
                 voice=raw_voice,
                 interrupted_tail=interrupted_tail,
+                client_message_id=client_message_id,
             )
             return {"turn_id": turn_id}
 

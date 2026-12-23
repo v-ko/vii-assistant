@@ -89,6 +89,33 @@
         display: inline-block; width: 8px; height: 8px; border-radius: 50%;
         background: var(--red); margin-right: 6px;
       }
+      .recording-dot.offline {
+        background: var(--amber);
+      }
+      .pending-voice-list {
+        display: flex; flex-direction: column; gap: 6px;
+      }
+      .pending-voice-pill {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        padding: 7px 10px; border-radius: 12px;
+        background: #221d14; border: 1px solid var(--amber);
+        font-size: 12.5px; color: var(--text);
+      }
+      .pending-voice-pill.error {
+        background: #261619; border-color: var(--red);
+      }
+      .pending-voice-meta {
+        display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1;
+      }
+      .pending-voice-text {
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .pending-voice-actions {
+        display: flex; align-items: center; gap: 6px; flex-shrink: 0;
+      }
+      .pending-voice-actions button.chip {
+        padding: 4px 9px; font-size: 12px;
+      }
       input[type="text"], textarea {
         width: 100%; background: var(--bg); color: var(--text);
         border: 1px solid var(--border); border-radius: 10px;

@@ -33,6 +33,7 @@ import {
   AgentRpcClient,
   type CreateSessionOptions,
   dataChannelRpcTransport,
+  RpcError,
 } from "../shared/rpcClient";
 import { SessionChatLink } from "../shared/SessionChatLink";
 import { SessionRoster } from "../shared/SessionRoster";
@@ -40,6 +41,13 @@ import type { MediaRef } from "../shared/trajectory";
 import { phoneActions } from "./actions";
 import { AgentControlLink } from "./agentLink";
 import { prepareImageForUpload, readClipboardImage } from "./images";
+import { LocalDictationRecorder, type RecordedAudioClip } from "./localRecorder";
+import {
+  createPendingDictationStorage,
+  generateClientId,
+  isTransportError,
+  PendingDictationQueue,
+} from "./pendingDictationStore";
 import {
   acquireDictationFocus,
   adjustMediaVolume,
@@ -658,6 +666,7 @@ const SessionDetail = observer(function SessionDetail({
   fileStore,
   sessionHandle,
   playback,
+  pendingQueue,
   onSend,
   onCancel,
   onDecide,
@@ -669,10 +678,11 @@ const SessionDetail = observer(function SessionDetail({
   fileStore: FileStoreAdapter | null;
   sessionHandle: PhoneSessionHandle | null;
   playback: VoicePlaybackController;
+  pendingQueue: PendingDictationQueue;
   onSend: (
     text: string,
     attachments?: MediaRef[],
-    options?: { voice?: boolean; interruptedTail?: string },
+    options?: { voice?: boolean; interruptedTail?: string; clientMessageId?: string },
   ) => Promise<void>;
   onCancel: () => void;
   onDecide: (permissionId: string, decision: "approve" | "deny", note: string) => void;
@@ -741,6 +751,18 @@ const SessionDetail = observer(function SessionDetail({
     }
   }, [composerText, state.listening]);
   const dictationIdRef = useRef<string | null>(null);
+  // Parallel local MediaRecorder tapping the active mic MediaStream for zero-loss drops.
+  const localRecorderRef = useRef<LocalDictationRecorder | null>(null);
+  if (localRecorderRef.current === null) {
+    localRecorderRef.current = new LocalDictationRecorder({
+      onError: (err) => phoneActions.appendLog(state, `local recorder error: ${err}`),
+    });
+  }
+  const localRecorder = localRecorderRef.current;
+  // True once the user speaks after a drop (or starts offline), skipping desktop recover cache.
+  const recordedPastDropRef = useRef(false);
+  // Stable client idempotency key for the active draft's send_prompt retries.
+  const pendingClientMsgIdRef = useRef<string | null>(null);
   // Monotonic token invalidating stale async Speak/Pause/Send continuations.
   const speakAttemptRef = useRef(0);
   const rpcClientRef = useRef<AgentRpcClient | null>(rpcClient);
@@ -748,6 +770,8 @@ const SessionDetail = observer(function SessionDetail({
   const sessionHandleRef = useRef<PhoneSessionHandle | null>(sessionHandle);
   sessionHandleRef.current = sessionHandle;
   const prevStatusRef = useRef(session.status);
+
+  const sessionPendingClips = state.pendingDictationsForSession(session.id);
 
   const voiceActive =
     state.autoSpeak || state.startingDictation || state.listening || state.transcribing;
@@ -769,6 +793,9 @@ const SessionDetail = observer(function SessionDetail({
   useEffect(() => {
     return () => {
       speakAttemptRef.current++;
+      recordedPastDropRef.current = false;
+      pendingClientMsgIdRef.current = null;
+      localRecorder.abort();
       const pendingDictation = dictationIdRef.current;
       dictationIdRef.current = null;
       if (pendingDictation) {
@@ -787,7 +814,7 @@ const SessionDetail = observer(function SessionDetail({
       setPendingAttachments([]);
       setAttachError("");
     };
-  }, [native, session.id]);
+  }, [native, session.id, localRecorder]);
 
   // Listen for incremental Parakeet chunk updates and errors pushed over /ws/agent-rpc.
   useEffect(() => {
@@ -796,10 +823,23 @@ const SessionDetail = observer(function SessionDetail({
       const id = typeof params.dictation_id === "string" ? params.dictation_id : "";
       if (!id || id !== dictationIdRef.current) return;
       if (event === "dictation.text") {
-        phoneActions.setPartial(state, typeof params.text === "string" ? params.text : "");
+        if (!state.offlineRecording) {
+          phoneActions.setPartial(state, typeof params.text === "string" ? params.text : "");
+        }
       } else if (event === "dictation.error") {
+        const code = typeof params.code === "string" ? params.code : "";
+        if (code === "audio_disconnected" && state.listening && localRecorder.isRecording) {
+          // Keep recording locally when the WebRTC audio channel drops mid-sentence.
+          dictationIdRef.current = null;
+          recordedPastDropRef.current = true;
+          phoneActions.setOfflineRecording(state, true);
+          playback.playCue("connection_lost");
+          return;
+        }
         speakAttemptRef.current++;
         dictationIdRef.current = null;
+        recordedPastDropRef.current = false;
+        localRecorder.abort();
         sessionHandleRef.current?.releaseMicrophone();
         if (native) releaseDictationFocus()?.catch(() => {});
         phoneActions.setStartingDictation(state, false);
@@ -812,17 +852,33 @@ const SessionDetail = observer(function SessionDetail({
         playback.playCue("error");
       }
     });
-  }, [rpcClient, state, native, playback]);
+  }, [rpcClient, state, native, playback, localRecorder]);
 
-  // If the RPC channel drops mid-dictation, mute the mic and reset listening state cleanly.
+  // If the RPC channel drops mid-dictation, stay recording locally in offline mode instead of
+  // aborting the mic and losing audio. Only tear down when no local capture is running.
   useEffect(() => {
-    if (!useDesktopStt) return;
-    if (
-      !state.rpcReady &&
-      (state.startingDictation || state.listening || state.transcribing || dictationIdRef.current)
-    ) {
+    if (!useDesktopStt || state.rpcReady) return;
+    if (state.transcribing) {
+      // Let finishDictation's rejection flow into handlePauseListening / handleSend so the
+      // already-captured local clip is queued with desktopDictationId for fast recovery.
+      return;
+    }
+    if (state.listening && localRecorder.isRecording) {
+      dictationIdRef.current = null;
+      recordedPastDropRef.current = true;
+      if (!state.offlineRecording) {
+        phoneActions.setOfflineRecording(state, true);
+        if (!state.workingFeedbackEnabled) {
+          playback.playCue("connection_lost");
+        }
+      }
+      return;
+    }
+    if (state.startingDictation || state.listening || dictationIdRef.current) {
       speakAttemptRef.current++;
       dictationIdRef.current = null;
+      recordedPastDropRef.current = false;
+      localRecorder.abort();
       sessionHandleRef.current?.releaseMicrophone();
       if (native) releaseDictationFocus()?.catch(() => {});
       phoneActions.setStartingDictation(state, false);
@@ -835,10 +891,13 @@ const SessionDetail = observer(function SessionDetail({
     state.rpcReady,
     state.startingDictation,
     state.listening,
+    state.offlineRecording,
     state.transcribing,
+    state.workingFeedbackEnabled,
     state,
     native,
     playback,
+    localRecorder,
   ]);
 
   // Native on-device STT event listeners routed into sivkit actions.
@@ -921,29 +980,71 @@ const SessionDetail = observer(function SessionDetail({
     if (state.startingDictation || state.listening || state.transcribing || state.sending) return;
     const rpc = rpcClientRef.current;
     const handle = sessionHandleRef.current;
-    if (!rpc || !handle) {
+    if (!handle) {
+      phoneActions.setVoiceError(state, "Microphone session unavailable");
+      playback.playCue("error");
+      return;
+    }
+    const online = Boolean(rpc && state.rpcReady);
+    if (!online && !localRecorder.isSupported) {
       phoneActions.setVoiceError(state, "Not connected to desktop");
       playback.playCue("error");
       return;
     }
     const attempt = ++speakAttemptRef.current;
+    recordedPastDropRef.current = false;
     phoneActions.setStartingDictation(state, true);
     if (native) acquireDictationFocus(state.musicMode)?.catch(() => {});
     playback.playCue("record_start");
     try {
-      await handle.enableMicrophone();
+      const stream = await handle.enableMicrophone();
       if (speakAttemptRef.current !== attempt) return;
       // Refresh Android foreground service so newly granted RECORD_AUDIO adds MICROPHONE type.
       if (native) setInSession(true, session.title || "Agent session", true)?.catch(() => {});
-      const { dictation_id } = await rpc.startDictation();
-      if (speakAttemptRef.current !== attempt) {
-        rpc.cancelDictation(dictation_id).catch(() => {});
-        return;
+      const localStarted = localRecorder.start(stream);
+
+      const liveRpc = rpcClientRef.current;
+      if (liveRpc && state.rpcReady) {
+        try {
+          const { dictation_id } = await liveRpc.startDictation();
+          if (speakAttemptRef.current !== attempt) {
+            localRecorder.abort();
+            liveRpc.cancelDictation(dictation_id).catch(() => {});
+            return;
+          }
+          dictationIdRef.current = dictation_id;
+          phoneActions.setOfflineRecording(state, false);
+          phoneActions.setSttState(state, true, "");
+          return;
+        } catch (err: any) {
+          if (speakAttemptRef.current !== attempt) return;
+          const canFallbackOffline =
+            localStarted &&
+            localRecorder.isRecording &&
+            (isTransportError(err) || (err instanceof RpcError && err.code === "audio_unavailable"));
+          if (canFallbackOffline) {
+            dictationIdRef.current = null;
+            recordedPastDropRef.current = true;
+            phoneActions.setOfflineRecording(state, true);
+            phoneActions.setSttState(state, true, "");
+            playback.playCue("connection_lost");
+            return;
+          }
+          throw err;
+        }
       }
-      dictationIdRef.current = dictation_id;
-      phoneActions.setSttState(state, true, "");
+
+      if (localStarted && localRecorder.isRecording) {
+        dictationIdRef.current = null;
+        recordedPastDropRef.current = true;
+        phoneActions.setOfflineRecording(state, true);
+        phoneActions.setSttState(state, true, "");
+      } else {
+        throw new Error("Not connected to desktop");
+      }
     } catch (err: any) {
       if (speakAttemptRef.current === attempt) {
+        localRecorder.abort();
         handle.releaseMicrophone();
         if (native) releaseDictationFocus()?.catch(() => {});
         phoneActions.setSttState(state, false, String(err?.message || err));
@@ -956,37 +1057,104 @@ const SessionDetail = observer(function SessionDetail({
     }
   };
 
+  const enqueueClip = async (
+    clip: RecordedAudioClip,
+    mode: "send" | "draft",
+    opts: {
+      sessionId: string;
+      prefixText: string;
+      voice: boolean;
+      interruptedTail: string;
+      desktopDictationId?: string;
+      recordedPastDrop: boolean;
+    },
+  ) => {
+    await pendingQueue.enqueue({
+      sessionId: opts.sessionId,
+      mode,
+      blob: clip.blob,
+      mimeType: clip.mimeType,
+      fileName: clip.fileName,
+      durationMs: clip.durationMs,
+      voice: opts.voice,
+      interruptedTail: opts.interruptedTail,
+      prefixText: opts.prefixText,
+      desktopDictationId: opts.desktopDictationId,
+      recordedPastDrop: opts.recordedPastDrop,
+    });
+  };
+
   const handlePauseListening = async () => {
-    playback.playCue("record_pause");
     if (!useDesktopStt) {
+      playback.playCue("record_pause");
       cancelListening()?.catch(() => {});
       if (native) releaseDictationFocus()?.catch(() => {});
       phoneActions.pauseListening(state);
       return;
     }
     const attempt = ++speakAttemptRef.current;
-    sessionHandleRef.current?.muteMicrophone();
-    phoneActions.setStartingDictation(state, false);
+    const wasOffline = state.offlineRecording;
+    const recordedPastDrop = recordedPastDropRef.current || wasOffline;
     const dictId = dictationIdRef.current;
     const rpc = rpcClientRef.current;
-    if (!dictId || !rpc) {
+
+    sessionHandleRef.current?.muteMicrophone();
+    phoneActions.setStartingDictation(state, false);
+    const localClip = await localRecorder.stop();
+    if (speakAttemptRef.current !== attempt) return;
+
+    if (wasOffline || !dictId || !rpc || !state.rpcReady) {
+      dictationIdRef.current = null;
+      recordedPastDropRef.current = false;
       sessionHandleRef.current?.releaseMicrophone();
       if (native) releaseDictationFocus()?.catch(() => {});
-      phoneActions.pauseListening(state);
+      phoneActions.setPartial(state, "");
+      phoneActions.setSttState(state, false, "");
+      if (localClip) {
+        playback.playCue("queued_offline");
+        await enqueueClip(localClip, "draft", {
+          sessionId: session.id,
+          prefixText: "",
+          voice: state.autoSpeak,
+          interruptedTail: "",
+          desktopDictationId: dictId ?? undefined,
+          recordedPastDrop: true,
+        });
+      } else {
+        playback.playCue("record_pause");
+      }
       return;
     }
+
+    playback.playCue("record_pause");
     phoneActions.setTranscribing(state, true);
     try {
       const { text } = await rpc.finishDictation(dictId);
       if (speakAttemptRef.current !== attempt || dictationIdRef.current !== dictId) return;
       dictationIdRef.current = null;
+      recordedPastDropRef.current = false;
       phoneActions.appendSttResult(state, text);
       phoneActions.setSttState(state, false);
     } catch (err: any) {
       if (speakAttemptRef.current !== attempt || dictationIdRef.current !== dictId) return;
       dictationIdRef.current = null;
-      phoneActions.setSttState(state, false, String(err?.message || err));
-      playback.playCue("error");
+      recordedPastDropRef.current = false;
+      if (isTransportError(err) && localClip) {
+        phoneActions.setPartial(state, "");
+        phoneActions.setSttState(state, false, "");
+        playback.playCue("queued_offline");
+        await enqueueClip(localClip, "draft", {
+          sessionId: session.id,
+          prefixText: "",
+          voice: state.autoSpeak,
+          interruptedTail: "",
+          desktopDictationId: dictId,
+          recordedPastDrop,
+        });
+      } else {
+        phoneActions.setSttState(state, false, String(err?.message || err));
+        playback.playCue("error");
+      }
     } finally {
       if (speakAttemptRef.current === attempt) {
         sessionHandleRef.current?.releaseMicrophone();
@@ -1005,7 +1173,10 @@ const SessionDetail = observer(function SessionDetail({
         pendingAttachmentsRef.current.length > 0,
     );
     speakAttemptRef.current++;
+    recordedPastDropRef.current = false;
+    pendingClientMsgIdRef.current = null;
     if (useDesktopStt) {
+      localRecorder.abort();
       sessionHandleRef.current?.releaseMicrophone();
       const dictId = dictationIdRef.current;
       dictationIdRef.current = null;
@@ -1023,6 +1194,9 @@ const SessionDetail = observer(function SessionDetail({
     setAttachError("");
     phoneActions.clearDraft(state);
     if (hadAnything) {
+      playback.playCue("discard");
+    } else if (sessionPendingClips.length > 0) {
+      void pendingQueue.discardLatestForSession(session.id);
       playback.playCue("discard");
     }
   };
@@ -1116,16 +1290,50 @@ const SessionDetail = observer(function SessionDetail({
     const targetSessionId = session.id;
     let textToSend = draftText;
 
-    if (useDesktopStt && state.listening && dictationIdRef.current && rpcClientRef.current) {
+    if (useDesktopStt && state.listening) {
       const attempt = ++speakAttemptRef.current;
+      const wasOffline = state.offlineRecording;
+      const recordedPastDrop = recordedPastDropRef.current || wasOffline;
+      const dictId = dictationIdRef.current;
+      const rpc = rpcClientRef.current;
+      const prefixText = state.prompt.trim();
+      const interruptedTail = state.interruptedTail;
+      const voice = state.autoSpeak;
+
       sessionHandleRef.current?.muteMicrophone();
       phoneActions.setStartingDictation(state, false);
-      const dictId = dictationIdRef.current;
+      const localClip = await localRecorder.stop();
+      if (speakAttemptRef.current !== attempt) return;
+
+      if (wasOffline || !dictId || !rpc || !state.rpcReady) {
+        dictationIdRef.current = null;
+        recordedPastDropRef.current = false;
+        sessionHandleRef.current?.releaseMicrophone();
+        if (native) releaseDictationFocus()?.catch(() => {});
+        if (localClip) {
+          phoneActions.afterSend(state);
+          playback.playCue("queued_offline");
+          await enqueueClip(localClip, "send", {
+            sessionId: targetSessionId,
+            prefixText,
+            voice,
+            interruptedTail,
+            desktopDictationId: dictId ?? undefined,
+            recordedPastDrop: true,
+          });
+        } else {
+          phoneActions.setSttState(state, false, "");
+          playback.playCue("interrupt");
+        }
+        return;
+      }
+
       phoneActions.setTranscribing(state, true);
       try {
-        const { text } = await rpcClientRef.current.finishDictation(dictId);
+        const { text } = await rpc.finishDictation(dictId);
         if (speakAttemptRef.current !== attempt || dictationIdRef.current !== dictId) return;
         dictationIdRef.current = null;
+        recordedPastDropRef.current = false;
         // Commit transcribed text into the draft first so a failed send never loses it.
         phoneActions.appendSttResult(state, text);
         phoneActions.setSttState(state, false);
@@ -1133,6 +1341,20 @@ const SessionDetail = observer(function SessionDetail({
       } catch (err: any) {
         if (speakAttemptRef.current !== attempt || dictationIdRef.current !== dictId) return;
         dictationIdRef.current = null;
+        recordedPastDropRef.current = false;
+        if (isTransportError(err) && localClip) {
+          phoneActions.afterSend(state);
+          playback.playCue("queued_offline");
+          await enqueueClip(localClip, "send", {
+            sessionId: targetSessionId,
+            prefixText,
+            voice,
+            interruptedTail,
+            desktopDictationId: dictId,
+            recordedPastDrop,
+          });
+          return;
+        }
         phoneActions.setSttState(state, false, String(err?.message || err));
         playback.playCue("error");
         return;
@@ -1162,13 +1384,39 @@ const SessionDetail = observer(function SessionDetail({
 
     const toSendAttachments = readyAttachments.length > 0 ? readyAttachments : undefined;
     const interruptedTail = state.interruptedTail || undefined;
+    const clientMessageId = pendingClientMsgIdRef.current ?? generateClientId();
+    pendingClientMsgIdRef.current = clientMessageId;
+
+    // If connection dropped right before send_prompt for a text/voice prompt, queue for auto-send.
+    if ((!canOperate || !rpcClientRef.current) && !toSendAttachments && textToSend) {
+      pendingClientMsgIdRef.current = null;
+      phoneActions.afterSend(state);
+      playback.playCue("queued_offline");
+      await pendingQueue.enqueue({
+        id: clientMessageId,
+        sessionId: targetSessionId,
+        mode: "send",
+        blob: null,
+        mimeType: "",
+        fileName: "",
+        durationMs: 0,
+        voice: state.autoSpeak,
+        interruptedTail: interruptedTail ?? "",
+        prefixText: "",
+        transcribedText: textToSend,
+      });
+      return;
+    }
+
     phoneActions.setSending(state, true);
     playback.playCue("send");
     try {
       await onSend(textToSend, toSendAttachments, {
         voice: state.autoSpeak,
         interruptedTail,
+        clientMessageId,
       });
+      pendingClientMsgIdRef.current = null;
       if (state.selectedSessionId === targetSessionId) {
         for (const att of pendingAttachmentsRef.current) {
           URL.revokeObjectURL(att.previewUrl);
@@ -1177,9 +1425,31 @@ const SessionDetail = observer(function SessionDetail({
         setAttachError("");
         phoneActions.afterSend(state);
       }
-    } catch {
-      // Error is surfaced via state.rpcError; keep draft intact so the user can retry.
-      playback.playCue("error");
+    } catch (err: any) {
+      if (isTransportError(err) && !toSendAttachments && textToSend) {
+        pendingClientMsgIdRef.current = null;
+        phoneActions.setRpcError(state, "");
+        if (state.selectedSessionId === targetSessionId) {
+          phoneActions.afterSend(state);
+        }
+        playback.playCue("queued_offline");
+        await pendingQueue.enqueue({
+          id: clientMessageId,
+          sessionId: targetSessionId,
+          mode: "send",
+          blob: null,
+          mimeType: "",
+          fileName: "",
+          durationMs: 0,
+          voice: state.autoSpeak,
+          interruptedTail: interruptedTail ?? "",
+          prefixText: "",
+          transcribedText: textToSend,
+        });
+      } else {
+        // Error is surfaced via state.rpcError; keep draft intact so the user can retry.
+        playback.playCue("error");
+      }
     } finally {
       phoneActions.setSending(state, false);
     }
@@ -1197,8 +1467,10 @@ const SessionDetail = observer(function SessionDetail({
   };
 
   // Fresh action/state refs for eyes-free hardware volume-key dispatch.
+  const canStartLocalOffline = Boolean(useDesktopStt && localRecorder.isSupported);
   const volumeHandlersRef = useRef({
     canOperate,
+    canStartLocalOffline,
     canPrompt: session.can_prompt,
     isListening: state.listening,
     isBusy: state.startingDictation || state.transcribing || state.sending,
@@ -1208,7 +1480,8 @@ const SessionDetail = observer(function SessionDetail({
         state.listening ||
         state.transcribing ||
         draftText ||
-        readyAttachments.length > 0,
+        readyAttachments.length > 0 ||
+        sessionPendingClips.length > 0,
     ),
     handleSpeak,
     handlePauseListening,
@@ -1217,6 +1490,7 @@ const SessionDetail = observer(function SessionDetail({
   });
   volumeHandlersRef.current = {
     canOperate,
+    canStartLocalOffline,
     canPrompt: session.can_prompt,
     isListening: state.listening,
     isBusy: state.startingDictation || state.transcribing || state.sending,
@@ -1226,7 +1500,8 @@ const SessionDetail = observer(function SessionDetail({
         state.listening ||
         state.transcribing ||
         draftText ||
-        readyAttachments.length > 0,
+        readyAttachments.length > 0 ||
+        sessionPendingClips.length > 0,
     ),
     handleSpeak,
     handlePauseListening,
@@ -1250,7 +1525,7 @@ const SessionDetail = observer(function SessionDetail({
       actions: {
         onStartRecording: () => {
           const cur = volumeHandlersRef.current;
-          if (!cur.canOperate || !cur.canPrompt) {
+          if (!cur.canPrompt || (!cur.canOperate && !cur.canStartLocalOffline)) {
             playback.playCue("error");
             return;
           }
@@ -1261,7 +1536,7 @@ const SessionDetail = observer(function SessionDetail({
         },
         onSend: () => {
           const cur = volumeHandlersRef.current;
-          if (!cur.canOperate || !cur.canPrompt) {
+          if (!cur.canPrompt || (!cur.canOperate && !cur.isListening && !cur.hasDraft)) {
             playback.playCue("error");
             return;
           }
@@ -1276,7 +1551,7 @@ const SessionDetail = observer(function SessionDetail({
         },
         onBargeIn: () => {
           const cur = volumeHandlersRef.current;
-          if (!cur.canOperate || !cur.canPrompt) {
+          if (!cur.canPrompt || (!cur.canOperate && !cur.canStartLocalOffline)) {
             playback.interrupt({ report: true });
             playback.playCue("interrupt");
             return;
@@ -1365,15 +1640,24 @@ const SessionDetail = observer(function SessionDetail({
       pendingAttachments.length > 0,
   );
   const canSendNow = Boolean(
-    canOperate &&
-      session.can_prompt &&
+    session.can_prompt &&
       !state.startingDictation &&
       !state.transcribing &&
       !state.sending &&
       !uploadingAttachments &&
-      (draftText || readyAttachments.length > 0 || (useDesktopStt && state.listening)),
+      ((canOperate &&
+        (draftText || readyAttachments.length > 0 || (useDesktopStt && state.listening))) ||
+        (!canOperate &&
+          ((useDesktopStt && state.listening) || (draftText && readyAttachments.length === 0)))),
   );
   const canAttach = Boolean(canOperate && session.can_prompt && fileStore);
+  const canStartSpeak = Boolean(
+    session.can_prompt &&
+      !state.startingDictation &&
+      !state.transcribing &&
+      !state.sending &&
+      (canOperate || canStartLocalOffline),
+  );
 
   return (
     <div className="session-screen">
@@ -1487,8 +1771,12 @@ const SessionDetail = observer(function SessionDetail({
             ) : (
               state.listening && (
                 <span className="muted">
-                  <span className="recording-dot" />
-                  {useDesktopStt ? "Listening (Parakeet)…" : "Listening…"}
+                  <span className={`recording-dot ${state.offlineRecording ? "offline" : ""}`} />
+                  {state.offlineRecording
+                    ? "Recording offline — will sync on reconnect"
+                    : useDesktopStt
+                      ? "Listening (Parakeet)…"
+                      : "Listening…"}
                 </span>
               )
             )}
@@ -1578,6 +1866,55 @@ const SessionDetail = observer(function SessionDetail({
           </div>
         )}
 
+        {sessionPendingClips.length > 0 && (
+          <div className="pending-voice-list">
+            {sessionPendingClips.map((clip) => {
+              const sec = clip.durationMs > 0 ? Math.max(1, Math.round(clip.durationMs / 1000)) : 0;
+              const kindLabel = clip.mode === "draft" ? "draft" : "send";
+              const statusText = clip.syncing
+                ? `Syncing voice ${kindLabel}${sec ? ` (${sec}s)` : ""}…`
+                : clip.lastError
+                  ? `Sync failed: ${clip.lastError}`
+                  : canOperate
+                    ? `Queued voice ${kindLabel}${sec ? ` (${sec}s)` : ""} — syncing…`
+                    : `Pending voice clip${sec ? ` (${sec}s)` : ""} — waiting for connection`;
+              return (
+                <div
+                  key={clip.id}
+                  className={`pending-voice-pill ${clip.lastError ? "error" : ""}`}
+                >
+                  <div className="pending-voice-meta">
+                    <span className={`dot ${clip.lastError ? "error" : "connecting"}`} />
+                    <span className="pending-voice-text" title={statusText}>
+                      {statusText}
+                    </span>
+                  </div>
+                  <div className="pending-voice-actions">
+                    <button
+                      type="button"
+                      className="chip"
+                      disabled={clip.syncing || !canOperate}
+                      onClick={() => void pendingQueue.retry(clip.id)}
+                    >
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      className="chip"
+                      onClick={() => {
+                        void pendingQueue.discard(clip.id);
+                        playback.playCue("discard");
+                      }}
+                    >
+                      Discard
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
         {/* Unified pill composer */}
         <div className={`composer-pill ${state.listening ? "listening" : ""}`}>
           <button
@@ -1614,6 +1951,7 @@ const SessionDetail = observer(function SessionDetail({
             }}
             onChange={(e) => {
               if (state.listening) return;
+              pendingClientMsgIdRef.current = null;
               phoneActions.setPrompt(state, e.target.value);
             }}
           />
@@ -1669,17 +2007,17 @@ const SessionDetail = observer(function SessionDetail({
               <button
                 type="button"
                 className="voice-pill approve"
-                disabled={
-                  !canOperate ||
-                  !session.can_prompt ||
-                  state.startingDictation ||
-                  state.transcribing ||
-                  state.sending
-                }
+                disabled={!canStartSpeak}
                 onClick={() => void handleSpeak()}
               >
                 <MicIcon />
-                <span>{state.startingDictation ? "Starting…" : "Speak"}</span>
+                <span>
+                  {state.startingDictation
+                    ? "Starting…"
+                    : !canOperate && canStartLocalOffline
+                      ? "Speak offline"
+                      : "Speak"}
+                </span>
               </button>
             )}
             {(isRunning || state.speaking) && (
@@ -1773,6 +2111,47 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
     });
   }
   const playback = playbackRef.current;
+
+  // App-level persistent IndexedDB outbox for offline voice clips (survives reloads & session switches).
+  const pendingQueueRef = useRef<PendingDictationQueue | null>(null);
+  if (pendingQueueRef.current === null) {
+    pendingQueueRef.current = new PendingDictationQueue(createPendingDictationStorage(), {
+      getDeps: () => ({
+        ready: state.synced && state.rpcReady,
+        rpc: rpcRef.current,
+        fileStore: fileStoreRef.current,
+      }),
+      onCommitDraft: (sessionId, text) => {
+        phoneActions.appendDraftForSession(state, sessionId, text);
+      },
+      onSent: () => {
+        playbackRef.current?.playCue("send");
+      },
+      onQueueChanged: (items) => {
+        phoneActions.setPendingDictations(state, items);
+      },
+      onLog: (line) => {
+        phoneActions.appendLog(state, line);
+      },
+    });
+  }
+  const pendingQueue = pendingQueueRef.current;
+
+  useEffect(() => {
+    void pendingQueue.init().then(() => {
+      if (state.synced && state.rpcReady) {
+        void pendingQueue.drain();
+      }
+    });
+    return () => {
+      pendingQueue.dispose();
+    };
+  }, [pendingQueue, state]);
+
+  useEffect(() => {
+    if (!state.synced || !state.rpcReady) return;
+    void pendingQueue.retry();
+  }, [pendingQueue, state.synced, state.rpcReady, fileStore]);
 
   useEffect(() => {
     playback.setPlaybackRate(state.voiceSpeed);
@@ -1934,7 +2313,9 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
         if (disposed) return;
         if (channel.label === AGENT_SYNC_CHANNEL) {
           clearChannelRetry(AGENT_SYNC_CHANNEL);
-          controlRef.current?.close();
+          // Preserve cached roster during reconnect so SessionDetail stays mounted while
+          // recording offline across a Wi-Fi -> cellular handoff.
+          controlRef.current?.close(false);
           const control = new AgentControlLink(channel, state, log, () => {
             if (disposed || controlRef.current !== control) return;
             scheduleChannelRetry(AGENT_SYNC_CHANNEL, () =>
@@ -2147,7 +2528,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
     sessionId: string,
     text: string,
     attachments?: MediaRef[],
-    options?: { voice?: boolean; interruptedTail?: string },
+    options?: { voice?: boolean; interruptedTail?: string; clientMessageId?: string },
   ): Promise<void> => {
     phoneActions.setRpcError(state, "");
     const rpc = rpcRef.current;
@@ -2285,6 +2666,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
             forgetPairing();
             setPairingOffer("");
             setConnectSeq(0);
+            void pendingQueue.clearAll();
             phoneActions.resetForForget(state);
           }}
         />
@@ -2297,6 +2679,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
           fileStore={fileStore}
           sessionHandle={sessionHandle}
           playback={playback}
+          pendingQueue={pendingQueue}
           onSend={(text, attachments, options) =>
             handleSendPrompt(selectedSession.id, text, attachments, options)
           }
@@ -2313,6 +2696,11 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
               {state.pendingPermissions.length > 0 && (
                 <span className="pill inputNeeded">
                   {state.pendingPermissions.length} pending
+                </span>
+              )}
+              {state.pendingDictations.length > 0 && (
+                <span className="pill inputNeeded">
+                  {state.pendingDictations.length} voice queued
                 </span>
               )}
             </div>
