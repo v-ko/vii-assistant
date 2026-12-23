@@ -2,6 +2,9 @@
 // incremental chunk streaming, word-level interruption tracking, subtle reply chimes,
 // and clean session switching.
 import type { VoiceAudioChunk, VoiceWordTiming } from "../shared/entities";
+import type { AudioCueKind } from "./native";
+
+export type { AudioCueKind };
 
 export interface VoiceReplyLike {
   id: string;
@@ -36,6 +39,7 @@ export interface AudioPlayer {
   stop(): number;
   currentPositionMs(): number;
   playClick(kind: "reply" | "other"): void;
+  playCue?(kind: AudioCueKind, haptic?: boolean, sound?: boolean): void;
   unlock(): void;
   dispose(): void;
 }
@@ -119,6 +123,7 @@ function applyPreservesPitch(audio: HTMLAudioElement): void {
  * `currentTime` stays aligned with source-audio word timings.
  */
 export class WebAudioPlayer implements AudioPlayer {
+  private readonly getEarconsEnabled: () => boolean;
   private ctx: AudioContext | null = null;
   private source: AudioBufferSourceNode | null = null;
   private audioEl: HTMLAudioElement | null = null;
@@ -128,6 +133,10 @@ export class WebAudioPlayer implements AudioPlayer {
   private active = false;
   private generation = 0;
   private disposed = false;
+
+  constructor(getEarconsEnabled: () => boolean = () => true) {
+    this.getEarconsEnabled = getEarconsEnabled;
+  }
 
   private ensureContext(): AudioContext | null {
     if (this.disposed || typeof window === "undefined") return null;
@@ -297,27 +306,78 @@ export class WebAudioPlayer implements AudioPlayer {
   }
 
   playClick(kind: "reply" | "other"): void {
+    this.playCue(kind, false);
+  }
+
+  playCue(kind: AudioCueKind, _haptic = true, sound?: boolean): void {
+    const playSound = sound ?? this.getEarconsEnabled();
+    if (!playSound) return;
     const ctx = this.ensureContext();
     if (!ctx || ctx.state !== "running") return;
-    try {
-      const now = ctx.currentTime;
+    const playSeg = (
+      startOffsetSec: number,
+      startHz: number,
+      endHz: number,
+      durSec: number,
+      peakGain: number,
+    ) => {
+      const t0 = ctx.currentTime + startOffsetSec;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "sine";
-      if (kind === "reply") {
-        osc.frequency.setValueAtTime(840, now);
-        osc.frequency.exponentialRampToValueAtTime(620, now + 0.04);
-      } else {
-        osc.frequency.setValueAtTime(520, now);
-        osc.frequency.exponentialRampToValueAtTime(440, now + 0.04);
+      osc.frequency.setValueAtTime(startHz, t0);
+      if (endHz !== startHz) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, endHz), t0 + durSec);
       }
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(kind === "reply" ? 0.06 : 0.035, now + 0.005);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.linearRampToValueAtTime(peakGain, t0 + Math.min(0.006, durSec / 3));
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + durSec);
       osc.connect(gain);
       gain.connect(ctx.destination);
-      osc.start(now);
-      osc.stop(now + 0.055);
+      osc.start(t0);
+      osc.stop(t0 + durSec + 0.005);
+    };
+    try {
+      switch (kind) {
+        case "record_start":
+          playSeg(0, 520, 520, 0.042, 0.06);
+          playSeg(0.042, 780, 780, 0.056, 0.07);
+          break;
+        case "record_pause":
+          playSeg(0, 620, 620, 0.04, 0.055);
+          playSeg(0.04, 460, 460, 0.052, 0.055);
+          break;
+        case "send":
+          playSeg(0, 587, 587, 0.045, 0.06);
+          playSeg(0.045, 880, 880, 0.075, 0.07);
+          break;
+        case "discard":
+          playSeg(0, 380, 340, 0.058, 0.07);
+          playSeg(0.086, 260, 220, 0.085, 0.07);
+          break;
+        case "interrupt":
+          playSeg(0, 440, 390, 0.042, 0.05);
+          break;
+        case "reply":
+          playSeg(0, 840, 620, 0.05, 0.06);
+          break;
+        case "other":
+          playSeg(0, 520, 440, 0.045, 0.035);
+          break;
+        case "working_pulse":
+          playSeg(0, 520, 540, 0.042, 0.028);
+          break;
+        case "connection_lost":
+        case "error":
+          playSeg(0, 520, 520, 0.058, 0.075);
+          playSeg(0.08, 415, 415, 0.058, 0.075);
+          playSeg(0.16, 310, 290, 0.095, 0.08);
+          break;
+        case "connection_restored":
+          playSeg(0, 440, 440, 0.05, 0.055);
+          playSeg(0.05, 660, 660, 0.075, 0.065);
+          break;
+      }
     } catch {
       // Non-critical tactile audio cue.
     }
@@ -391,6 +451,14 @@ export class VoicePlaybackController {
 
   playReplyChime(kind: "reply" | "other" = "reply"): void {
     this.callbacks.player.playClick(kind);
+  }
+
+  playCue(kind: AudioCueKind, haptic = true, sound?: boolean): void {
+    if (this.callbacks.player.playCue) {
+      this.callbacks.player.playCue(kind, haptic, sound);
+    } else if ((sound ?? true) && (kind === "reply" || kind === "other")) {
+      this.callbacks.player.playClick(kind);
+    }
   }
 
   private isPlayable(reply: VoiceReplyLike): boolean {

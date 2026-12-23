@@ -112,6 +112,7 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)
+    testImplementation(libs.junit)
 }
 
 if (file("google-services.json").exists()) {

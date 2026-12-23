@@ -4,11 +4,13 @@ kotlin = "2.2.21"
 googleServices = "4.4.2"
 coreKtx = "1.16.0"
 firebaseBom = "33.12.0"
+junit = "4.13.2"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 firebase-bom = { group = "com.google.firebase", name = "firebase-bom", version.ref = "firebaseBom" }
 firebase-messaging = { group = "com.google.firebase", name = "firebase-messaging" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
 sivkit-webview = { group = "com.sivkit", name = "sivkit-webview" }
 
 [plugins]

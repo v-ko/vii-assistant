@@ -15,6 +15,19 @@ export type AudioDeviceKind = "phone" | "speaker" | "headphones";
 export type AudioDevice = { id: number; kind: AudioDeviceKind; name: string };
 export type AudioDevices = { devices: AudioDevice[]; current: number };
 export type MusicMode = "pause" | "duck" | "off";
+export type AudioCueKind =
+  | "record_start"
+  | "record_pause"
+  | "send"
+  | "discard"
+  | "interrupt"
+  | "reply"
+  | "other"
+  | "working_pulse"
+  | "connection_lost"
+  | "connection_restored"
+  | "error";
+export type VolumeKeyEvent = { key: "up" | "down"; source?: string };
 
 export type PushPermission = "granted" | "prompt" | "denied";
 export type PushStatus = {
@@ -58,6 +71,25 @@ export const stopListening = () => callVoice("stopListening");
 export const cancelListening = () => callVoice("cancelListening");
 export const speak = (id: string, text: string) => callVoice("speak", { id, text });
 export const stopSpeaking = () => callVoice("stopSpeaking");
+export const playWavNative = (
+  id: string,
+  wavBase64: string,
+  rate: number,
+  musicMode: MusicMode,
+) => callVoice<{ started?: boolean; cancelled?: boolean }>(
+  "playWav",
+  { id, wavBase64, rate, musicMode },
+  30_000,
+);
+export const setWavPlaybackRateNative = (rate: number) =>
+  callVoice("setWavPlaybackRate", { rate });
+export const stopWavNative = () => callVoice<{ positionMs?: number }>("stopWav");
+export const playCueNative = (kind: AudioCueKind, haptic = true, sound = true) =>
+  callVoice("playCue", { kind, haptic, sound });
+export const setVolumeKeysEnabled = (enabled: boolean) =>
+  callVoice("setVolumeKeysEnabled", { enabled });
+export const adjustMediaVolume = (direction: 1 | -1) =>
+  callVoice("adjustMediaVolume", { direction });
 export const acquireDictationFocus = (mode: MusicMode) =>
   callVoice("acquireDictationFocus", { mode });
 export const releaseDictationFocus = () => callVoice("releaseDictationFocus");
@@ -102,6 +134,25 @@ export const onAppResumed = (cb: () => void): ListenerHandle | undefined =>
 
 export const onNetworkChanged = (cb: () => void): ListenerHandle | undefined =>
   sivkitBridge.addListener(VOICE, "networkChanged", cb);
+
+export const onWavEnded = (cb: (id: string) => void): ListenerHandle | undefined =>
+  sivkitBridge.addListener(VOICE, "wavEnded", (d: { id?: string }) => {
+    if (d.id) cb(d.id);
+  });
+
+export const onWavError = (
+  cb: (payload: { id: string; error: string }) => void,
+): ListenerHandle | undefined =>
+  sivkitBridge.addListener(VOICE, "wavError", (d: { id?: string; error?: string }) => {
+    if (d.id) cb({ id: d.id, error: d.error ?? "Audio playback failed" });
+  });
+
+export const onVolumeKey = (cb: (event: VolumeKeyEvent) => void): ListenerHandle | undefined =>
+  sivkitBridge.addListener(VOICE, "volumeKey", (d: { key?: string; source?: string }) => {
+    if (d.key === "up" || d.key === "down") {
+      cb({ key: d.key, source: d.source });
+    }
+  });
 
 export const getPushStatus = () => callPush<PushStatus>("getStatus");
 export const registerPush = () => callPush<PushStatus>("register", {}, 0);

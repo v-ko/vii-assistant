@@ -46,6 +46,11 @@ function loadMusicMode(): MusicMode {
   return raw === "pause" || raw === "duck" || raw === "off" ? raw : "duck";
 }
 
+function loadReplyMusicMode(): MusicMode {
+  const raw = localStorage.getItem("replyMusicMode");
+  return raw === "pause" || raw === "duck" || raw === "off" ? raw : "pause";
+}
+
 function loadVoiceSpeed(): number {
   const raw = localStorage.getItem("voiceSpeed");
   if (!raw) return DEFAULT_VOICE_SPEED;
@@ -91,6 +96,10 @@ export class PhoneAppViewState {
   voiceSpeed: number;
   sttMode: SttMode;
   musicMode: MusicMode;
+  replyMusicMode: MusicMode;
+  volumeKeysEnabled: boolean;
+  earconsEnabled: boolean;
+  workingFeedbackEnabled: boolean;
   audioDevices: AudioDevices | null = null;
 
   constructor(hasNativeVoice: boolean, paired = false) {
@@ -101,6 +110,10 @@ export class PhoneAppViewState {
     this.sttMode =
       hasNativeVoice && localStorage.getItem("sttMode") === "local" ? "local" : "desktop";
     this.musicMode = loadMusicMode();
+    this.replyMusicMode = loadReplyMusicMode();
+    this.volumeKeysEnabled = localStorage.getItem("volumeKeysEnabled") !== "false";
+    this.earconsEnabled = localStorage.getItem("earconsEnabled") !== "false";
+    this.workingFeedbackEnabled = localStorage.getItem("workingFeedbackEnabled") !== "false";
     makeObservable(this, {
       sessionsById: observable,
       permissionsById: observable,
@@ -135,6 +148,10 @@ export class PhoneAppViewState {
       voiceSpeed: observable,
       sttMode: observable,
       musicMode: observable,
+      replyMusicMode: observable,
+      volumeKeysEnabled: observable,
+      earconsEnabled: observable,
+      workingFeedbackEnabled: observable,
       audioDevices: observable,
       selectedSession: computed,
       pendingPermissions: computed,

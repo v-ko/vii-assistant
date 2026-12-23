@@ -8,7 +8,13 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.MediaPlayer
+import android.media.VolumeProvider
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -17,17 +23,31 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Base64
 import android.util.Log
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.sivkit.webview.SivkitCall
 import com.sivkit.webview.SivkitHost
 import com.sivkit.webview.SivkitPlugin
+import java.io.File
 import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Native Android voice & call ergonomics for the Vii phone control plane:
@@ -120,6 +140,46 @@ class ViiVoicePlugin : SivkitPlugin {
     private val focusListener = AudioManager.OnAudioFocusChangeListener { }
     private var currentMusicMode = "duck"
 
+    // Native WAV reply playback (avoids WebView HTMLAudioElement grabbing permanent AUDIOFOCUS_GAIN).
+    private val wavIoExecutor = Executors.newSingleThreadExecutor()
+    private val cueExecutor = Executors.newSingleThreadExecutor()
+    private var replyPlayer: MediaPlayer? = null
+    private var replyPlaybackId: String? = null
+    private var replyTempFile: File? = null
+    private var replyPlaybackRate: Float = 1.0f
+    private var playWavGeneration: Int = 0
+    private var playbackFocusRequest: AudioFocusRequest? = null
+    private var playbackFocusMode: String? = null
+    private val playbackFocusListener = AudioManager.OnAudioFocusChangeListener { }
+    private val abandonPlaybackFocusRunnable = Runnable { abandonPlaybackFocusInternal() }
+
+    // Hardware volume-key interception (Activity dispatchKeyEvent while screen-on,
+    // MediaSession + VolumeProvider while screen-off/locked during an active voice session).
+    @Volatile
+    private var volumeKeysEnabled = false
+    private var volumeMediaSession: MediaSession? = null
+    private val reassertVolumeMediaSessionRunnable = Runnable { reassertVolumeMediaSessionNow() }
+    private val volumeKeyDetector = VolumeKeyDetector(
+        clockMs = { SystemClock.uptimeMillis() },
+        schedule = { delayMs, action ->
+            val r = Runnable { action() }
+            mainHandler.postDelayed(r, delayMs)
+            VolumeKeyDetector.Cancelable { mainHandler.removeCallbacks(r) }
+        },
+        callbacks = object : VolumeKeyDetector.Callbacks {
+            override fun onShortTap(direction: Int, source: String) {
+                if (!isVolumeControlActive()) return
+                val key = if (direction > 0) "up" else "down"
+                host?.emit(name, "volumeKey", mapOf("key" to key, "source" to source))
+            }
+
+            override fun onAdjustVolume(direction: Int) {
+                if (!isVolumeControlActive()) return
+                adjustMusicStreamVolume(direction)
+            }
+        },
+    )
+
     private val devicesCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
             audioDevicesChanged()
@@ -135,6 +195,7 @@ class ViiVoicePlugin : SivkitPlugin {
     override fun onAttach(host: SivkitHost) {
         this.host = host
         val ctx = host.context
+        sweepStaleReplyFiles(ctx)
 
         val power = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (power != null && power.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
@@ -213,6 +274,12 @@ class ViiVoicePlugin : SivkitPlugin {
             "cancelListening" -> cancelListening(call)
             "speak" -> speak(call)
             "stopSpeaking" -> stopSpeaking(call)
+            "playWav" -> playWav(call)
+            "setWavPlaybackRate" -> setWavPlaybackRate(call)
+            "stopWav" -> stopWav(call)
+            "playCue" -> playCue(call)
+            "setVolumeKeysEnabled" -> setVolumeKeysEnabled(call)
+            "adjustMediaVolume" -> adjustMediaVolume(call)
             "acquireDictationFocus" -> acquireDictationFocus(call)
             "releaseDictationFocus" -> releaseDictationFocus(call)
             "audioDevices" -> audioDevices(call)
@@ -224,6 +291,7 @@ class ViiVoicePlugin : SivkitPlugin {
 
     override fun onStart() {
         activityStarted = true
+        volumeKeyDetector.cancelMediaPress()
         holdProximity(inSession)
         if (inSession) {
             startSessionService(sessionTitle, holdCpuWakeLock)
@@ -238,6 +306,10 @@ class ViiVoicePlugin : SivkitPlugin {
         activityStarted = false
         wasStopped = true
         holdProximity(false)
+        volumeKeyDetector.cancelActivityPress()
+        if (isVolumeControlActive()) {
+            scheduleReassertVolumeMediaSession(REASSERT_ON_BACKGROUND_MS)
+        }
     }
 
     override fun onDestroy() {
@@ -247,6 +319,14 @@ class ViiVoicePlugin : SivkitPlugin {
         mainHandler.removeCallbacks(restartRecognizer)
         mainHandler.removeCallbacks(unmuteBeepRunnable)
         mainHandler.removeCallbacks(emitNetworkChangedRunnable)
+        mainHandler.removeCallbacks(abandonPlaybackFocusRunnable)
+        mainHandler.removeCallbacks(reassertVolumeMediaSessionRunnable)
+        volumeKeyDetector.reset()
+        releaseVolumeMediaSession()
+        stopWavInternal(abandonFocusImmediately = true)
+        wavIoExecutor.shutdownNow()
+        cueExecutor.shutdownNow()
+        host?.context?.let { sweepStaleReplyFiles(it) }
         connectivity?.let { cm ->
             try {
                 cm.unregisterNetworkCallback(networkCallback)
@@ -528,6 +608,588 @@ class ViiVoicePlugin : SivkitPlugin {
         call.resolve()
     }
 
+    // --- Native WAV reply playback (preserves background music via transient ducking) ---
+
+    private fun sweepStaleReplyFiles(ctx: Context) {
+        try {
+            ctx.cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith(REPLY_FILE_PREFIX) && f.name.endsWith(".wav")) {
+                    f.delete()
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun acquirePlaybackFocusInternal(mode: String) {
+        mainHandler.removeCallbacks(abandonPlaybackFocusRunnable)
+        val am = audio ?: return
+        if (mode == "off") {
+            abandonPlaybackFocusInternal()
+            return
+        }
+        if (playbackFocusRequest != null && playbackFocusMode == mode) {
+            return
+        }
+        abandonPlaybackFocusInternal()
+        val gain = if (mode == "pause") {
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+        } else {
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        }
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val req = AudioFocusRequest.Builder(gain)
+            .setAudioAttributes(attrs)
+            .setOnAudioFocusChangeListener(playbackFocusListener)
+            .build()
+        if (am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            playbackFocusRequest = req
+            playbackFocusMode = mode
+        }
+    }
+
+    private fun scheduleAbandonPlaybackFocus() {
+        mainHandler.removeCallbacks(abandonPlaybackFocusRunnable)
+        mainHandler.postDelayed(abandonPlaybackFocusRunnable, PLAYBACK_FOCUS_LINGER_MS)
+    }
+
+    private fun abandonPlaybackFocusInternal() {
+        mainHandler.removeCallbacks(abandonPlaybackFocusRunnable)
+        val am = audio
+        val req = playbackFocusRequest
+        playbackFocusRequest = null
+        playbackFocusMode = null
+        if (am != null && req != null) {
+            try {
+                am.abandonAudioFocusRequest(req)
+            } catch (_: Exception) {}
+            if (isVolumeControlActive()) {
+                scheduleReassertVolumeMediaSession(REASSERT_AFTER_FOCUS_MS)
+            }
+        }
+    }
+
+    private fun stopWavInternal(abandonFocusImmediately: Boolean): Int {
+        playWavGeneration++
+        val mp = replyPlayer
+        var posMs = 0
+        replyPlayer = null
+        replyPlaybackId = null
+        if (mp != null) {
+            try {
+                posMs = mp.currentPosition.coerceAtLeast(0)
+            } catch (_: Exception) {}
+            try {
+                mp.setOnCompletionListener(null)
+                mp.setOnErrorListener(null)
+                if (mp.isPlaying) mp.stop()
+            } catch (_: Exception) {}
+            try {
+                mp.release()
+            } catch (_: Exception) {}
+        }
+        val temp = replyTempFile
+        replyTempFile = null
+        try {
+            temp?.delete()
+        } catch (_: Exception) {}
+        if (abandonFocusImmediately) {
+            abandonPlaybackFocusInternal()
+        }
+        return posMs
+    }
+
+    private fun playWav(call: SivkitCall) {
+        val ctx = host?.context
+        if (destroyed || ctx == null) {
+            call.reject("voice plugin destroyed")
+            return
+        }
+        val id = call.getString("id")
+        val wavBase64 = call.getString("wavBase64")
+        val rate = ((call.args["rate"] as? Number)?.toFloat() ?: 1.0f).coerceIn(0.5f, 2.0f)
+        val rawMode = call.getString("musicMode", "pause")
+        val mode = if (rawMode == "duck" || rawMode == "off") rawMode else "pause"
+        if (id.isEmpty() || wavBase64.isEmpty()) {
+            call.reject("missing id or wavBase64")
+            return
+        }
+
+        mainHandler.post {
+            if (destroyed) {
+                call.reject("voice plugin destroyed")
+                return@post
+            }
+            // Stop any active playback immediately; hold focus briefly while the next chunk decodes.
+            stopWavInternal(abandonFocusImmediately = false)
+            val gen = ++playWavGeneration
+            replyPlaybackRate = rate
+            acquirePlaybackFocusInternal(mode)
+
+            wavIoExecutor.execute {
+                val safeId = id.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val outFile = File(ctx.cacheDir, "${REPLY_FILE_PREFIX}${safeId}_${gen}.wav")
+                try {
+                    val bytes = Base64.decode(wavBase64, Base64.DEFAULT)
+                    outFile.writeBytes(bytes)
+                } catch (e: Exception) {
+                    outFile.delete()
+                    mainHandler.post {
+                        if (gen == playWavGeneration) {
+                            abandonPlaybackFocusInternal()
+                        }
+                        call.reject("failed to decode wav: ${e.message}")
+                    }
+                    return@execute
+                }
+
+                mainHandler.post {
+                    if (destroyed || gen != playWavGeneration) {
+                        outFile.delete()
+                        call.resolve(mapOf("cancelled" to true))
+                        return@post
+                    }
+                    val mp = MediaPlayer()
+                    try {
+                        mp.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build(),
+                        )
+                        mp.setDataSource(outFile.absolutePath)
+                        mp.prepare()
+                        mp.setVolume(1.0f, 1.0f)
+                        try {
+                            mp.playbackParams = mp.playbackParams
+                                .setSpeed(replyPlaybackRate)
+                                .setPitch(1.0f)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed setting MediaPlayer playback speed: ${e.message}")
+                        }
+                        mp.setOnCompletionListener { finished ->
+                            if (replyPlayer === finished) {
+                                replyPlayer = null
+                                replyPlaybackId = null
+                                val oldFile = replyTempFile
+                                replyTempFile = null
+                                try {
+                                    finished.release()
+                                } catch (_: Exception) {}
+                                try {
+                                    oldFile?.delete()
+                                } catch (_: Exception) {}
+                                scheduleAbandonPlaybackFocus()
+                                if (!destroyed) {
+                                    host?.emit(name, "wavEnded", mapOf("id" to id))
+                                }
+                            }
+                        }
+                        mp.setOnErrorListener { failed, what, extra ->
+                            if (replyPlayer === failed) {
+                                replyPlayer = null
+                                replyPlaybackId = null
+                                val oldFile = replyTempFile
+                                replyTempFile = null
+                                try {
+                                    failed.release()
+                                } catch (_: Exception) {}
+                                try {
+                                    oldFile?.delete()
+                                } catch (_: Exception) {}
+                                abandonPlaybackFocusInternal()
+                                if (!destroyed) {
+                                    host?.emit(
+                                        name,
+                                        "wavError",
+                                        mapOf("id" to id, "error" to "MediaPlayer error $what/$extra"),
+                                    )
+                                }
+                            }
+                            true
+                        }
+                        replyPlayer = mp
+                        replyPlaybackId = id
+                        replyTempFile = outFile
+                        mp.start()
+                        call.resolve(mapOf("started" to true))
+                    } catch (e: Exception) {
+                        try {
+                            mp.release()
+                        } catch (_: Exception) {}
+                        outFile.delete()
+                        abandonPlaybackFocusInternal()
+                        call.reject("native wav playback failed: ${e.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun setWavPlaybackRate(call: SivkitCall) {
+        val rate = ((call.args["rate"] as? Number)?.toFloat() ?: 1.0f).coerceIn(0.5f, 2.0f)
+        mainHandler.post {
+            replyPlaybackRate = rate
+            val mp = replyPlayer
+            if (mp != null) {
+                try {
+                    if (mp.isPlaying) {
+                        mp.playbackParams = mp.playbackParams.setSpeed(rate).setPitch(1.0f)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed updating MediaPlayer speed: ${e.message}")
+                }
+            }
+            call.resolve()
+        }
+    }
+
+    private fun stopWav(call: SivkitCall) {
+        mainHandler.post {
+            val posMs = stopWavInternal(abandonFocusImmediately = true)
+            call.resolve(mapOf("positionMs" to posMs))
+        }
+    }
+
+    // --- Synthesized non-focus-stealing earcons & haptic patterns ------------
+
+    private data class ToneSeg(
+        val startHz: Double,
+        val endHz: Double,
+        val durationMs: Int,
+        val amp: Double,
+    )
+
+    private fun playCue(call: SivkitCall) {
+        val kind = call.getString("kind", "other")
+        val haptic = call.getBoolean("haptic", true)
+        val sound = call.getBoolean("sound", true)
+        if (haptic) {
+            triggerHapticForCue(kind)
+        }
+        if (sound) {
+            val segments = cueSegmentsFor(kind)
+            if (segments.isNotEmpty() && !destroyed) {
+                cueExecutor.execute {
+                    if (!destroyed) playSynthesizedTone(segments)
+                }
+            }
+        }
+        call.resolve()
+    }
+
+    private fun cueSegmentsFor(kind: String): List<ToneSeg> = when (kind) {
+        "record_start" -> listOf(
+            ToneSeg(520.0, 520.0, 42, 0.22),
+            ToneSeg(780.0, 780.0, 56, 0.24),
+        )
+        "record_pause" -> listOf(
+            ToneSeg(620.0, 620.0, 40, 0.20),
+            ToneSeg(460.0, 460.0, 52, 0.20),
+        )
+        "send" -> listOf(
+            ToneSeg(587.0, 587.0, 45, 0.22),
+            ToneSeg(880.0, 880.0, 75, 0.25),
+        )
+        "discard" -> listOf(
+            ToneSeg(380.0, 340.0, 58, 0.26),
+            ToneSeg(0.0, 0.0, 28, 0.0),
+            ToneSeg(260.0, 220.0, 85, 0.26),
+        )
+        "interrupt" -> listOf(
+            ToneSeg(440.0, 390.0, 42, 0.18),
+        )
+        "reply" -> listOf(
+            ToneSeg(840.0, 620.0, 50, 0.16),
+        )
+        "other" -> listOf(
+            ToneSeg(520.0, 440.0, 45, 0.12),
+        )
+        "working_pulse" -> listOf(
+            ToneSeg(520.0, 540.0, 42, 0.09),
+        )
+        "connection_lost", "error" -> listOf(
+            ToneSeg(520.0, 520.0, 58, 0.26),
+            ToneSeg(0.0, 0.0, 22, 0.0),
+            ToneSeg(415.0, 415.0, 58, 0.26),
+            ToneSeg(0.0, 0.0, 22, 0.0),
+            ToneSeg(310.0, 290.0, 95, 0.28),
+        )
+        "connection_restored" -> listOf(
+            ToneSeg(440.0, 440.0, 50, 0.20),
+            ToneSeg(660.0, 660.0, 75, 0.22),
+        )
+        else -> emptyList()
+    }
+
+    private fun triggerHapticForCue(kind: String) {
+        val ctx = host?.context ?: return
+        val timings: LongArray
+        val amplitudes: IntArray
+        when (kind) {
+            "record_start" -> {
+                timings = longArrayOf(0, 28)
+                amplitudes = intArrayOf(0, 180)
+            }
+            "record_pause" -> {
+                timings = longArrayOf(0, 20, 55, 20)
+                amplitudes = intArrayOf(0, 150, 0, 150)
+            }
+            "send" -> {
+                timings = longArrayOf(0, 45)
+                amplitudes = intArrayOf(0, 210)
+            }
+            "discard" -> {
+                timings = longArrayOf(0, 25, 45, 25, 45, 40)
+                amplitudes = intArrayOf(0, 190, 0, 190, 0, 230)
+            }
+            "interrupt" -> {
+                timings = longArrayOf(0, 18)
+                amplitudes = intArrayOf(0, 130)
+            }
+            "connection_lost", "error" -> {
+                timings = longArrayOf(0, 60, 80, 60)
+                amplitudes = intArrayOf(0, 220, 0, 220)
+            }
+            "connection_restored" -> {
+                timings = longArrayOf(0, 25)
+                amplitudes = intArrayOf(0, 150)
+            }
+            else -> return
+        }
+        try {
+            val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vibrator != null && vibrator.hasVibrator()) {
+                val effect = if (vibrator.hasAmplitudeControl()) {
+                    VibrationEffect.createWaveform(timings, amplitudes, -1)
+                } else {
+                    VibrationEffect.createWaveform(timings, -1)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val attrs = VibrationAttributes.createForUsage(VibrationAttributes.USAGE_MEDIA)
+                    vibrator.vibrate(effect, attrs)
+                } else {
+                    vibrator.vibrate(effect)
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun playSynthesizedTone(segments: List<ToneSeg>) {
+        val sampleRate = CUE_SAMPLE_RATE
+        val totalSamples = segments.sumOf { (sampleRate * it.durationMs) / 1000 }
+        if (totalSamples <= 0) return
+        val pcm = ShortArray(totalSamples)
+        var offset = 0
+        var phase = 0.0
+        val fadeSamplesMax = (sampleRate * 6) / 1000
+        for (seg in segments) {
+            val count = (sampleRate * seg.durationMs) / 1000
+            if (count <= 0) continue
+            val fadeSamples = min(fadeSamplesMax, count / 3).coerceAtLeast(1)
+            for (i in 0 until count) {
+                val t = if (count > 1) i.toDouble() / (count - 1).toDouble() else 0.0
+                val freq = seg.startHz + (seg.endHz - seg.startHz) * t
+                var env = 1.0
+                if (i < fadeSamples) {
+                    env = 0.5 * (1.0 - cos(PI * i.toDouble() / fadeSamples.toDouble()))
+                } else if (i >= count - fadeSamples) {
+                    val rem = count - 1 - i
+                    env = 0.5 * (1.0 - cos(PI * rem.toDouble() / fadeSamples.toDouble()))
+                }
+                val sample = if (seg.amp > 0.0 && freq > 0.0) {
+                    phase += 2.0 * PI * freq / sampleRate.toDouble()
+                    (sin(phase) * seg.amp * env * Short.MAX_VALUE.toDouble())
+                        .roundToInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                } else {
+                    0
+                }
+                pcm[offset++] = sample
+            }
+        }
+
+        val byteCount = pcm.size * 2
+        var track: AudioTrack? = null
+        try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+            track = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(byteCount)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            track.write(pcm, 0, pcm.size)
+            track.play()
+            val totalDurationMs = segments.sumOf { it.durationMs }.toLong()
+            Thread.sleep(totalDurationMs + 45L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: Exception) {
+            Log.w(TAG, "Cue AudioTrack failed: ${e.message}")
+        } finally {
+            try {
+                track?.stop()
+            } catch (_: Exception) {}
+            try {
+                track?.release()
+            } catch (_: Exception) {}
+        }
+    }
+
+    // --- Hardware volume-key controls (screen-on + screen-off MediaSession) --
+
+    private fun isVolumeControlActive(): Boolean =
+        !destroyed && inSession && holdCpuWakeLock && volumeKeysEnabled
+
+    private fun setVolumeKeysEnabled(call: SivkitCall) {
+        val enabled = call.getBoolean("enabled", false)
+        volumeKeysEnabled = enabled
+        mainHandler.post {
+            if (!enabled) volumeKeyDetector.reset()
+            updateVolumeMediaSession()
+            call.resolve()
+        }
+    }
+
+    private fun adjustMusicStreamVolume(direction: Int) {
+        val adjust = when {
+            direction > 0 -> AudioManager.ADJUST_RAISE
+            direction < 0 -> AudioManager.ADJUST_LOWER
+            else -> return
+        }
+        try {
+            audio?.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                adjust,
+                AudioManager.FLAG_SHOW_UI,
+            )
+        } catch (_: Exception) {}
+    }
+
+    private fun adjustMediaVolume(call: SivkitCall) {
+        val dir = call.getInt("direction", 0)
+        mainHandler.post {
+            adjustMusicStreamVolume(dir)
+            call.resolve()
+        }
+    }
+
+    /** Called by MainActivity.dispatchKeyEvent while Activity is foregrounded. */
+    fun handleKeyEvent(event: KeyEvent): Boolean {
+        if (!isVolumeControlActive()) return false
+        val dir = when (event.keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP -> VolumeKeyDetector.DIR_UP
+            KeyEvent.KEYCODE_VOLUME_DOWN -> VolumeKeyDetector.DIR_DOWN
+            else -> return false
+        }
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> volumeKeyDetector.onActivityKeyDown(dir, event.repeatCount)
+            KeyEvent.ACTION_UP -> volumeKeyDetector.onActivityKeyUp(dir)
+        }
+        return true
+    }
+
+    private fun buildVolumePlaybackState(): PlaybackState =
+        // Deliberately advertise actions=0L (and no MediaSession.Callback) so Bluetooth/headset
+        // media buttons stay routed to background music apps (Spotify, etc.) rather than being swallowed.
+        PlaybackState.Builder()
+            .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
+            .setActions(0L)
+            .build()
+
+    private fun primeVolumeMediaSessionRouting() {
+        // Prime Android's MediaSession routing with a brief silent AudioTrack burst (no focus stolen)
+        // when not actively recording or playing a reply, so screen-off volume keys route to our
+        // VolumeProvider even after a background music app resumes.
+        if (destroyed || volumeMediaSession == null || wantListening || replyPlayer != null) return
+        cueExecutor.execute {
+            if (!destroyed && volumeMediaSession != null && !wantListening && replyPlayer == null) {
+                playSynthesizedTone(listOf(ToneSeg(0.0, 0.0, 35, 0.0)))
+            }
+        }
+    }
+
+    private fun scheduleReassertVolumeMediaSession(delayMs: Long) {
+        mainHandler.removeCallbacks(reassertVolumeMediaSessionRunnable)
+        mainHandler.postDelayed(reassertVolumeMediaSessionRunnable, delayMs)
+    }
+
+    private fun reassertVolumeMediaSessionNow() {
+        mainHandler.removeCallbacks(reassertVolumeMediaSessionRunnable)
+        if (!isVolumeControlActive()) return
+        val session = volumeMediaSession ?: run {
+            updateVolumeMediaSession()
+            return
+        }
+        try {
+            session.setPlaybackState(buildVolumePlaybackState())
+            if (!session.isActive) session.isActive = true
+            primeVolumeMediaSessionRouting()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed reasserting volume MediaSession: ${e.message}")
+        }
+    }
+
+    private fun updateVolumeMediaSession() {
+        val shouldBeActive = isVolumeControlActive()
+        if (!shouldBeActive) {
+            releaseVolumeMediaSession()
+            return
+        }
+        if (volumeMediaSession != null) return
+        val ctx = host?.context?.applicationContext ?: return
+        try {
+            val session = MediaSession(ctx, "ViiVoiceVolumeSession")
+            val provider = object : VolumeProvider(VOLUME_CONTROL_RELATIVE, 100, 50) {
+                override fun onAdjustVolume(direction: Int) {
+                    if (!isVolumeControlActive()) return
+                    // When Activity is foregrounded, MainActivity.dispatchKeyEvent owns volume keys.
+                    if (activityStarted) return
+                    mainHandler.post {
+                        if (!isVolumeControlActive() || activityStarted) return@post
+                        volumeKeyDetector.onMediaVolumeAdjust(direction)
+                    }
+                }
+            }
+            session.setPlaybackToRemote(provider)
+            session.setPlaybackState(buildVolumePlaybackState())
+            session.isActive = true
+            volumeMediaSession = session
+            primeVolumeMediaSessionRouting()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed activating volume MediaSession: ${e.message}")
+        }
+    }
+
+    private fun releaseVolumeMediaSession() {
+        mainHandler.removeCallbacks(reassertVolumeMediaSessionRunnable)
+        volumeKeyDetector.cancelMediaPress()
+        val session = volumeMediaSession ?: return
+        volumeMediaSession = null
+        try {
+            session.isActive = false
+            session.release()
+        } catch (_: Exception) {}
+    }
+
     // --- Audio focus during dictation ----------------------------------------
 
     private fun acquireDictationFocus(call: SivkitCall) {
@@ -578,6 +1240,9 @@ class ViiVoicePlugin : SivkitPlugin {
             try {
                 am.abandonAudioFocusRequest(req)
             } catch (_: Exception) {}
+            if (isVolumeControlActive()) {
+                scheduleReassertVolumeMediaSession(REASSERT_AFTER_FOCUS_MS)
+            }
         }
     }
 
@@ -652,11 +1317,15 @@ class ViiVoicePlugin : SivkitPlugin {
             if (ctx != null) {
                 ctx.stopService(Intent(ctx, ViiSessionService::class.java))
             }
-            mainHandler.post { abandonDictationFocusInternal() }
+            mainHandler.post {
+                abandonDictationFocusInternal()
+                abandonPlaybackFocusInternal()
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audio?.clearCommunicationDevice()
             }
         }
+        mainHandler.post { updateVolumeMediaSession() }
         call.resolve()
     }
 
@@ -671,6 +1340,11 @@ class ViiVoicePlugin : SivkitPlugin {
     companion object {
         private const val TAG = "ViiVoicePlugin"
         private const val NETWORK_CHANGE_DEBOUNCE_MS = 300L
+        private const val PLAYBACK_FOCUS_LINGER_MS = 450L
+        private const val CUE_SAMPLE_RATE = 24_000
+        private const val REASSERT_ON_BACKGROUND_MS = 150L
+        private const val REASSERT_AFTER_FOCUS_MS = 700L
+        private const val REPLY_FILE_PREFIX = "vii-reply-"
         private const val ERROR_SERVER_DISCONNECTED = 11 // SpeechRecognizer.ERROR_SERVER_DISCONNECTED (API 31+)
 
         private val BEEP_STREAMS = intArrayOf(

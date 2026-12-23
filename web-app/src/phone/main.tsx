@@ -42,6 +42,7 @@ import { AgentControlLink } from "./agentLink";
 import { prepareImageForUpload, readClipboardImage } from "./images";
 import {
   acquireDictationFocus,
+  adjustMediaVolume,
   type AudioDevice,
   audioDevices,
   cancelListening,
@@ -59,6 +60,7 @@ import {
   onSttPartial,
   onSttResult,
   onSttState,
+  onVolumeKey,
   type PushLaunch,
   type PushStatus,
   registerPush,
@@ -66,8 +68,10 @@ import {
   setAudioDevice,
   setCanGoBack,
   setInSession,
+  setVolumeKeysEnabled,
   startListening,
 } from "./native";
+import { NativeAndroidAudioPlayer } from "./nativeAudioPlayer";
 import { canScanQrCodes, scanQrCode } from "./scan";
 import {
   forgetPairing,
@@ -84,6 +88,7 @@ import {
   VOICE_SPEED_STEP,
 } from "./viewState";
 import { VoicePlaybackController, WebAudioPlayer } from "./voicePlayback";
+import { VolumeKeyController } from "./volumeKeys";
 
 const appState = new PhoneAppViewState(hasNativeVoice(), Boolean(loadPairing()));
 
@@ -296,8 +301,8 @@ const SettingsView = observer(function SettingsView({
                 </button>
               </div>
             </div>
-            <div className="row between">
-              <span className="muted">Music while speaking</span>
+            <div className="row between" style={{ marginBottom: 10 }}>
+              <span className="muted">Music while dictating</span>
               <div className="row">
                 {(
                   [
@@ -316,8 +321,94 @@ const SettingsView = observer(function SettingsView({
                 ))}
               </div>
             </div>
+            <div className="row between" style={{ marginBottom: 10 }}>
+              <span className="muted">Music on Vii reply</span>
+              <div className="row">
+                {(
+                  [
+                    ["pause", "Pause"],
+                    ["duck", "Duck"],
+                    ["off", "Off"],
+                  ] as [MusicMode, string][]
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    className={`chip ${state.replyMusicMode === mode ? "chosen" : ""}`}
+                    onClick={() => phoneActions.setReplyMusicMode(state, mode)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="row between" style={{ marginBottom: 10 }}>
+              <div>
+                <div className="muted">Volume keys in call</div>
+                <div className="muted" style={{ fontSize: 11, opacity: 0.78 }}>
+                  Vol+ record/pause · Vol− send/stop · 2× Vol− discard · Hold for volume
+                </div>
+              </div>
+              <div className="row">
+                <button
+                  className={`chip ${state.volumeKeysEnabled ? "chosen" : ""}`}
+                  onClick={() => phoneActions.setVolumeKeysEnabled(state, true)}
+                >
+                  On
+                </button>
+                <button
+                  className={`chip ${!state.volumeKeysEnabled ? "chosen" : ""}`}
+                  onClick={() => phoneActions.setVolumeKeysEnabled(state, false)}
+                >
+                  Off
+                </button>
+              </div>
+            </div>
           </>
         )}
+        <div className="row between" style={{ marginBottom: 10, marginTop: hasNativeVoice() ? 0 : 10 }}>
+          <div>
+            <div className="muted">Action earcons</div>
+            <div className="muted" style={{ fontSize: 11, opacity: 0.78 }}>
+              Quiet headphone tones for start, pause, send &amp; discard
+            </div>
+          </div>
+          <div className="row">
+            <button
+              className={`chip ${state.earconsEnabled ? "chosen" : ""}`}
+              onClick={() => phoneActions.setEarconsEnabled(state, true)}
+            >
+              On
+            </button>
+            <button
+              className={`chip ${!state.earconsEnabled ? "chosen" : ""}`}
+              onClick={() => phoneActions.setEarconsEnabled(state, false)}
+            >
+              Off
+            </button>
+          </div>
+        </div>
+        <div className="row between">
+          <div>
+            <div className="muted">Working &amp; status tones</div>
+            <div className="muted" style={{ fontSize: 11, opacity: 0.78 }}>
+              Soft pulse while thinking · disconnect alert
+            </div>
+          </div>
+          <div className="row">
+            <button
+              className={`chip ${state.workingFeedbackEnabled ? "chosen" : ""}`}
+              onClick={() => phoneActions.setWorkingFeedbackEnabled(state, true)}
+            >
+              On
+            </button>
+            <button
+              className={`chip ${!state.workingFeedbackEnabled ? "chosen" : ""}`}
+              onClick={() => phoneActions.setWorkingFeedbackEnabled(state, false)}
+            >
+              Off
+            </button>
+          </div>
+        </div>
       </section>
 
       {hasNativePush() && (
@@ -668,6 +759,12 @@ const SessionDetail = observer(function SessionDetail({
     setInSession(true, session.title || "Agent session", voiceActive)?.catch(() => {});
   }, [native, session.id, session.title, voiceActive]);
 
+  // Enable hardware volume-key interception only while inside an active voice session.
+  useEffect(() => {
+    if (!native) return;
+    setVolumeKeysEnabled(voiceActive && state.volumeKeysEnabled)?.catch(() => {});
+  }, [native, voiceActive, state.volumeKeysEnabled]);
+
   // Clean up foreground service, active desktop dictation, and hardware mic when leaving the session.
   useEffect(() => {
     return () => {
@@ -679,6 +776,7 @@ const SessionDetail = observer(function SessionDetail({
       }
       sessionHandleRef.current?.releaseMicrophone();
       if (native) {
+        setVolumeKeysEnabled(false)?.catch(() => {});
         cancelListening()?.catch(() => {});
         releaseDictationFocus()?.catch(() => {});
         setInSession(false)?.catch(() => {});
@@ -711,9 +809,10 @@ const SessionDetail = observer(function SessionDetail({
           false,
           typeof params.message === "string" ? params.message : "Transcription failed",
         );
+        playback.playCue("error");
       }
     });
-  }, [rpcClient, state]);
+  }, [rpcClient, state, native, playback]);
 
   // If the RPC channel drops mid-dictation, mute the mic and reset listening state cleanly.
   useEffect(() => {
@@ -729,6 +828,7 @@ const SessionDetail = observer(function SessionDetail({
       phoneActions.setStartingDictation(state, false);
       phoneActions.setTranscribing(state, false);
       phoneActions.setSttState(state, false, "Connection lost during dictation");
+      playback.playCue("error");
     }
   }, [
     useDesktopStt,
@@ -737,6 +837,8 @@ const SessionDetail = observer(function SessionDetail({
     state.listening,
     state.transcribing,
     state,
+    native,
+    playback,
   ]);
 
   // Native on-device STT event listeners routed into sivkit actions.
@@ -808,9 +910,11 @@ const SessionDetail = observer(function SessionDetail({
     }
     if (!useDesktopStt) {
       if (native) acquireDictationFocus(state.musicMode)?.catch(() => {});
+      playback.playCue("record_start");
       startListening()?.catch((err) => {
         if (native) releaseDictationFocus()?.catch(() => {});
         phoneActions.setVoiceError(state, String(err));
+        playback.playCue("error");
       });
       return;
     }
@@ -819,11 +923,13 @@ const SessionDetail = observer(function SessionDetail({
     const handle = sessionHandleRef.current;
     if (!rpc || !handle) {
       phoneActions.setVoiceError(state, "Not connected to desktop");
+      playback.playCue("error");
       return;
     }
     const attempt = ++speakAttemptRef.current;
     phoneActions.setStartingDictation(state, true);
     if (native) acquireDictationFocus(state.musicMode)?.catch(() => {});
+    playback.playCue("record_start");
     try {
       await handle.enableMicrophone();
       if (speakAttemptRef.current !== attempt) return;
@@ -841,6 +947,7 @@ const SessionDetail = observer(function SessionDetail({
         handle.releaseMicrophone();
         if (native) releaseDictationFocus()?.catch(() => {});
         phoneActions.setSttState(state, false, String(err?.message || err));
+        playback.playCue("error");
       }
     } finally {
       if (speakAttemptRef.current === attempt) {
@@ -850,6 +957,7 @@ const SessionDetail = observer(function SessionDetail({
   };
 
   const handlePauseListening = async () => {
+    playback.playCue("record_pause");
     if (!useDesktopStt) {
       cancelListening()?.catch(() => {});
       if (native) releaseDictationFocus()?.catch(() => {});
@@ -878,6 +986,7 @@ const SessionDetail = observer(function SessionDetail({
       if (speakAttemptRef.current !== attempt || dictationIdRef.current !== dictId) return;
       dictationIdRef.current = null;
       phoneActions.setSttState(state, false, String(err?.message || err));
+      playback.playCue("error");
     } finally {
       if (speakAttemptRef.current === attempt) {
         sessionHandleRef.current?.releaseMicrophone();
@@ -888,6 +997,13 @@ const SessionDetail = observer(function SessionDetail({
   };
 
   const handleCancelDraft = () => {
+    const hadAnything = Boolean(
+      state.startingDictation ||
+        state.listening ||
+        state.transcribing ||
+        state.draftText ||
+        pendingAttachmentsRef.current.length > 0,
+    );
     speakAttemptRef.current++;
     if (useDesktopStt) {
       sessionHandleRef.current?.releaseMicrophone();
@@ -906,6 +1022,9 @@ const SessionDetail = observer(function SessionDetail({
     setPendingAttachments([]);
     setAttachError("");
     phoneActions.clearDraft(state);
+    if (hadAnything) {
+      playback.playCue("discard");
+    }
   };
 
   const attachBlobs = async (blobs: Blob[], fallbackName: string) => {
@@ -1015,6 +1134,7 @@ const SessionDetail = observer(function SessionDetail({
         if (speakAttemptRef.current !== attempt || dictationIdRef.current !== dictId) return;
         dictationIdRef.current = null;
         phoneActions.setSttState(state, false, String(err?.message || err));
+        playback.playCue("error");
         return;
       } finally {
         if (speakAttemptRef.current === attempt) {
@@ -1023,20 +1143,27 @@ const SessionDetail = observer(function SessionDetail({
           phoneActions.setTranscribing(state, false);
         }
       }
-      if (!textToSend && readyAttachments.length === 0) return;
+      if (!textToSend && readyAttachments.length === 0) {
+        playback.playCue("interrupt");
+        return;
+      }
     } else {
-      if (!textToSend && readyAttachments.length === 0) return;
       if (!useDesktopStt && state.listening) {
         cancelListening()?.catch(() => {});
         if (native) releaseDictationFocus()?.catch(() => {});
         phoneActions.pauseListening(state);
         textToSend = state.prompt.trim();
       }
+      if (!textToSend && readyAttachments.length === 0) {
+        playback.playCue("interrupt");
+        return;
+      }
     }
 
     const toSendAttachments = readyAttachments.length > 0 ? readyAttachments : undefined;
     const interruptedTail = state.interruptedTail || undefined;
     phoneActions.setSending(state, true);
+    playback.playCue("send");
     try {
       await onSend(textToSend, toSendAttachments, {
         voice: state.autoSpeak,
@@ -1052,17 +1179,183 @@ const SessionDetail = observer(function SessionDetail({
       }
     } catch {
       // Error is surfaced via state.rpcError; keep draft intact so the user can retry.
+      playback.playCue("error");
     } finally {
       phoneActions.setSending(state, false);
     }
   };
 
   const handleStop = () => {
+    const didInterrupt = playback.isPlaying || (isRunning && canOperate && session.can_cancel);
     if (playback.isPlaying) {
       playback.interrupt({ report: true });
     }
     if (isRunning && canOperate && session.can_cancel) onCancel();
+    if (didInterrupt) {
+      playback.playCue("interrupt");
+    }
   };
+
+  // Fresh action/state refs for eyes-free hardware volume-key dispatch.
+  const volumeHandlersRef = useRef({
+    canOperate,
+    canPrompt: session.can_prompt,
+    isListening: state.listening,
+    isBusy: state.startingDictation || state.transcribing || state.sending,
+    hasDraft: Boolean(draftText || readyAttachments.length > 0),
+    canDiscard: Boolean(
+      state.startingDictation ||
+        state.listening ||
+        state.transcribing ||
+        draftText ||
+        readyAttachments.length > 0,
+    ),
+    handleSpeak,
+    handlePauseListening,
+    handleSend,
+    handleCancelDraft,
+  });
+  volumeHandlersRef.current = {
+    canOperate,
+    canPrompt: session.can_prompt,
+    isListening: state.listening,
+    isBusy: state.startingDictation || state.transcribing || state.sending,
+    hasDraft: Boolean(draftText || readyAttachments.length > 0),
+    canDiscard: Boolean(
+      state.startingDictation ||
+        state.listening ||
+        state.transcribing ||
+        draftText ||
+        readyAttachments.length > 0,
+    ),
+    handleSpeak,
+    handlePauseListening,
+    handleSend,
+    handleCancelDraft,
+  };
+
+  useEffect(() => {
+    if (!native || !voiceActive || !state.volumeKeysEnabled) return;
+    const controller = new VolumeKeyController({
+      getState: () => {
+        const cur = volumeHandlersRef.current;
+        return {
+          isPlayingReply: playback.isPlaying,
+          isListening: cur.isListening,
+          isBusy: cur.isBusy,
+          hasDraft: cur.hasDraft,
+          canDiscard: cur.canDiscard,
+        };
+      },
+      actions: {
+        onStartRecording: () => {
+          const cur = volumeHandlersRef.current;
+          if (!cur.canOperate || !cur.canPrompt) {
+            playback.playCue("error");
+            return;
+          }
+          void cur.handleSpeak();
+        },
+        onPauseRecording: () => {
+          void volumeHandlersRef.current.handlePauseListening();
+        },
+        onSend: () => {
+          const cur = volumeHandlersRef.current;
+          if (!cur.canOperate || !cur.canPrompt) {
+            playback.playCue("error");
+            return;
+          }
+          void cur.handleSend();
+        },
+        onDiscard: () => {
+          volumeHandlersRef.current.handleCancelDraft();
+        },
+        onStopPlayback: () => {
+          playback.interrupt({ report: true });
+          playback.playCue("interrupt");
+        },
+        onBargeIn: () => {
+          const cur = volumeHandlersRef.current;
+          if (!cur.canOperate || !cur.canPrompt) {
+            playback.interrupt({ report: true });
+            playback.playCue("interrupt");
+            return;
+          }
+          void cur.handleSpeak();
+        },
+        onPassThrough: (key) => {
+          adjustMediaVolume(key === "up" ? 1 : -1)?.catch(() => {});
+        },
+      },
+    });
+    const handle = onVolumeKey((ev) => controller.handleKey(ev.key));
+    return () => {
+      controller.dispose();
+      void handle?.remove();
+    };
+  }, [native, voiceActive, state.volumeKeysEnabled, playback]);
+
+  // Subtle periodic "still working" audio pulse while the agent is busy in an active voice session.
+  const agentBusy = isRunning || state.sending || state.transcribing;
+  useEffect(() => {
+    if (
+      !voiceActive ||
+      !state.workingFeedbackEnabled ||
+      !canOperate ||
+      !agentBusy ||
+      state.listening ||
+      state.speaking
+    ) {
+      return;
+    }
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+    const startTimer = setTimeout(() => {
+      playback.playCue("working_pulse", false, true);
+      intervalId = setInterval(() => {
+        playback.playCue("working_pulse", false, true);
+      }, 5000);
+    }, 3500);
+    return () => {
+      clearTimeout(startTimer);
+      if (intervalId !== null) clearInterval(intervalId);
+    };
+  }, [
+    voiceActive,
+    state.workingFeedbackEnabled,
+    canOperate,
+    agentBusy,
+    state.listening,
+    state.speaking,
+    playback,
+  ]);
+
+  // Distinct audio + haptic alert when the desktop connection drops or recovers during a voice call.
+  const wasConnectedRef = useRef(canOperate);
+  const alertedDisconnectRef = useRef(false);
+  useEffect(() => {
+    const prevConnected = wasConnectedRef.current;
+    wasConnectedRef.current = canOperate;
+    if (!voiceActive || !state.workingFeedbackEnabled) {
+      alertedDisconnectRef.current = false;
+      return;
+    }
+    let reminderTimer: ReturnType<typeof setTimeout> | null = null;
+    if (prevConnected && !canOperate) {
+      alertedDisconnectRef.current = true;
+      playback.playCue("connection_lost", true, true);
+      reminderTimer = setTimeout(() => {
+        if (!wasConnectedRef.current && alertedDisconnectRef.current) {
+          playback.playCue("connection_lost", true, true);
+        }
+      }, 10_000);
+    } else if (!prevConnected && canOperate && alertedDisconnectRef.current) {
+      alertedDisconnectRef.current = false;
+      playback.playCue("connection_restored", true, true);
+    }
+    return () => {
+      if (reminderTimer !== null) clearTimeout(reminderTimer);
+    };
+  }, [canOperate, voiceActive, state.workingFeedbackEnabled, playback]);
 
   const hasClearableDraft = Boolean(
     state.startingDictation ||
@@ -1447,7 +1740,12 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
         const blob = await fs.getFile(path);
         return blob.arrayBuffer();
       },
-      player: new WebAudioPlayer(),
+      player: hasNativeVoice()
+        ? new NativeAndroidAudioPlayer(
+            () => state.replyMusicMode,
+            () => state.earconsEnabled,
+          )
+        : new WebAudioPlayer(() => state.earconsEnabled),
       onStateChange: (replyId, sessionId) => {
         phoneActions.setActivePlayback(state, replyId, sessionId);
       },
@@ -1470,6 +1768,7 @@ const App = observer(function App({ state }: { state: PhoneAppViewState }) {
       },
       onError: (msg) => {
         phoneActions.setVoiceError(state, msg);
+        playbackRef.current?.playCue("error");
       },
     });
   }

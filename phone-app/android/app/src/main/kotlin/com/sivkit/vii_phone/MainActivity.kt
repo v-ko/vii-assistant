@@ -1,5 +1,6 @@
 package com.sivkit.vii_phone
 
+import android.view.KeyEvent
 import com.sivkit.webview.SivkitPlugin
 import com.sivkit.webview.SivkitWebActivity
 
@@ -10,8 +11,17 @@ import com.sivkit.webview.SivkitWebActivity
  * credentials in localStorage across upgrades) and attaches Vii's voice and push plugins.
  */
 class MainActivity : SivkitWebActivity() {
+    private val voicePlugin = ViiVoicePlugin()
+
     override fun createPlugins(): List<SivkitPlugin> = listOf(
-        ViiVoicePlugin(),
+        voicePlugin,
         ViiPushPlugin(),
     )
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (voicePlugin.handleKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
 }

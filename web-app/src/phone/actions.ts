@@ -192,6 +192,30 @@ class PhoneActions {
   }
 
   @action
+  setReplyMusicMode(state: PhoneAppViewState, mode: MusicMode): void {
+    state.replyMusicMode = mode;
+    localStorage.setItem("replyMusicMode", mode);
+  }
+
+  @action
+  setVolumeKeysEnabled(state: PhoneAppViewState, enabled: boolean): void {
+    state.volumeKeysEnabled = enabled;
+    localStorage.setItem("volumeKeysEnabled", String(enabled));
+  }
+
+  @action
+  setEarconsEnabled(state: PhoneAppViewState, enabled: boolean): void {
+    state.earconsEnabled = enabled;
+    localStorage.setItem("earconsEnabled", String(enabled));
+  }
+
+  @action
+  setWorkingFeedbackEnabled(state: PhoneAppViewState, enabled: boolean): void {
+    state.workingFeedbackEnabled = enabled;
+    localStorage.setItem("workingFeedbackEnabled", String(enabled));
+  }
+
+  @action
   setActivePlayback(
     state: PhoneAppViewState,
     replyId: string | null,
