@@ -196,11 +196,32 @@ def set_input_device(device_id: str) -> None:
     vii.update_config(cfg)
 
 
+@action("terminal.set_max_saved_recordings")
+def set_max_saved_recordings(count: int) -> None:
+    cfg = vii.get_config()
+    cfg.max_saved_recordings = max(0, int(count))
+    vii.update_config(cfg)
+
+
 @action("terminal.set_inference_server_url")
 def set_inference_server_url(url: str) -> None:
     normalized = url.strip().rstrip("/")
     cfg = vii.get_config()
     cfg.inference_server_url = normalized
+    vii.update_config(cfg)
+
+
+@action("terminal.set_inference_server_mode")
+def set_inference_server_mode(mode: str) -> None:
+    from assistant.model.app_config import INFERENCE_SERVER_MODES
+
+    normalized = str(mode or "").strip().lower()
+    if normalized not in INFERENCE_SERVER_MODES:
+        return
+    cfg = vii.get_config()
+    if cfg.inference_server_mode == normalized:
+        return
+    cfg.inference_server_mode = normalized
     vii.update_config(cfg)
 
 

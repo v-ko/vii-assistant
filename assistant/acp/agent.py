@@ -44,7 +44,10 @@ def resolve_inference_url(explicit_url: str | None = None) -> str:
     if DEFAULT_VII_CONFIG_PATH.is_file():
         try:
             data = json.loads(DEFAULT_VII_CONFIG_PATH.read_text(encoding="utf-8"))
+            cfg_mode = str(data.get("inference_server_mode") or "").strip().lower()
             cfg_url = str(data.get("inference_server_url") or "").strip()
+            if cfg_mode == "local":
+                return DEFAULT_INFERENCE_URL
             if cfg_url:
                 return cfg_url.rstrip("/")
         except Exception as exc:  # noqa: BLE001

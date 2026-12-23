@@ -151,6 +151,7 @@ def init_app(facade) -> ViiQmlApp:
         chunk_duration_s=CHUNK_DURATION_S,
         overlap_duration_s=OVERLAP_DURATION_S,
         selected_device_id=cfg.input_device,
+        max_saved_recordings=cfg.max_saved_recordings,
     )
     qt_app.aboutToQuit.connect(facade._audio_recording_service.shutdown)
     QTimer.singleShot(1500, facade._audio_recording_service.warmup)
@@ -190,7 +191,18 @@ def init_app(facade) -> ViiQmlApp:
         lock=transcription_lock,
         blob_store=facade.chat_blobs,
         recordings_dir=RECORDINGS_DIR,
-        max_saved_recordings=MAX_SAVED_RECORDINGS,
+        max_saved_recordings=cfg.max_saved_recordings,
+    )
+
+    def _sync_max_saved_recordings() -> None:
+        count = (
+            app_state.settings_modal_VS.transcription_section_vs.max_saved_recordings
+        )
+        facade._audio_recording_service.max_saved_recordings = count
+        facade._phone_dictation.max_saved_recordings = count
+
+    app_state.settings_modal_VS.transcription_section_vs.max_saved_recordings_changed.connect(
+        _sync_max_saved_recordings
     )
     voice_replies = VoiceReplyService(
         agent_sessions,

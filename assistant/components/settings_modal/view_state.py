@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import QObject, Signal
 
+from assistant.constants import MAX_SAVED_RECORDINGS
+
 
 class TranscriptionSectionViewState(QObject):
     """State for the transcription section in the settings modal."""
@@ -9,12 +11,14 @@ class TranscriptionSectionViewState(QObject):
     sample_file_progress_changed = Signal()
     available_input_devices_changed = Signal()
     selected_input_device_changed = Signal()
+    max_saved_recordings_changed = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._sample_file_progress: float | None = None
         self._available_input_devices: list[dict[str, str]] = []
         self._selected_input_device: str = ""
+        self._max_saved_recordings: int = MAX_SAVED_RECORDINGS
 
     @property
     def sample_file_progress(self) -> float | None:
@@ -47,6 +51,18 @@ class TranscriptionSectionViewState(QObject):
         self._selected_input_device = value
         self.selected_input_device_changed.emit()
 
+    @property
+    def max_saved_recordings(self) -> int:
+        return self._max_saved_recordings
+
+    @max_saved_recordings.setter
+    def max_saved_recordings(self, value: int) -> None:
+        clamped = max(0, int(value))
+        if self._max_saved_recordings == clamped:
+            return
+        self._max_saved_recordings = clamped
+        self.max_saved_recordings_changed.emit()
+
 
 class PhoneSectionViewState(QObject):
     """State for the phone section in the settings modal."""
@@ -72,15 +88,28 @@ class PhoneSectionViewState(QObject):
 class ServerSectionViewState(QObject):
     """State for the server section in the settings modal."""
 
+    inference_server_mode_changed = Signal()
     inference_server_url_changed = Signal()
     active_server_url_changed = Signal()
     using_local_server_changed = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        self._inference_server_mode: str = "local"
         self._inference_server_url: str = ""
         self._active_server_url: str = ""
         self._using_local_server: bool = True
+
+    @property
+    def inference_server_mode(self) -> str:
+        return self._inference_server_mode
+
+    @inference_server_mode.setter
+    def inference_server_mode(self, value: str) -> None:
+        if self._inference_server_mode == value:
+            return
+        self._inference_server_mode = value
+        self.inference_server_mode_changed.emit()
 
     @property
     def inference_server_url(self) -> str:

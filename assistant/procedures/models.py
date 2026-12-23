@@ -63,6 +63,13 @@ async def _poll_asr_models_loop() -> None:
             if not should_poll:
                 return
             target_url = _current_server_url()
+            if not target_url:
+                await asyncio.sleep(_POLL_INTERVAL_S)
+                continue
+            if modal_vs.visible and not vii.inference_client.connected:
+                await vii.inference_client.check_status()
+                if _current_server_url() != target_url:
+                    continue
             try:
                 payload = await vii.inference_client.fetch_models(task="asr")
                 if _current_server_url() == target_url:
@@ -93,6 +100,10 @@ async def refresh_asr_models(*, check_server_status: bool = False) -> None:
     """Fetch current ASR model catalog/status from vii-inference."""
     asr_vs = _asr_vs()
     target_url = _current_server_url()
+    if not target_url:
+        if check_server_status:
+            await vii.inference_client.check_status()
+        return
     if check_server_status:
         await vii.inference_client.check_status()
     if _current_server_url() != target_url:
@@ -208,6 +219,8 @@ async def refresh_llama_runtime() -> None:
     """Fetch llama-server runtime status from vii-inference."""
     rt_vs = _llama_runtime_vs()
     target_url = _current_server_url()
+    if not target_url:
+        return
     try:
         payload = await vii.inference_client.fetch_runtime("llama-server")
     except Exception as exc:  # noqa: BLE001

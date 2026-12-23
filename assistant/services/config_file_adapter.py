@@ -50,6 +50,11 @@ class ConfigFileAdapter:
             "transcription": entity.transcription,
             "phone": entity.phone,
             "agent_defaults": entity.agent_defaults,
+            "inference_server_mode": getattr(
+                entity,
+                "inference_server_mode",
+                "remote" if entity.inference_server_url else "local",
+            ),
             "inference_server_url": entity.inference_server_url,
             "hotkeys": getattr(entity, "hotkeys", {}),
         }

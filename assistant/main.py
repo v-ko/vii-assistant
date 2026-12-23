@@ -155,6 +155,7 @@ def main(
     cfg = vii.get_config()
     print(
         f"Config loaded (screen={cfg.capture_screen!r}, model={cfg.selected_model!r}, "
+        f"inference_mode={cfg.inference_server_mode!r}, "
         f"inference_server={cfg.inference_server_url!r}, active={active_inference_url!r})"
     )
 

@@ -38,7 +38,7 @@ Popup {
         // ── Sidebar ──
         Rectangle {
             Layout.fillHeight: true
-            Layout.preferredWidth: 150
+            Layout.preferredWidth: 160
             color: palette.alternateBase
             radius: 8
 
@@ -57,7 +57,7 @@ Popup {
                 anchors.margins: 8
                 anchors.topMargin: 16
                 boundsBehavior: Flickable.StopAtBounds
-                model: ["General", "Models", "Transcription", "Phone", "Server"]
+                model: ["General", "Server & Models", "Transcription", "Phone"]
                 currentIndex: 0
 
                 delegate: ItemDelegate {
@@ -197,21 +197,29 @@ Popup {
                 Item { Layout.fillHeight: true }
             }
 
-            // ── Models section ──
+            // ── Server & Models section ──
             ScrollView {
                 id: modelsScroll
                 contentWidth: availableWidth
 
                 ColumnLayout {
+                    id: serverModelsCol
                     width: modelsScroll.availableWidth
                     spacing: 16
+
+                    readonly property string serverMode: settingsModalVM ? settingsModalVM.inferenceServerMode : "local"
+                    readonly property bool isLocalMode: serverMode === "local"
+                    readonly property string savedRemoteUrl: settingsModalVM ? settingsModalVM.inferenceServerUrl : ""
+                    readonly property string activeUrl: settingsModalVM ? settingsModalVM.activeServerUrl : ""
+                    readonly property bool serverConnected: inferenceStatusVS ? inferenceStatusVS.connected : false
+                    readonly property bool missingRemoteUrl: !isLocalMode && savedRemoteUrl === ""
 
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 10
 
                         Label {
-                            text: "Models"
+                            text: "Server & Models"
                             font.pixelSize: 18
                             font.bold: true
                             color: palette.text
@@ -224,105 +232,303 @@ Popup {
                         }
                     }
 
-                    Label {
-                        property bool connected: inferenceStatusVS ? inferenceStatusVS.connected : false
-                        text: connected
-                              ? "Server " + appVM.serverHost + " Connected"
-                              : "Server " + appVM.serverHost + " Disconnected"
-                        color: connected ? "#4CAF50" : "#f44336"
-                        font.bold: true
-                    }
-
-                    // ── General VLM / Chat ──
-                    Label {
-                        text: "General VLM / Chat"
-                        font.pixelSize: 15
-                        font.bold: true
-                        color: palette.text
-                    }
-
-                    Label {
-                        text: {
-                            if (!inferenceStatusVS) return "Model: unknown"
-                            let state = inferenceStatusVS.model_state
-                            let key = inferenceStatusVS.model_key
-                            if (state === "loaded" && key) return "Model: " + key
-                            if (state === "loading") return "Model: loading..."
-                            if (state === "unloaded") return "Model: unloaded"
-                            return "Model: unknown"
-                        }
-                        color: {
-                            if (!inferenceStatusVS) return "#888"
-                            let state = inferenceStatusVS.model_state
-                            if (state === "loaded") return "#4CAF50"
-                            if (state === "loading") return "#FFA726"
-                            return "#888"
-                        }
-                    }
-
-                    RowLayout {
+                    // ── Inference Server Card ──
+                    Rectangle {
+                        id: inferenceServerCard
                         Layout.fillWidth: true
-                        spacing: 10
+                        implicitHeight: serverCardCol.implicitHeight + 24
+                        radius: 8
+                        color: palette.alternateBase
+                        border.color: palette.mid
+                        border.width: 1
 
-                        ComboBox {
-                            id: settingsModelCombo
-                            Layout.fillWidth: true
-                            model: ListModel { id: settingsModelList }
-                            textRole: "displayName"
-                            valueRole: "key"
+                        ColumnLayout {
+                            id: serverCardCol
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 12
 
-                            function reloadModels() {
-                                let models = appVM.getAvailableModels()
-                                settingsModelList.clear()
-                                for (let i = 0; i < models.length; i++) {
-                                    settingsModelList.append(models[i])
+                            // Header + live connection pill
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Label {
+                                    text: "Inference Server"
+                                    font.pixelSize: 14
+                                    font.bold: true
+                                    color: palette.text
+                                    Layout.fillWidth: true
                                 }
-                                syncSelectedModel()
-                            }
 
-                            function syncSelectedModel() {
-                                if (!settingsState) return
-                                for (let j = 0; j < settingsModelList.count; j++) {
-                                    if (settingsModelList.get(j).key === settingsState.selected_model) {
-                                        settingsModelCombo.currentIndex = j
-                                        return
+                                Rectangle {
+                                    radius: 10
+                                    implicitHeight: 22
+                                    implicitWidth: statusPillRow.implicitWidth + 16
+                                    color: palette.window
+                                    border.color: {
+                                        if (serverModelsCol.missingRemoteUrl) return "#FFA726"
+                                        return serverModelsCol.serverConnected ? "#4CAF50" : "#f44336"
+                                    }
+                                    border.width: 1
+
+                                    RowLayout {
+                                        id: statusPillRow
+                                        anchors.centerIn: parent
+                                        spacing: 6
+
+                                        Rectangle {
+                                            width: 7
+                                            height: 7
+                                            radius: 4
+                                            color: {
+                                                if (serverModelsCol.missingRemoteUrl) return "#FFA726"
+                                                return serverModelsCol.serverConnected ? "#4CAF50" : "#f44336"
+                                            }
+                                        }
+
+                                        Label {
+                                            font.pixelSize: 11
+                                            font.bold: true
+                                            color: {
+                                                if (serverModelsCol.missingRemoteUrl) return "#FFA726"
+                                                return serverModelsCol.serverConnected ? "#4CAF50" : "#f44336"
+                                            }
+                                            text: {
+                                                if (serverModelsCol.missingRemoteUrl) return "Remote URL required"
+                                                let stateTxt = serverModelsCol.serverConnected ? "Connected" : "Disconnected"
+                                                let host = serverModelsCol.activeUrl ? serverModelsCol.activeUrl.replace(/^https?:\/\//, "") : ""
+                                                return host ? (stateTxt + " · " + host) : stateTxt
+                                            }
+                                        }
                                     }
                                 }
                             }
 
-                            Component.onCompleted: reloadModels()
+                            // 3-way segmented mode switch: Local | Remote | Auto (disabled)
+                            Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: 36
+                                radius: 6
+                                color: palette.window
+                                border.color: palette.mid
+                                border.width: 1
 
-                            Connections {
-                                target: settingsState
-                                function onSelected_model_changed() {
-                                    settingsModelCombo.syncSelectedModel()
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.margins: 3
+                                    spacing: 3
+
+                                    // Local segment
+                                    Rectangle {
+                                        id: localSeg
+                                        readonly property bool selected: serverModelsCol.isLocalMode
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+                                        radius: 4
+                                        color: selected
+                                               ? palette.highlight
+                                               : (localSegMouse.containsMouse ? palette.alternateBase : "transparent")
+
+                                        Label {
+                                            anchors.centerIn: parent
+                                            text: "Local"
+                                            font.bold: localSeg.selected
+                                            color: localSeg.selected ? palette.highlightedText : palette.text
+                                        }
+
+                                        MouseArea {
+                                            id: localSegMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                if (settingsModalVM) settingsModalVM.setInferenceServerMode("local")
+                                            }
+                                        }
+
+                                        ToolTip.visible: localSegMouse.containsMouse
+                                        ToolTip.delay: 400
+                                        ToolTip.text: "Run Vii's built-in local inference subprocess on this machine"
+                                    }
+
+                                    // Remote segment
+                                    Rectangle {
+                                        id: remoteSeg
+                                        readonly property bool selected: !serverModelsCol.isLocalMode
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+                                        radius: 4
+                                        color: selected
+                                               ? palette.highlight
+                                               : (remoteSegMouse.containsMouse ? palette.alternateBase : "transparent")
+
+                                        Label {
+                                            anchors.centerIn: parent
+                                            text: "Remote"
+                                            font.bold: remoteSeg.selected
+                                            color: remoteSeg.selected ? palette.highlightedText : palette.text
+                                        }
+
+                                        MouseArea {
+                                            id: remoteSegMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                if (settingsModalVM) settingsModalVM.setInferenceServerMode("remote")
+                                                if (!inferenceServerUrlField.text.trim()) {
+                                                    inferenceServerUrlField.forceActiveFocus()
+                                                }
+                                            }
+                                        }
+
+                                        ToolTip.visible: remoteSegMouse.containsMouse
+                                        ToolTip.delay: 400
+                                        ToolTip.text: "Connect to an external vii-inference server URL"
+                                    }
+
+                                    // Auto segment (placeholder, grayed out with tooltip)
+                                    Item {
+                                        id: autoSegWrapper
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+
+                                        Rectangle {
+                                            anchors.fill: parent
+                                            radius: 4
+                                            color: "transparent"
+                                            opacity: 0.42
+
+                                            Label {
+                                                anchors.centerIn: parent
+                                                text: "Auto"
+                                                color: palette.text
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            id: autoSegMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.ForbiddenCursor
+                                            // Intentionally no-op until auto failover is implemented.
+                                        }
+
+                                        ToolTip.visible: autoSegMouse.containsMouse
+                                        ToolTip.delay: 200
+                                        ToolTip.text: "Not implemented yet — automatically fall back to the local server when the remote server is down."
+                                    }
                                 }
                             }
 
-                            Connections {
-                                target: inferenceStatusVS
-                                function onPytorch_available_changed() {
-                                    settingsModelCombo.reloadModels()
+                            // Local mode details (saved remote URL preserved & visible as a quiet hint)
+                            ColumnLayout {
+                                visible: serverModelsCol.isLocalMode
+                                Layout.fillWidth: true
+                                spacing: 4
+
+                                Label {
+                                    text: "Managed automatically by Vii as a background subprocess."
+                                    font.pixelSize: 12
+                                    color: palette.text
+                                    opacity: 0.8
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
                                 }
-                                function onConnected_changed() {
-                                    settingsModelCombo.reloadModels()
+
+                                Label {
+                                    visible: serverModelsCol.savedRemoteUrl !== ""
+                                    text: "Saved remote URL: " + serverModelsCol.savedRemoteUrl
+                                    font.pixelSize: 11
+                                    color: palette.text
+                                    opacity: 0.65
+                                    elide: Text.ElideMiddle
+                                    Layout.fillWidth: true
                                 }
                             }
-                        }
 
-                        Button {
-                            text: "Load model"
-                            enabled: settingsModelList.count > 0 && settingsModelCombo.currentIndex >= 0
-                            onClicked: {
-                                let item = settingsModelList.get(settingsModelCombo.currentIndex)
-                                if (item) appVM.setModel(item.key)
+                            // Remote mode details (inline URL editor + Apply)
+                            ColumnLayout {
+                                visible: !serverModelsCol.isLocalMode
+                                Layout.fillWidth: true
+                                spacing: 6
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    TextField {
+                                        id: inferenceServerUrlField
+                                        Layout.fillWidth: true
+                                        placeholderText: "http://desk:8008"
+                                        text: settingsModalVM ? settingsModalVM.inferenceServerUrl : ""
+                                        onAccepted: {
+                                            if (settingsModalVM) settingsModalVM.setInferenceServerUrl(text)
+                                        }
+                                    }
+
+                                    Button {
+                                        readonly property string normalizedInput: inferenceServerUrlField.text.trim().replace(/\/+$/, "")
+                                        readonly property bool hasChanges: normalizedInput !== serverModelsCol.savedRemoteUrl
+                                        text: hasChanges ? "Apply" : "Reconnect"
+                                        enabled: normalizedInput !== "" || hasChanges
+                                        highlighted: hasChanges
+                                        onClicked: {
+                                            if (settingsModalVM) settingsModalVM.setInferenceServerUrl(inferenceServerUrlField.text)
+                                        }
+                                    }
+                                }
+
+                                Label {
+                                    text: serverModelsCol.missingRemoteUrl
+                                          ? "Enter a remote vii-inference server URL and click Apply to connect."
+                                          : "Connects to your external vii-inference server. The built-in local server is stopped while in Remote mode."
+                                    font.pixelSize: 11
+                                    color: serverModelsCol.missingRemoteUrl ? "#FFA726" : palette.text
+                                    opacity: serverModelsCol.missingRemoteUrl ? 1.0 : 0.72
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
                             }
                         }
                     }
 
-                    // ── Local VLM Runtime (llama-server) ──
+                    // Contextual divider showing which server the models below belong to
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: 1
+                            color: palette.mid
+                            opacity: 0.5
+                        }
+
+                        Label {
+                            font.pixelSize: 11
+                            font.bold: true
+                            color: palette.text
+                            opacity: 0.65
+                            text: {
+                                if (serverModelsCol.isLocalMode) return "MODELS ON LOCAL SERVER"
+                                let host = serverModelsCol.activeUrl ? serverModelsCol.activeUrl.replace(/^https?:\/\//, "") : ""
+                                return host ? ("MODELS ON " + host.toUpperCase()) : "MODELS ON REMOTE SERVER"
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: 1
+                            color: palette.mid
+                            opacity: 0.5
+                        }
+                    }
+
+                    // ── General VLM / Chat Card (model selector + llama-server runtime) ──
                     Rectangle {
-                        id: llamaRuntimeCard
+                        id: vlmCard
                         readonly property var rt: settingsModalVM && settingsModalVM.llamaRuntime ? settingsModalVM.llamaRuntime : ({})
                         readonly property bool hasData: !!rt.name
                         readonly property bool downloadable: !!rt.downloadable
@@ -331,169 +537,269 @@ Popup {
                         readonly property string rtError: (settingsModalVM ? settingsModalVM.llamaRuntimeErrorMessage : "") || rt.error_message || ""
 
                         Layout.fillWidth: true
-                        implicitHeight: llamaRtCol.implicitHeight + 20
-                        radius: 6
+                        implicitHeight: vlmCardCol.implicitHeight + 24
+                        radius: 8
                         color: palette.alternateBase
-                        border.color: installed ? "#4CAF50" : palette.mid
+                        border.color: palette.mid
                         border.width: 1
 
                         ColumnLayout {
-                            id: llamaRtCol
+                            id: vlmCardCol
                             anchors.fill: parent
-                            anchors.margins: 10
-                            spacing: 6
+                            anchors.margins: 12
+                            spacing: 10
 
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 8
 
                                 Label {
-                                    text: llamaRuntimeCard.downloadable
-                                          ? "VLM Runtime (llama-server · Vulkan)"
-                                          : "VLM Runtime (llama-server)"
+                                    text: "General VLM / Chat"
+                                    font.pixelSize: 14
                                     font.bold: true
                                     color: palette.text
                                     Layout.fillWidth: true
-                                    elide: Text.ElideRight
                                 }
 
                                 Label {
-                                    text: {
-                                        if (!llamaRuntimeCard.hasData) return "Unavailable"
-                                        if (llamaRuntimeCard.rtState === "downloading") {
-                                            let pct = Math.round((llamaRuntimeCard.rt.download_progress || 0) * 100)
-                                            return "Downloading " + pct + "%"
-                                        }
-                                        if (llamaRuntimeCard.installed) {
-                                            let ver = llamaRuntimeCard.rt.installed_version || llamaRuntimeCard.rt.version || ""
-                                            if (llamaRuntimeCard.rt.source === "managed")
-                                                return ver ? ("Installed · " + ver) : "Installed"
-                                            return "System package"
-                                        }
-                                        if (llamaRuntimeCard.rtState === "error") return "Error"
-                                        return llamaRuntimeCard.downloadable ? "Not installed" : "Not found on PATH"
-                                    }
                                     font.pixelSize: 12
-                                    font.bold: llamaRuntimeCard.installed || llamaRuntimeCard.rtState === "downloading"
+                                    font.bold: inferenceStatusVS && (inferenceStatusVS.model_state === "loaded" || inferenceStatusVS.model_state === "loading")
+                                    text: {
+                                        if (!inferenceStatusVS) return "Unknown"
+                                        let state = inferenceStatusVS.model_state
+                                        let key = inferenceStatusVS.model_key
+                                        if (state === "loaded" && key) return "Loaded · " + key
+                                        if (state === "loading") return "Loading..."
+                                        if (state === "unloaded") return "Unloaded"
+                                        return "Unknown"
+                                    }
                                     color: {
-                                        if (llamaRuntimeCard.rtState === "downloading") return "#FFA726"
-                                        if (llamaRuntimeCard.installed) return "#4CAF50"
-                                        if (llamaRuntimeCard.rtState === "error") return "#f44336"
-                                        return palette.text
+                                        if (!inferenceStatusVS) return "#888"
+                                        let state = inferenceStatusVS.model_state
+                                        if (state === "loaded") return "#4CAF50"
+                                        if (state === "loading") return "#FFA726"
+                                        return "#888"
                                     }
                                 }
                             }
 
-                            Label {
-                                visible: !llamaRuntimeCard.hasData
-                                text: "Connect to an inference server to inspect llama-server runtime availability."
-                                font.pixelSize: 11
-                                color: palette.text
-                                opacity: 0.7
-                                wrapMode: Text.WordWrap
+                            RowLayout {
                                 Layout.fillWidth: true
-                            }
+                                spacing: 10
 
-                            // Windows downloadable details
-                            Label {
-                                visible: llamaRuntimeCard.hasData && llamaRuntimeCard.downloadable
-                                text: {
-                                    let ver = llamaRuntimeCard.rt.installed_version || llamaRuntimeCard.rt.version || ""
-                                    let sz = llamaRuntimeCard.rt.approx_size_mb || 0
-                                    if (llamaRuntimeCard.installed && llamaRuntimeCard.rt.executable_path)
-                                        return "Vulkan GPU runtime (" + ver + ") · " + llamaRuntimeCard.rt.executable_path
-                                    return "Official llama.cpp Vulkan build (" + ver + ", ~" + sz + " MB). Required to run local GGUF VLMs."
-                                }
-                                font.pixelSize: 11
-                                color: palette.text
-                                opacity: 0.75
-                                wrapMode: Text.WordWrap
-                                Layout.fillWidth: true
-                            }
-
-                            // Linux / non-downloadable informational label
-                            Label {
-                                visible: llamaRuntimeCard.hasData && !llamaRuntimeCard.downloadable
-                                text: llamaRuntimeCard.installed
-                                      ? ("Using system binary: " + (llamaRuntimeCard.rt.executable_path || "llama-server"))
-                                      : (llamaRuntimeCard.rt.install_hint || "Install llama.cpp / llama-server via your system package manager so 'llama-server' is on PATH.")
-                                font.pixelSize: 11
-                                color: palette.text
-                                opacity: 0.75
-                                wrapMode: Text.WordWrap
-                                Layout.fillWidth: true
-                            }
-
-                            ColumnLayout {
-                                visible: llamaRuntimeCard.rtState === "downloading"
-                                Layout.fillWidth: true
-                                spacing: 4
-
-                                ProgressBar {
+                                ComboBox {
+                                    id: settingsModelCombo
                                     Layout.fillWidth: true
-                                    from: 0.0
-                                    to: 1.0
-                                    value: llamaRuntimeCard.rt.download_progress || 0.0
-                                    indeterminate: (llamaRuntimeCard.rt.total_bytes || 0) <= 0
+                                    model: ListModel { id: settingsModelList }
+                                    textRole: "displayName"
+                                    valueRole: "key"
+
+                                    function reloadModels() {
+                                        let models = appVM.getAvailableModels()
+                                        settingsModelList.clear()
+                                        for (let i = 0; i < models.length; i++) {
+                                            settingsModelList.append(models[i])
+                                        }
+                                        syncSelectedModel()
+                                    }
+
+                                    function syncSelectedModel() {
+                                        if (!settingsState) return
+                                        for (let j = 0; j < settingsModelList.count; j++) {
+                                            if (settingsModelList.get(j).key === settingsState.selected_model) {
+                                                settingsModelCombo.currentIndex = j
+                                                return
+                                            }
+                                        }
+                                    }
+
+                                    Component.onCompleted: reloadModels()
+
+                                    Connections {
+                                        target: settingsState
+                                        function onSelected_model_changed() {
+                                            settingsModelCombo.syncSelectedModel()
+                                        }
+                                    }
+
+                                    Connections {
+                                        target: inferenceStatusVS
+                                        function onPytorch_available_changed() {
+                                            settingsModelCombo.reloadModels()
+                                        }
+                                        function onConnected_changed() {
+                                            settingsModelCombo.reloadModels()
+                                        }
+                                    }
+                                }
+
+                                Button {
+                                    text: "Load model"
+                                    enabled: settingsModelList.count > 0 && settingsModelCombo.currentIndex >= 0
+                                    onClicked: {
+                                        let item = settingsModelList.get(settingsModelCombo.currentIndex)
+                                        if (item) appVM.setModel(item.key)
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                height: 1
+                                color: palette.mid
+                                opacity: 0.35
+                            }
+
+                            // Nested llama-server runtime status strip
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Label {
+                                        text: vlmCard.downloadable
+                                              ? "Runtime · llama-server (Vulkan)"
+                                              : "Runtime · llama-server"
+                                        font.pixelSize: 12
+                                        font.bold: true
+                                        color: palette.text
+                                        opacity: 0.9
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Label {
+                                        text: {
+                                            if (!vlmCard.hasData) return "Unavailable"
+                                            if (vlmCard.rtState === "downloading") {
+                                                let pct = Math.round((vlmCard.rt.download_progress || 0) * 100)
+                                                return "Downloading " + pct + "%"
+                                            }
+                                            if (vlmCard.installed) {
+                                                let ver = vlmCard.rt.installed_version || vlmCard.rt.version || ""
+                                                if (vlmCard.rt.source === "managed")
+                                                    return ver ? ("Installed · " + ver) : "Installed"
+                                                return "System package"
+                                            }
+                                            if (vlmCard.rtState === "error") return "Error"
+                                            return vlmCard.downloadable ? "Not installed" : "Not found on PATH"
+                                        }
+                                        font.pixelSize: 12
+                                        font.bold: vlmCard.installed || vlmCard.rtState === "downloading"
+                                        color: {
+                                            if (vlmCard.rtState === "downloading") return "#FFA726"
+                                            if (vlmCard.installed) return "#4CAF50"
+                                            if (vlmCard.rtState === "error") return "#f44336"
+                                            return palette.text
+                                        }
+                                    }
                                 }
 
                                 Label {
+                                    visible: !vlmCard.hasData
+                                    text: "Connect to an inference server to inspect llama-server runtime availability."
+                                    font.pixelSize: 11
+                                    color: palette.text
+                                    opacity: 0.7
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+
+                                Label {
+                                    visible: vlmCard.hasData && vlmCard.downloadable
                                     text: {
-                                        let dlMb = ((llamaRuntimeCard.rt.downloaded_bytes || 0) / 1048576).toFixed(1)
-                                        let totMb = ((llamaRuntimeCard.rt.total_bytes || 0) / 1048576).toFixed(1)
-                                        if ((llamaRuntimeCard.rt.total_bytes || 0) > 0)
-                                            return dlMb + " / " + totMb + " MiB"
-                                        return "Starting download..."
+                                        let ver = vlmCard.rt.installed_version || vlmCard.rt.version || ""
+                                        let sz = vlmCard.rt.approx_size_mb || 0
+                                        if (vlmCard.installed && vlmCard.rt.executable_path)
+                                            return "Vulkan GPU runtime (" + ver + ") · " + vlmCard.rt.executable_path
+                                        return "Official llama.cpp Vulkan build (" + ver + ", ~" + sz + " MB). Required to run local GGUF VLMs."
                                     }
                                     font.pixelSize: 11
                                     color: palette.text
                                     opacity: 0.75
+                                    wrapMode: Text.WordWrap
                                     Layout.fillWidth: true
                                 }
-                            }
 
-                            Label {
-                                visible: llamaRuntimeCard.rtError !== ""
-                                text: llamaRuntimeCard.rtError
-                                font.pixelSize: 11
-                                color: "#f44336"
-                                wrapMode: Text.WordWrap
-                                Layout.fillWidth: true
-                            }
-
-                            RowLayout {
-                                visible: llamaRuntimeCard.hasData && llamaRuntimeCard.downloadable
-                                Layout.fillWidth: true
-                                spacing: 8
-
-                                Button {
-                                    text: llamaRuntimeCard.rtState === "error" ? "Retry Download" : "Download Vulkan Runtime"
-                                    visible: !llamaRuntimeCard.installed && llamaRuntimeCard.rtState !== "downloading"
-                                    onClicked: settingsModalVM.downloadLlamaRuntime()
+                                Label {
+                                    visible: vlmCard.hasData && !vlmCard.downloadable
+                                    text: vlmCard.installed
+                                          ? ("Using system binary: " + (vlmCard.rt.executable_path || "llama-server"))
+                                          : (vlmCard.rt.install_hint || "Install llama.cpp / llama-server via your system package manager so 'llama-server' is on PATH.")
+                                    font.pixelSize: 11
+                                    color: palette.text
+                                    opacity: 0.75
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
                                 }
 
-                                Button {
-                                    text: "Cancel"
-                                    visible: llamaRuntimeCard.rtState === "downloading"
-                                    onClicked: settingsModalVM.cancelLlamaRuntimeDownload()
+                                ColumnLayout {
+                                    visible: vlmCard.rtState === "downloading"
+                                    Layout.fillWidth: true
+                                    spacing: 4
+
+                                    ProgressBar {
+                                        Layout.fillWidth: true
+                                        from: 0.0
+                                        to: 1.0
+                                        value: vlmCard.rt.download_progress || 0.0
+                                        indeterminate: (vlmCard.rt.total_bytes || 0) <= 0
+                                    }
+
+                                    Label {
+                                        text: {
+                                            let dlMb = ((vlmCard.rt.downloaded_bytes || 0) / 1048576).toFixed(1)
+                                            let totMb = ((vlmCard.rt.total_bytes || 0) / 1048576).toFixed(1)
+                                            if ((vlmCard.rt.total_bytes || 0) > 0)
+                                                return dlMb + " / " + totMb + " MiB"
+                                            return "Starting download..."
+                                        }
+                                        font.pixelSize: 11
+                                        color: palette.text
+                                        opacity: 0.75
+                                        Layout.fillWidth: true
+                                    }
                                 }
 
-                                Button {
-                                    text: "Delete"
-                                    visible: llamaRuntimeCard.installed && llamaRuntimeCard.rt.source === "managed" && llamaRuntimeCard.rtState !== "downloading"
-                                    onClicked: settingsModalVM.deleteLlamaRuntime()
+                                Label {
+                                    visible: vlmCard.rtError !== ""
+                                    text: vlmCard.rtError
+                                    font.pixelSize: 11
+                                    color: "#f44336"
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
                                 }
 
-                                Item { Layout.fillWidth: true }
+                                RowLayout {
+                                    visible: vlmCard.hasData && vlmCard.downloadable
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Button {
+                                        text: vlmCard.rtState === "error" ? "Retry Download" : "Download Vulkan Runtime"
+                                        visible: !vlmCard.installed && vlmCard.rtState !== "downloading"
+                                        onClicked: settingsModalVM.downloadLlamaRuntime()
+                                    }
+
+                                    Button {
+                                        text: "Cancel"
+                                        visible: vlmCard.rtState === "downloading"
+                                        onClicked: settingsModalVM.cancelLlamaRuntimeDownload()
+                                    }
+
+                                    Button {
+                                        text: "Delete"
+                                        visible: vlmCard.installed && vlmCard.rt.source === "managed" && vlmCard.rtState !== "downloading"
+                                        onClicked: settingsModalVM.deleteLlamaRuntime()
+                                    }
+
+                                    Item { Layout.fillWidth: true }
+                                }
                             }
                         }
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 1
-                        color: palette.mid
-                        opacity: 0.6
                     }
 
                     // ── Speech-to-Text (ASR) ──
@@ -503,7 +809,7 @@ Popup {
 
                         Label {
                             text: "Speech-to-Text (ASR)"
-                            font.pixelSize: 15
+                            font.pixelSize: 14
                             font.bold: true
                             color: palette.text
                             Layout.fillWidth: true
@@ -519,9 +825,10 @@ Popup {
                     }
 
                     Label {
-                        text: "Download models onto the inference server first, then set one active for desktop dictation, phone calls, and file transcription."
+                        text: "Download models onto the active inference server, then set one active for desktop dictation, phone calls, and file transcription."
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
+                        font.pixelSize: 12
                         color: palette.text
                         opacity: 0.8
                     }
@@ -556,7 +863,7 @@ Popup {
 
                             Layout.fillWidth: true
                             implicitHeight: asrCardCol.implicitHeight + 20
-                            radius: 6
+                            radius: 8
                             color: palette.alternateBase
                             border.color: isActive ? "#4CAF50" : palette.mid
                             border.width: isActive ? 2 : 1
@@ -784,6 +1091,35 @@ Popup {
                     }
                 }
 
+                // ── Saved recordings retention ──
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 12
+
+                    Label {
+                        text: "Saved Recordings"
+                        font.bold: true
+                        color: palette.text
+                    }
+
+                    SpinBox {
+                        id: maxSavedRecordingsSpin
+                        from: 0
+                        to: 10000
+                        editable: true
+                        value: settingsModalVM ? settingsModalVM.maxSavedRecordings : 100
+                        onValueModified: {
+                            if (settingsModalVM) settingsModalVM.setMaxSavedRecordings(value)
+                        }
+                    }
+
+                    Label {
+                        text: "per source (0 = unlimited)"
+                        color: palette.placeholderText
+                        Layout.fillWidth: true
+                    }
+                }
+
                 RowLayout {
                     spacing: 12
 
@@ -989,101 +1325,6 @@ Popup {
                         color: palette.text
                     }
                 }
-            }
-
-            // ── Server section ──
-            ColumnLayout {
-                spacing: 16
-
-                Label {
-                    text: "Server"
-                    font.pixelSize: 18
-                    font.bold: true
-                    color: palette.text
-                }
-
-                Label {
-                    text: "Leave the remote URL empty to automatically run the built-in local inference server. Set a remote address (e.g. WSL or another machine) to connect externally instead."
-                    wrapMode: Text.WordWrap
-                    Layout.fillWidth: true
-                    color: palette.text
-                }
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: serverModeCol.implicitHeight + 16
-                    radius: 6
-                    color: palette.alternateBase
-                    border.color: palette.mid
-                    border.width: 1
-
-                    ColumnLayout {
-                        id: serverModeCol
-                        anchors.fill: parent
-                        anchors.margins: 8
-                        spacing: 4
-
-                        Label {
-                            property bool isLocal: settingsModalVM ? settingsModalVM.usingLocalServer : true
-                            text: isLocal
-                                  ? "Mode: Built-in local server"
-                                  : "Mode: Remote inference server"
-                            font.bold: true
-                            color: palette.text
-                        }
-
-                        Label {
-                            property bool connected: inferenceStatusVS ? inferenceStatusVS.connected : false
-                            text: (connected ? "Connected · " : "Disconnected · ")
-                                  + (settingsModalVM ? settingsModalVM.activeServerUrl : "")
-                            font.pixelSize: 12
-                            color: connected ? "#4CAF50" : "#f44336"
-                            wrapMode: Text.WordWrap
-                            Layout.fillWidth: true
-                        }
-                    }
-                }
-
-                GridLayout {
-                    columns: 2
-                    columnSpacing: 12
-                    Layout.fillWidth: true
-
-                    Label { text: "Remote Server URL"; color: palette.text }
-                    TextField {
-                        id: inferenceServerUrlField
-                        Layout.fillWidth: true
-                        placeholderText: "Empty = built-in local server (or e.g. http://localhost:8008)"
-                        text: settingsModalVM ? settingsModalVM.inferenceServerUrl : ""
-                        onAccepted: {
-                            if (settingsModalVM) settingsModalVM.setInferenceServerUrl(text)
-                        }
-                    }
-                }
-
-                RowLayout {
-                    spacing: 10
-
-                    Button {
-                        text: "Apply"
-                        onClicked: {
-                            if (settingsModalVM) settingsModalVM.setInferenceServerUrl(inferenceServerUrlField.text)
-                        }
-                    }
-
-                    Button {
-                        text: "Use Built-in Local"
-                        enabled: settingsModalVM ? !settingsModalVM.usingLocalServer : false
-                        onClicked: {
-                            inferenceServerUrlField.text = ""
-                            if (settingsModalVM) settingsModalVM.setInferenceServerUrl("")
-                        }
-                    }
-
-                    Item { Layout.fillWidth: true }
-                }
-
-                Item { Layout.fillHeight: true }
             }
         }
     }

@@ -323,3 +323,121 @@ class TestConfigDirOverride:
         custom = tmp_path / "isolated-cfg"
         monkeypatch.setenv("VII_CONFIG_DIR", str(custom))
         assert resolve_config_dir() == custom
+
+
+class TestInferenceServerModeSwitching:
+    def test_normalize_mode_and_legacy_fallback(self):
+        from assistant.model.app_config import normalize_inference_server_mode
+
+        assert (
+            normalize_inference_server_mode("local", fallback_url="http://desk:8008")
+            == "local"
+        )
+        assert normalize_inference_server_mode("remote", fallback_url="") == "remote"
+        assert normalize_inference_server_mode("REMOTE", fallback_url="") == "remote"
+        # Legacy config without inference_server_mode infers from URL
+        assert (
+            normalize_inference_server_mode(None, fallback_url="http://desk:8008")
+            == "remote"
+        )
+        assert (
+            normalize_inference_server_mode("", fallback_url="http://desk:8008")
+            == "remote"
+        )
+        assert normalize_inference_server_mode(None, fallback_url="") == "local"
+        # Unimplemented mode falls back cleanly
+        assert normalize_inference_server_mode("auto", fallback_url="") == "local"
+
+    def test_switching_local_and_remote_preserves_remote_url(self, monkeypatch):
+        from sivkit.storage.in_memory_store import InMemoryStore
+
+        from assistant.facade import Facade
+        from assistant.inference_client import InferenceServerClient
+        from assistant.model.app_config import ViiConfig
+
+        class _FakeSupervisor:
+            def __init__(self) -> None:
+                self.started = 0
+                self.stopped = 0
+
+            def ensure_started(self) -> str:
+                self.started += 1
+                return "http://127.0.0.1:8123"
+
+            def stop(self) -> None:
+                self.stopped += 1
+
+        f = object.__new__(Facade)
+        f._app = None
+        f._config_store = InMemoryStore()
+        f._config_store.insert_one(
+            ViiConfig(
+                inference_server_mode="remote",
+                inference_server_url="http://desk:8008",
+            )
+        )
+        sup = _FakeSupervisor()
+        f._local_inference = sup
+        f._last_inference_target = None
+        f.inference_client = InferenceServerClient(base_url="http://desk:8008")
+
+        # 1. Remote mode uses saved URL and stops local supervisor
+        assert f.sync_inference_server() == "http://desk:8008"
+        assert f.inference_client.base_url == "http://desk:8008"
+        assert sup.stopped == 1
+        assert sup.started == 0
+
+        # 2. Switching to local starts managed local process while keeping saved URL
+        cfg = f.get_config()
+        cfg.inference_server_mode = "local"
+        f.update_config(cfg)
+        assert f.sync_inference_server() == "http://127.0.0.1:8123"
+        assert f.inference_client.base_url == "http://127.0.0.1:8123"
+        assert f.get_config().inference_server_url == "http://desk:8008"
+        assert sup.started == 1
+
+        # 3. Switching back to remote immediately reuses the preserved URL
+        cfg = f.get_config()
+        cfg.inference_server_mode = "remote"
+        f.update_config(cfg)
+        assert f.sync_inference_server() == "http://desk:8008"
+        assert f.inference_client.base_url == "http://desk:8008"
+        assert sup.stopped == 2
+
+    def test_acp_resolve_inference_url_respects_local_mode(self, tmp_path, monkeypatch):
+        import json
+
+        from assistant.acp import agent as acp_agent
+
+        cfg_path = tmp_path / "config.json"
+        monkeypatch.setattr(acp_agent, "DEFAULT_VII_CONFIG_PATH", cfg_path)
+        monkeypatch.delenv("VII_INFERENCE_URL", raising=False)
+
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "inference_server_mode": "local",
+                    "inference_server_url": "http://desk:8008",
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert acp_agent.resolve_inference_url() == acp_agent.DEFAULT_INFERENCE_URL
+
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "inference_server_mode": "remote",
+                    "inference_server_url": "http://desk:8008/",
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert acp_agent.resolve_inference_url() == "http://desk:8008"
+
+        # Legacy config with no mode field still honors non-empty URL
+        cfg_path.write_text(
+            json.dumps({"inference_server_url": "http://desk:8008"}),
+            encoding="utf-8",
+        )
+        assert acp_agent.resolve_inference_url() == "http://desk:8008"

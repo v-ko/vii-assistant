@@ -23,8 +23,10 @@ from assistant.actions.phone import (
 )
 from assistant.actions.terminal import (
     set_hotkey,
+    set_inference_server_mode,
     set_inference_server_url,
     set_input_device,
+    set_max_saved_recordings,
     set_settings_modal_visible,
 )
 from assistant.constants import RECORDINGS_DIR
@@ -58,8 +60,10 @@ class SettingsModalViewModel(QObject):
     sample_file_progress_changed = Signal()
     available_input_devices_changed = Signal()
     selected_input_device_index_changed = Signal()
+    max_saved_recordings_changed = Signal()
     phone_account_changed = Signal()
     pairing_qr_changed = Signal()
+    inference_server_mode_changed = Signal()
     inference_server_url_changed = Signal()
     active_server_url_changed = Signal()
     using_local_server_changed = Signal()
@@ -79,6 +83,9 @@ class SettingsModalViewModel(QObject):
         vs = app_state.settings_modal_VS
         vs.visible_changed.connect(self.visible_changed)
         vs.phone_section_vs.account_changed.connect(self.phone_account_changed)
+        vs.server_section_vs.inference_server_mode_changed.connect(
+            self.inference_server_mode_changed
+        )
         vs.server_section_vs.inference_server_url_changed.connect(
             self.inference_server_url_changed
         )
@@ -111,6 +118,9 @@ class SettingsModalViewModel(QObject):
         )
         vs.transcription_section_vs.selected_input_device_changed.connect(
             self._on_selected_device_changed
+        )
+        vs.transcription_section_vs.max_saved_recordings_changed.connect(
+            self.max_saved_recordings_changed
         )
         vs.visible_changed.connect(self._on_visible_changed)
 
@@ -176,6 +186,12 @@ class SettingsModalViewModel(QObject):
                 return i + 1  # +1 because index 0 is "System Default"
         return 0
 
+    @Property(int, notify=max_saved_recordings_changed)
+    def maxSavedRecordings(self) -> int:
+        return (
+            vii.app.view_state.settings_modal_VS.transcription_section_vs.max_saved_recordings
+        )
+
     @Property("QVariantMap", notify=phone_account_changed)
     def phoneAccount(self) -> dict:
         return vii.app.view_state.settings_modal_VS.phone_section_vs.account
@@ -186,6 +202,12 @@ class SettingsModalViewModel(QObject):
         text = vii.app.view_state.phone_VS.pairing_text
         return segno.make_qr(text).png_data_uri(scale=4) if text else ""
 
+    @Property(str, notify=inference_server_mode_changed)
+    def inferenceServerMode(self) -> str:
+        return (
+            vii.app.view_state.settings_modal_VS.server_section_vs.inference_server_mode
+        )
+
     @Property(str, notify=inference_server_url_changed)
     def inferenceServerUrl(self) -> str:
         return (
@@ -194,16 +216,11 @@ class SettingsModalViewModel(QObject):
 
     @Property(str, notify=active_server_url_changed)
     def activeServerUrl(self) -> str:
-        return (
-            vii.app.view_state.settings_modal_VS.server_section_vs.active_server_url
-            or vii.inference_client.base_url
-        )
+        return vii.app.view_state.settings_modal_VS.server_section_vs.active_server_url
 
     @Property(bool, notify=using_local_server_changed)
     def usingLocalServer(self) -> bool:
-        return (
-            vii.app.view_state.settings_modal_VS.server_section_vs.using_local_server
-        )
+        return vii.app.view_state.settings_modal_VS.server_section_vs.using_local_server
 
     @Property(str, notify=push_test_status_changed)
     def pushTestStatus(self) -> str:
@@ -281,6 +298,17 @@ class SettingsModalViewModel(QObject):
         set_input_device(device_id)
 
     @Slot(str)
+    def setInferenceServerMode(self, mode: str) -> None:
+        set_inference_server_mode(mode)
+        refresh_asr_models(check_server_status=True).catch(
+            lambda exc: log.warning("refresh_asr_models failed: %s", exc)
+        )
+        refresh_llama_runtime().catch(
+            lambda exc: log.warning("refresh_llama_runtime failed: %s", exc)
+        )
+        ensure_asr_models_polling()
+
+    @Slot(str)
     def setInferenceServerUrl(self, url: str) -> None:
         set_inference_server_url(url)
         refresh_asr_models(check_server_status=True).catch(
@@ -289,6 +317,7 @@ class SettingsModalViewModel(QObject):
         refresh_llama_runtime().catch(
             lambda exc: log.warning("refresh_llama_runtime failed: %s", exc)
         )
+        ensure_asr_models_polling()
 
     @Slot(str, str)
     def setHotkey(self, action_name: str, shortcut: str) -> None:
@@ -358,6 +387,10 @@ class SettingsModalViewModel(QObject):
         """Open the recordings folder in the system file manager."""
         RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(RECORDINGS_DIR)))
+
+    @Slot(int)
+    def setMaxSavedRecordings(self, count: int) -> None:
+        set_max_saved_recordings(count)
 
     @Slot()
     def refreshAsrModels(self) -> None:

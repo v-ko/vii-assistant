@@ -71,7 +71,7 @@ CACHE_DIR = (
 LOGS_DIR = APP_DATA_DIR / "logs"
 RECORDINGS_DIR = APP_DATA_DIR / "transcription_recordings"
 CHAT_BLOBS_DIR = APP_DATA_DIR / "chat_blobs"
-MAX_SAVED_RECORDINGS = 5
+MAX_SAVED_RECORDINGS = 100
 
 # Experiment configs (project root level)
 EXPERIMENTS_DIR = BUNDLE_ROOT / "experiments"

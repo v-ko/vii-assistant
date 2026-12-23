@@ -148,6 +148,14 @@ class PhoneDictationService:
     def is_listening(self) -> bool:
         return self._active is not None and self._active.accepting_audio
 
+    @property
+    def max_saved_recordings(self) -> int:
+        return self._max_saved_recordings
+
+    @max_saved_recordings.setter
+    def max_saved_recordings(self, value: int) -> None:
+        self._max_saved_recordings = max(0, int(value))
+
     def attach_audio_stream(self) -> int:
         self._next_stream_id += 1
         stream_id = self._next_stream_id

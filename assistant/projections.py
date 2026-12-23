@@ -86,7 +86,7 @@ def project_config(
     server_vs=None,
     hotkeys_vs=None,
     *,
-    active_server_url: str = "",
+    active_server_url: str | None = None,
 ) -> None:
     """Project AppConfig changes onto view states.
 
@@ -98,13 +98,20 @@ def project_config(
 
     # Transcription settings
     transcription_vs.selected_input_device = cfg.transcription.get("input_device", "")
+    transcription_vs.max_saved_recordings = cfg.max_saved_recordings
 
     phone_vs.account = cfg.phone
 
     if server_vs is not None:
+        from assistant.model.app_config import normalize_inference_server_mode
+
+        mode = normalize_inference_server_mode(
+            cfg.inference_server_mode, fallback_url=cfg.inference_server_url
+        )
+        server_vs.inference_server_mode = mode
         server_vs.inference_server_url = cfg.inference_server_url
-        server_vs.using_local_server = not bool(cfg.inference_server_url)
-        if active_server_url:
+        server_vs.using_local_server = mode == "local"
+        if active_server_url is not None:
             server_vs.active_server_url = active_server_url
 
     if hotkeys_vs is not None:
@@ -165,7 +172,9 @@ def project_llama_runtime(
     payload: dict, runtime_vs, *, clear_error: bool = True
 ) -> None:
     """Project /runtimes/llama-server response onto LlamaRuntimeSectionViewState."""
-    runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else payload
+    runtime = (
+        payload.get("runtime") if isinstance(payload.get("runtime"), dict) else payload
+    )
     if isinstance(runtime, dict):
         runtime_vs.runtime = dict(runtime)
     if clear_error:

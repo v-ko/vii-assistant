@@ -18,7 +18,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
-from PySide6.QtCore import QByteArray, QIODevice, QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import (
+    QByteArray,
+    QIODevice,
+    QObject,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+    Slot,
+)
 from PySide6.QtMultimedia import QAudioFormat, QAudioSource, QMediaDevices, QtAudio
 
 from assistant.actions.recording import set_recording_active, set_recording_arming
@@ -303,6 +312,7 @@ class AudioRecordingService(QObject):
         chunk_duration_s: int,
         overlap_duration_s: int,
         selected_device_id: str = "",
+        max_saved_recordings: int = MAX_SAVED_RECORDINGS,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -319,7 +329,7 @@ class AudioRecordingService(QObject):
         self._recorder = WavRecorder(
             RECORDINGS_DIR,
             prefix="recording_",
-            max_saved=MAX_SAVED_RECORDINGS,
+            max_saved=max_saved_recordings,
             sample_rate=SAMPLE_RATE,
             channels=CHANNELS,
             sample_width=SAMPLE_SIZE_BYTES,
@@ -376,6 +386,14 @@ class AudioRecordingService(QObject):
     def is_armed(self) -> bool:
         """True once the microphone has delivered its first audio samples."""
         return self._armed
+
+    @property
+    def max_saved_recordings(self) -> int:
+        return self._recorder.max_saved
+
+    @max_saved_recordings.setter
+    def max_saved_recordings(self, value: int) -> None:
+        self._recorder.max_saved = value
 
     def warmup(self) -> None:
         """Pre-load the audio backend on the capture thread."""

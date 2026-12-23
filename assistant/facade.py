@@ -10,7 +10,7 @@ from sivkit.storage.origin import Origin
 
 from assistant.constants import AGENTS_DIR, EXPERIMENTS_DIR
 from assistant.inference_client import InferenceServerClient
-from assistant.model.app_config import ViiConfig
+from assistant.model.app_config import ViiConfig, normalize_inference_server_mode
 from assistant.model.experiment_config import ExperimentConfig
 from assistant.projections import (
     project_config,
@@ -71,12 +71,16 @@ class Facade:
         )
         self._session_manager = None
         self._local_inference: LocalInferenceSupervisor | None = None
-        self._last_configured_inference_url: str | None = None
+        self._last_inference_target: tuple[str, str] | None = None
         from assistant.constants import INFERENCE_HTTP_BASE
 
-        self.inference_client = InferenceServerClient(
-            base_url=self.get_config().inference_server_url or INFERENCE_HTTP_BASE
+        cfg = self.get_config()
+        initial_url = (
+            cfg.inference_server_url
+            if cfg.inference_server_mode == "remote" and cfg.inference_server_url
+            else INFERENCE_HTTP_BASE
         )
+        self.inference_client = InferenceServerClient(base_url=initial_url)
         self._active_agent: str | None = None
 
     def _load_config(self) -> None:
@@ -98,6 +102,10 @@ class Facade:
             inference_url = (
                 os.environ.get("VII_ASSISTANT_SERVER", "").strip().rstrip("/")
             )
+        inference_mode = normalize_inference_server_mode(
+            config_data.get("inference_server_mode"),
+            fallback_url=inference_url,
+        )
         entity = ViiConfig(
             capture_screen=config_data.get("capture_screen", ""),
             selected_model=config_data.get("selected_model", ""),
@@ -112,6 +120,7 @@ class Facade:
                 **(config_data.get("phone") or {}),
             },
             agent_defaults=config_data.get("agent_defaults", {}),
+            inference_server_mode=inference_mode,
             inference_server_url=inference_url,
             hotkeys={
                 **DEFAULT_HOTKEYS,
@@ -151,16 +160,20 @@ class Facade:
     def sync_inference_server(self) -> str:
         """Ensure the built-in local inference server matches current config.
 
-        When ``cfg.inference_server_url`` is empty, starts (or keeps) the
-        managed local server and points ``inference_client`` at it.
-        When non-empty, stops the managed local server (if running) and
-        points ``inference_client`` at the configured remote URL.
+        When ``cfg.inference_server_mode == "local"``, starts (or keeps) the
+        managed local server and points ``inference_client`` at it while
+        preserving any saved ``cfg.inference_server_url``.
+        When ``"remote"``, stops the managed local server (if running) and
+        points ``inference_client`` at ``cfg.inference_server_url``.
         """
         cfg = self.get_config()
-        configured = (cfg.inference_server_url or "").strip().rstrip("/")
-        if configured:
+        configured_url = (cfg.inference_server_url or "").strip().rstrip("/")
+        mode = normalize_inference_server_mode(
+            cfg.inference_server_mode, fallback_url=configured_url
+        )
+        if mode == "remote":
             self.stop_local_inference()
-            target_url = configured
+            target_url = configured_url
         else:
             if self._local_inference is None:
                 from assistant.constants import LOGS_DIR
@@ -170,13 +183,15 @@ class Facade:
                 )
             target_url = self._local_inference.ensure_started()
 
-        self._last_configured_inference_url = configured
+        self._last_inference_target = (mode, configured_url)
         if self.inference_client.base_url != target_url:
             self.inference_client.base_url = target_url
+            self.inference_client._set_status(False, "unknown", "")
         if self._app is not None:
             server_vs = self._app.view_state.settings_modal_VS.server_section_vs
+            server_vs.inference_server_mode = mode
             server_vs.active_server_url = target_url
-            server_vs.using_local_server = not bool(configured)
+            server_vs.using_local_server = mode == "local"
             self._app.app_view_model.server_host_changed.emit()
         return target_url
 
@@ -354,14 +369,20 @@ class Facade:
 
         def _on_config_changed(delta: Delta, origin: Origin | None = None) -> None:
             cfg = self.get_config()
-            configured = (cfg.inference_server_url or "").strip().rstrip("/")
+            configured_url = (cfg.inference_server_url or "").strip().rstrip("/")
+            mode = normalize_inference_server_mode(
+                cfg.inference_server_mode, fallback_url=configured_url
+            )
+            target_key = (mode, configured_url)
             if (
-                self._last_configured_inference_url is not None
-                and configured != self._last_configured_inference_url
+                self._last_inference_target is not None
+                and target_key != self._last_inference_target
             ):
-                self.sync_inference_server()
-                reset_asr_models(settings_modal_vs.asr_models_section_vs)
-                reset_llama_runtime(settings_modal_vs.llama_runtime_section_vs)
+                prev_url = self.inference_client.base_url
+                new_url = self.sync_inference_server()
+                if new_url != prev_url:
+                    reset_asr_models(settings_modal_vs.asr_models_section_vs)
+                    reset_llama_runtime(settings_modal_vs.llama_runtime_section_vs)
             project_config(
                 cfg,
                 settings_state,

@@ -43,6 +43,14 @@ class WavRecorder:
     def path(self) -> Path | None:
         return self._path
 
+    @property
+    def max_saved(self) -> int:
+        return self._max_saved
+
+    @max_saved.setter
+    def max_saved(self, value: int) -> None:
+        self._max_saved = max(0, int(value))
+
     def open(self) -> Path | None:
         self.close()
         self._path = None
