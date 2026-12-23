@@ -1065,17 +1065,21 @@ class VisualWorkflowRunner:
                         )
                         extracted_bboxes_this_frame.append(bb)
                         if post is None:
+                            if list(bb) not in memory.extracted_bboxes_this_frame:
+                                memory.extracted_bboxes_this_frame.append(list(bb))
                             memory.last_action = f"extract({list(bb)})"
                             memory.last_outcome = (
                                 "Extraction returned empty/invalid post"
                             )
-                            no_progress_reason = "Selected bbox did not yield a readable post — pick a clearer card or scroll."
+                            no_progress_reason = "Selected bbox did not yield a readable post — pick a clearer card below it or scroll down."
                         elif _is_duplicate_post(post, collected, seen_keys):
+                            if list(bb) not in memory.extracted_bboxes_this_frame:
+                                memory.extracted_bboxes_this_frame.append(list(bb))
                             memory.last_action = f"extract({list(bb)})"
                             memory.last_outcome = f"Duplicate post skipped ({post.post_id or post.title[:30]})"
                             no_progress_reason = (
                                 f"Post '{post.title[:40]}' was already collected in an earlier frame — "
-                                "choose a different unseen post or scroll down."
+                                "choose a different unseen post below it or scroll down."
                             )
                         else:
                             ext_seq = self._next_seq()

@@ -949,7 +949,10 @@ async def test_replay_step_privileged_preserves_plan_frame_action_memory_block(
         run_id=run_id,
         seq=9,
         step_name="plan_frame_action",
-        prompt_text=f"OLD PLANNER TEMPLATE\n\n{memory_block}",
+        prompt_text=(
+            "OLD PLANNER TEMPLATE referencing COMPACT MEMORY STATE below.\n\n"
+            f"{memory_block}"
+        ),
         response_text='{"action": "extract", "bbox": [242, 80, 703, 234], "reason": "bad tail"}',
         result_text="extract [242, 80, 703, 234]",
         input_attachments=[blob],
@@ -992,17 +995,39 @@ async def test_replay_step_privileged_preserves_plan_frame_action_memory_block(
     )
     archive.close()
 
-    assert seen_prompts and "COMPACT MEMORY STATE" in seen_prompts[0]
+    assert seen_prompts and "COMPACT MEMORY STATE (" in seen_prompts[0]
+    assert (
+        "OLD PLANNER TEMPLATE" not in seen_prompts[0]
+    )  # no duplicated prompt instructions
     assert "Prior-frame content above y≈240" in seen_prompts[0]
     assert res["privileged"]["passed"] is True
 
     ex = store.get_example(res["registered_example_id"])
     assert ex is not None
-    assert ex.prompt_override.startswith("COMPACT MEMORY STATE")
+    assert ex.prompt_override.startswith("COMPACT MEMORY STATE (")
     composed = compose_example_prompt(
         "plan_frame_action", "NEW CANDIDATE PLANNER", ex.prompt_override
     )
-    assert composed.startswith("NEW CANDIDATE PLANNER\n\nCOMPACT MEMORY STATE")
+    assert composed.startswith("NEW CANDIDATE PLANNER\n\nCOMPACT MEMORY STATE (")
+
+    # Also verify no-op scroll (|anchor_y - target_y| < 30) gives actionable feedback instead of malformed JSON
+    from assistant.visual.models import CompactMemoryState
+    from assistant.visual.steps import plan_frame_action
+
+    class _NoopScrollVlm:
+        async def generate(self, messages, images, **kw):
+            return {
+                "status": "success",
+                "text": '{"action": "scroll", "anchor_y": 79, "target_y": 80, "reason": "tiny"}',
+            }
+
+    noop_act, _ = await plan_frame_action(
+        _NoopScrollVlm(),  # type: ignore[arg-type]
+        frame,
+        CompactMemoryState(goal="test", target_posts=5),
+    )
+    assert not noop_act.parse_ok
+    assert "No-op scroll" in noop_act.reason
 
 
 @pytest.mark.asyncio

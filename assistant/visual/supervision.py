@@ -336,10 +336,15 @@ async def replay_step_privileged(
     active_policy = policy or PolicyRegistry().get_active()
     memory_block = ""
     if unit.subtask == "plan_frame_action":
-        marker = "COMPACT MEMORY STATE"
-        idx = unit.prompt_text.find(marker)
-        if idx >= 0:
-            memory_block = unit.prompt_text[idx:].strip()
+        snap_mem = str((unit.tool_arguments or {}).get("memory_snapshot") or "").strip()
+        if snap_mem.startswith("COMPACT MEMORY STATE"):
+            memory_block = snap_mem
+        else:
+            # Match the actual memory header (not the instruction phrase "and COMPACT MEMORY STATE below")
+            marker = "COMPACT MEMORY STATE ("
+            idx = unit.prompt_text.rfind(marker)
+            if idx >= 0:
+                memory_block = unit.prompt_text[idx:].strip()
 
     if unit.subtask == "locate_element":
         base_prompt = unit.prompt_text

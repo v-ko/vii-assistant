@@ -707,18 +707,32 @@ async def plan_frame_action(
     if parsed is None or not valid:
         err_reason = "Malformed or incomplete planner action JSON"
         raw_obj = _extract_json_obj(raw_text)
-        if (
-            isinstance(raw_obj, dict)
-            and str(raw_obj.get("action", "")).lower() == "extract"
-        ):
-            raw_bb = raw_obj.get("bbox") or raw_obj.get("bbox_2d")
-            if isinstance(raw_bb, (list, tuple)) and len(raw_bb) == 4:
+        if isinstance(raw_obj, dict):
+            raw_act = str(raw_obj.get("action", "")).lower()
+            if raw_act == "extract":
+                raw_bb = raw_obj.get("bbox") or raw_obj.get("bbox_2d")
+                if isinstance(raw_bb, (list, tuple)) and len(raw_bb) == 4:
+                    try:
+                        x1, y1, x2, y2 = (int(round(float(v))) for v in raw_bb)
+                        if x2 <= x1 or y2 <= y1:
+                            err_reason = (
+                                f"Degenerate zero-area bbox [{x1},{y1},{x2},{y2}] "
+                                "(y2<=y1 or x2<=x1) — do NOT extract here; scroll down instead."
+                            )
+                    except (TypeError, ValueError):
+                        pass
+            elif (
+                raw_act == "scroll"
+                and raw_obj.get("anchor_y") is not None
+                and raw_obj.get("target_y") is not None
+            ):
                 try:
-                    x1, y1, x2, y2 = (int(round(float(v))) for v in raw_bb)
-                    if x2 <= x1 or y2 <= y1:
+                    ay = max(0, min(1000, int(round(float(raw_obj["anchor_y"])))))
+                    ty = max(0, min(1000, int(round(float(raw_obj["target_y"])))))
+                    if abs(ay - ty) < 30:
                         err_reason = (
-                            f"Degenerate zero-area bbox [{x1},{y1},{x2},{y2}] "
-                            "(y2<=y1 or x2<=x1) — do NOT extract here; scroll down instead."
+                            f"No-op scroll (|anchor_y={ay} - target_y={ty}| = {abs(ay - ty)} < 30 grid units) "
+                            "— pick an anchor_y further down the screen (e.g. anchor_y>=350, target_y=80) to advance the feed."
                         )
                 except (TypeError, ValueError):
                     pass
