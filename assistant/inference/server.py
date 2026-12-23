@@ -736,7 +736,7 @@ class TranscribeRequest(BaseModel):
 
 
 @app.post("/transcribe")
-async def transcribe_audio(body: TranscribeRequest) -> dict[str, Any]:
+async def transcribe_audio(body: TranscribeRequest) -> Response:
     """Run chunk-level ASR on base64 float32 PCM audio.
 
     The audio should be mono, float32 little-endian PCM samples encoded in base64.
@@ -749,18 +749,56 @@ async def transcribe_audio(body: TranscribeRequest) -> dict[str, Any]:
     svc: TranscriptionService = app.state.transcription_service
 
     if body.model_type is not None and body.model_type not in TRANSCRIPTION_MODELS:
-        return {
-            "status": "error",
-            "error_message": f"Unknown model type: {body.model_type}. "
-            f"Available: {list(TRANSCRIPTION_MODELS.keys())}",
-        }
+        return JSONResponse(
+            {
+                "status": "error",
+                "error_message": f"Unknown model type: {body.model_type}. "
+                f"Available: {list(TRANSCRIPTION_MODELS.keys())}",
+            },
+            status_code=400,
+        )
+
+    if body.sample_rate <= 0:
+        return JSONResponse(
+            {
+                "status": "error",
+                "error_message": f"Invalid sample_rate: {body.sample_rate} (must be positive)",
+            },
+            status_code=400,
+        )
 
     try:
         raw = base64.b64decode(body.audio_b64)
     except Exception:
-        return {"status": "error", "error_message": "Invalid base64 audio data"}
+        return JSONResponse(
+            {"status": "error", "error_message": "Invalid base64 audio data"},
+            status_code=400,
+        )
+
+    if len(raw) % 4 != 0:
+        return JSONResponse(
+            {
+                "status": "error",
+                "error_message": (
+                    f"Invalid float32 PCM byte length ({len(raw)} is not a multiple of 4); "
+                    "expected little-endian float32 PCM"
+                ),
+            },
+            status_code=400,
+        )
 
     audio = np.frombuffer(raw, dtype=np.float32)
+    if not np.isfinite(audio).all():
+        return JSONResponse(
+            {
+                "status": "error",
+                "error_message": (
+                    "Audio contains NaN or Inf values; expected little-endian float32 PCM "
+                    "(not int16 PCM)"
+                ),
+            },
+            status_code=400,
+        )
 
     try:
         result = await asyncio.to_thread(
@@ -771,15 +809,17 @@ async def transcribe_audio(body: TranscribeRequest) -> dict[str, Any]:
         )
     except Exception as exc:
         log.error("Transcription failed: %s", exc, exc_info=True)
-        return {"status": "error", "error_message": str(exc)}
+        return JSONResponse({"status": "error", "error_message": str(exc)})
 
-    return {
-        "status": "success",
-        "text": result.text,
-        "words": [
-            {"word": w.word, "start": w.start, "end": w.end} for w in result.words
-        ],
-    }
+    return JSONResponse(
+        {
+            "status": "success",
+            "text": result.text,
+            "words": [
+                {"word": w.word, "start": w.start, "end": w.end} for w in result.words
+            ],
+        }
+    )
 
 
 class TtsRequest(BaseModel):

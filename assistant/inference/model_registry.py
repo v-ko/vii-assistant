@@ -27,7 +27,12 @@ from assistant.model_configs import (
     MANAGED_MODEL_SPECS,
     get_managed_model_specs,
 )
-from assistant.paths import CACHE_DIR, CONFIG_DIR
+from assistant.paths import (
+    CACHE_DIR,
+    CONFIG_DIR,
+    resolve_legacy_cache_dir,
+    resolve_legacy_config_dir,
+)
 
 log = logging.getLogger(__name__)
 
@@ -180,6 +185,8 @@ class ModelRegistryService:
         *,
         models_dir: Path | str | None = None,
         state_file: Path | str | None = None,
+        legacy_models_dir: Path | str | None = None,
+        legacy_state_file: Path | str | None = None,
         specs: dict[str, dict[str, Any]] | None = None,
         file_downloader: FileDownloader | None = None,
         file_sizes_fetcher: Callable[[str, list[str]], dict[str, int]] | None = None,
@@ -190,6 +197,33 @@ class ModelRegistryService:
             models_dir or env_models_dir or DEFAULT_MODELS_CACHE_DIR
         )
         self._state_file = Path(state_file or DEFAULT_INFERENCE_STATE_FILE)
+
+        # Only auto-migrate from the pre-consolidation `vii-assistant` namespace
+        # when using default (non-overridden) paths, or when explicitly passed.
+        if legacy_models_dir is not None:
+            self._legacy_models_dir: Path | None = Path(legacy_models_dir)
+        elif (
+            models_dir is None
+            and not env_models_dir
+            and not os.environ.get("VII_CACHE_DIR", "").strip()
+        ):
+            candidate = resolve_legacy_cache_dir() / "models"
+            self._legacy_models_dir = (
+                candidate if candidate != self._models_dir else None
+            )
+        else:
+            self._legacy_models_dir = None
+
+        if legacy_state_file is not None:
+            self._legacy_state_file: Path | None = Path(legacy_state_file)
+        elif state_file is None and not os.environ.get("VII_CONFIG_DIR", "").strip():
+            candidate = resolve_legacy_config_dir() / "inference_state.json"
+            self._legacy_state_file = (
+                candidate if candidate != self._state_file else None
+            )
+        else:
+            self._legacy_state_file = None
+
         self._specs: dict[str, dict[str, Any]] = (
             dict(specs) if specs is not None else dict(MANAGED_MODEL_SPECS)
         )
@@ -206,6 +240,7 @@ class ModelRegistryService:
         # Absence of a task key means "no explicit user choice recorded yet", allowing
         # lazy fallback to an already-cached default (e.g. Parakeet provisioned later).
         self._explicit_active_by_task: dict[str, str | None] = {}
+        self._migrate_legacy_models()
         self._load_persisted_state()
 
     @property
@@ -292,11 +327,52 @@ class ModelRegistryService:
             self._save_persisted_state_locked()
         return model_key
 
-    def _load_persisted_state(self) -> None:
-        if not self._state_file.is_file():
+    def _migrate_legacy_models(self) -> None:
+        """Move cached model dirs from pre-consolidation ``~/.cache/vii-assistant/models``."""
+        legacy_dir = self._legacy_models_dir
+        if legacy_dir is None or not legacy_dir.is_dir():
             return
         try:
-            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+            entries = list(legacy_dir.iterdir())
+        except OSError as exc:
+            log.warning("Failed scanning legacy models dir %s: %s", legacy_dir, exc)
+            return
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            dest = self._models_dir / entry.name
+            if dest.exists() or dest.is_symlink():
+                continue
+            try:
+                self._models_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    entry.rename(dest)
+                except OSError:
+                    if entry.is_symlink():
+                        dest.symlink_to(os.readlink(entry))
+                        entry.unlink()
+                    else:
+                        shutil.move(str(entry), str(dest))
+                log.info("Migrated legacy model cache %s -> %s", entry, dest)
+            except OSError as exc:
+                log.warning(
+                    "Failed migrating legacy model cache %s -> %s: %s", entry, dest, exc
+                )
+
+    def _load_persisted_state(self) -> None:
+        source_file = self._state_file
+        migrated_from_legacy = False
+        if not source_file.is_file():
+            if (
+                self._legacy_state_file is not None
+                and self._legacy_state_file.is_file()
+            ):
+                source_file = self._legacy_state_file
+                migrated_from_legacy = True
+            else:
+                return
+        try:
+            raw = json.loads(source_file.read_text(encoding="utf-8"))
             active_map = raw.get("active") if isinstance(raw, dict) else None
             if isinstance(active_map, dict):
                 for task, key in active_map.items():
@@ -308,8 +384,15 @@ class ModelRegistryService:
                         self._explicit_active_by_task[task] = (
                             key if self.is_downloaded(key) else None
                         )
+            if migrated_from_legacy:
+                self._save_persisted_state_locked()
+                log.info(
+                    "Migrated legacy inference state %s -> %s",
+                    source_file,
+                    self._state_file,
+                )
         except Exception as exc:  # noqa: BLE001
-            log.warning("Failed to load inference state %s: %s", self._state_file, exc)
+            log.warning("Failed to load inference state %s: %s", source_file, exc)
 
     def _save_persisted_state_locked(self) -> None:
         payload = {"active": dict(self._explicit_active_by_task)}

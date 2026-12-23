@@ -12,7 +12,15 @@ import sys
 from pathlib import Path
 
 APP_NAMESPACE = "vii"
+LEGACY_APP_NAMESPACE = "vii-assistant"
 APP_DISPLAY_NAME = "Vii"
+
+
+def _resolve_config_dir_for(namespace: str) -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / namespace
+    return Path.home() / ".config" / namespace
 
 
 def resolve_config_dir() -> Path:
@@ -20,10 +28,12 @@ def resolve_config_dir() -> Path:
     override = os.environ.get("VII_CONFIG_DIR", "").strip()
     if override:
         return Path(override).expanduser()
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    if xdg:
-        return Path(xdg).expanduser() / APP_NAMESPACE
-    return Path.home() / ".config" / APP_NAMESPACE
+    return _resolve_config_dir_for(APP_NAMESPACE)
+
+
+def resolve_legacy_config_dir() -> Path:
+    """Return the pre-consolidation config directory (``~/.config/vii-assistant``)."""
+    return _resolve_config_dir_for(LEGACY_APP_NAMESPACE)
 
 
 def resolve_data_dir(platform: str | None = None) -> Path:
@@ -45,23 +55,32 @@ def resolve_data_dir(platform: str | None = None) -> Path:
     return Path.home() / ".local" / "share" / APP_NAMESPACE
 
 
+def _resolve_cache_dir_for(namespace: str, platform: str | None = None) -> Path:
+    plat = platform or sys.platform
+    if plat == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return Path(local_app_data) / namespace / "cache"
+    elif plat == "darwin":
+        return Path.home() / "Library" / "Caches" / namespace
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        if xdg:
+            return Path(xdg).expanduser() / namespace
+    return Path.home() / ".cache" / namespace
+
+
 def resolve_cache_dir(platform: str | None = None) -> Path:
     """Return the cache directory (default ``~/.cache/vii``), honoring ``VII_CACHE_DIR``."""
     override = os.environ.get("VII_CACHE_DIR", "").strip()
     if override:
         return Path(override).expanduser()
-    plat = platform or sys.platform
-    if plat == "win32":
-        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-        if local_app_data:
-            return Path(local_app_data) / APP_NAMESPACE / "cache"
-    elif plat == "darwin":
-        return Path.home() / "Library" / "Caches" / APP_NAMESPACE
-    else:
-        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
-        if xdg:
-            return Path(xdg).expanduser() / APP_NAMESPACE
-    return Path.home() / ".cache" / APP_NAMESPACE
+    return _resolve_cache_dir_for(APP_NAMESPACE, platform=platform)
+
+
+def resolve_legacy_cache_dir(platform: str | None = None) -> Path:
+    """Return the pre-consolidation cache directory (``~/.cache/vii-assistant``)."""
+    return _resolve_cache_dir_for(LEGACY_APP_NAMESPACE, platform=platform)
 
 
 CONFIG_DIR = resolve_config_dir()

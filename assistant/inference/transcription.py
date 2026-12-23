@@ -299,6 +299,7 @@ class ParakeetTranscriber:
 
         while frame_idx < num_frames:
             tokens_this_frame = 0
+            advanced = False
 
             while tokens_this_frame < max_tokens_per_frame:
                 # Get encoder output for current frame
@@ -326,6 +327,7 @@ class ParakeetTranscriber:
                 if token_id == self.BLANK_ID:
                     # Blank: advance by duration (minimum 1)
                     frame_idx += max(1, duration)
+                    advanced = True
                     break
                 else:
                     # Non-blank: emit token
@@ -341,7 +343,12 @@ class ParakeetTranscriber:
                     # TDT: advance by duration after emitting
                     if duration > 0:
                         frame_idx += duration
+                        advanced = True
                         break
+
+            if not advanced:
+                # Hit max_tokens_per_frame with duration=0; force frame advance to prevent infinite loops.
+                frame_idx += 1
 
         return tokens, frame_indices
 
@@ -530,6 +537,7 @@ class SplitParakeetTranscriber:
 
         while frame_idx < num_frames:
             tokens_this_frame = 0
+            advanced = False
             while tokens_this_frame < max_tokens_per_frame:
                 enc_frame = encoder_out[:, :, frame_idx : frame_idx + 1]
                 logits = self._run_joiner(enc_frame, decoder_out)
@@ -543,6 +551,7 @@ class SplitParakeetTranscriber:
 
                 if token_id == self.blank_id:
                     frame_idx += max(1, duration)
+                    advanced = True
                     break
 
                 tokens.append(token_id)
@@ -556,7 +565,12 @@ class SplitParakeetTranscriber:
                 )
                 if duration > 0:
                     frame_idx += duration
+                    advanced = True
                     break
+
+            if not advanced:
+                # Hit max_tokens_per_frame with duration=0; force frame advance to prevent infinite loops.
+                frame_idx += 1
 
         return tokens, frame_indices, frame_durations
 

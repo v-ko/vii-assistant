@@ -20,6 +20,7 @@ from assistant.inference.model_registry import (
 )
 from assistant.inference.server import app as inference_app
 from assistant.inference.transcription import (
+    ParakeetTranscriber,
     SplitParakeetTranscriber,
     load_nemo_tokens_table,
     tokens_and_timestamps_to_words,
@@ -398,3 +399,219 @@ def test_inference_server_asr_models_lifecycle_and_active_routing(
         psy = next(m for m in after["models"] if m["key"] == "transcribepsy2-0.6b-int8")
         assert psy["download_state"] == "not_downloaded"
         assert psy["active"] is False
+
+
+def test_tdt_greedy_decode_terminates_on_zero_duration_and_nan_logits(
+    tmp_path: Path,
+) -> None:
+    """Regression: emitting max_tokens_per_frame with duration=0 (or NaN logits) must advance frame_idx."""
+    # 1. ParakeetTranscriber (fused decoder_joint) with all-NaN logits
+    parakeet = object.__new__(ParakeetTranscriber)
+    fused_calls = 0
+
+    class _NanDecoderJoint:
+        def run(self, _out, inputs):
+            nonlocal fused_calls
+            fused_calls += 1
+            nan_logits = np.full(
+                (
+                    1,
+                    1,
+                    1,
+                    ParakeetTranscriber.VOCAB_SIZE + ParakeetTranscriber.NUM_DURATIONS,
+                ),
+                np.nan,
+                dtype=np.float32,
+            )
+            return (
+                nan_logits,
+                None,
+                inputs["input_states_1"],
+                inputs["input_states_2"],
+            )
+
+    parakeet.decoder_joint = _NanDecoderJoint()
+    enc_out = np.zeros((1, 16, 4), dtype=np.float32)
+    enc_lens = np.array([4], dtype=np.int64)
+    tokens, frame_indices = parakeet._tdt_greedy_decode(enc_out, enc_lens)
+    assert fused_calls == 4 * 10
+    assert len(tokens) == 4 * 10
+    assert frame_indices == [f for f in range(4) for _ in range(10)]
+
+    # 2. SplitParakeetTranscriber with constant non-blank + duration=0 (and NaN logits)
+    vocab = ["<unk>", "▁hi", "<blk>"]
+    blank_id = 2
+    split_calls = 0
+
+    class _DummyEncoder:
+        def get_inputs(self):
+            return [
+                SimpleNamespace(name="audio_signal"),
+                SimpleNamespace(name="length"),
+            ]
+
+        def get_outputs(self):
+            return [
+                SimpleNamespace(name="outputs"),
+                SimpleNamespace(name="encoded_lengths"),
+            ]
+
+        def get_modelmeta(self):
+            return SimpleNamespace(
+                custom_metadata_map={
+                    "subsampling_factor": "8",
+                    "pred_rnn_layers": "2",
+                    "pred_hidden": "4",
+                }
+            )
+
+    class _DummyDecoder:
+        def get_inputs(self):
+            return [
+                SimpleNamespace(name="targets"),
+                SimpleNamespace(name="target_length"),
+                SimpleNamespace(name="s0"),
+                SimpleNamespace(name="s1"),
+            ]
+
+        def get_outputs(self):
+            return [
+                SimpleNamespace(name="outputs"),
+                SimpleNamespace(name="prednet_lengths"),
+                SimpleNamespace(name="next_s0"),
+                SimpleNamespace(name="next_s1"),
+            ]
+
+        def run(self, _out, inputs):
+            return (
+                np.zeros((1, 4, 1), dtype=np.float32),
+                np.array([1], dtype=np.int32),
+                inputs["s0"],
+                inputs["s1"],
+            )
+
+    class _NanJoiner:
+        def get_inputs(self):
+            return [
+                SimpleNamespace(name="encoder_outputs"),
+                SimpleNamespace(name="decoder_outputs"),
+            ]
+
+        def get_outputs(self):
+            return [SimpleNamespace(name="outputs")]
+
+        def run(self, _out, _inputs):
+            nonlocal split_calls
+            split_calls += 1
+            return (np.full((1, 1, 1, len(vocab) + 5), np.nan, dtype=np.float32),)
+
+    split = SplitParakeetTranscriber(
+        model_dir=tmp_path,
+        device="cpu",
+        preprocessor=SimpleNamespace(),
+        encoder=_DummyEncoder(),
+        decoder=_DummyDecoder(),
+        joiner=_NanJoiner(),
+        vocab=vocab,
+        blank_id=blank_id,
+    )
+    toks, f_idx, f_durs = split._tdt_greedy_decode(enc_out, enc_lens)
+    assert split_calls == 4 * 10
+    assert len(toks) == 4 * 10
+    assert f_idx == [f for f in range(4) for _ in range(10)]
+    assert f_durs == [0] * (4 * 10)
+
+
+def test_transcribe_endpoint_rejects_malformed_and_non_finite_audio(
+    tmp_path: Path,
+) -> None:
+    svc = TranscriptionService(device="cpu")
+    with pytest.raises(ValueError, match="non-finite"):
+        svc.transcribe_chunk(np.array([0.0, np.nan, 0.1], dtype=np.float32))
+    with pytest.raises(ValueError, match="sample_rate"):
+        svc.transcribe_chunk(np.zeros(160, dtype=np.float32), sample_rate=0)
+
+    with TestClient(inference_app) as client:
+        # 1. Byte length not divisible by 4 (e.g. odd int16 sample count)
+        bad_len_b64 = base64.b64encode(b"\x00\x01\x02").decode("ascii")
+        r1 = client.post("/transcribe", json={"audio_b64": bad_len_b64})
+        assert r1.status_code == 400
+        assert r1.json()["status"] == "error"
+        assert "multiple of 4" in r1.json()["error_message"]
+
+        # 2. Non-finite float32 payload (e.g. NaN/Inf or int16 bytes mis-sent as float32)
+        nan_audio = np.array([0.0, np.nan, np.inf, -0.5], dtype=np.float32)
+        nan_b64 = base64.b64encode(nan_audio.tobytes()).decode("ascii")
+        r2 = client.post("/transcribe", json={"audio_b64": nan_b64})
+        assert r2.status_code == 400
+        assert r2.json()["status"] == "error"
+        assert "NaN or Inf" in r2.json()["error_message"]
+
+        # 3. Non-positive sample rate
+        ok_b64 = base64.b64encode(np.zeros(160, dtype=np.float32).tobytes()).decode(
+            "ascii"
+        )
+        r3 = client.post("/transcribe", json={"audio_b64": ok_b64, "sample_rate": 0})
+        assert r3.status_code == 400
+        assert r3.json()["status"] == "error"
+        assert "sample_rate" in r3.json()["error_message"]
+
+        # 4. Invalid base64
+        r4 = client.post("/transcribe", json={"audio_b64": "!!!not-base64!!!"})
+        assert r4.status_code == 400
+        assert r4.json()["status"] == "error"
+
+
+def test_model_registry_migrates_legacy_vii_assistant_models_and_state(
+    tmp_path: Path,
+) -> None:
+    """Models & state cached under legacy ~/.cache/vii-assistant migrate to ~/.cache/vii."""
+    import json
+
+    legacy_models = tmp_path / "legacy_cache" / "models"
+    new_models = tmp_path / "new_cache" / "models"
+    legacy_state = tmp_path / "legacy_cfg" / "inference_state.json"
+    new_state = tmp_path / "new_cfg" / "inference_state.json"
+
+    # Populate a regular downloaded model dir, a symlinked model dir, a TTS cache dir, and a dotfile staging dir
+    psy_dir = legacy_models / "transcribepsy2-0.6b-int8"
+    psy_dir.mkdir(parents=True)
+    for fname in ASR_MODEL_SPECS["transcribepsy2-0.6b-int8"]["files"]:
+        (psy_dir / fname).write_bytes(b"weights-data")
+
+    external_parakeet = tmp_path / "external_parakeet"
+    external_parakeet.mkdir()
+    for fname in ASR_MODEL_SPECS["parakeet-tdt-0.6b-v3-int8"]["files"]:
+        (external_parakeet / fname).write_bytes(b"parakeet-data")
+    (legacy_models / "parakeet-tdt-0.6b-v3-int8").symlink_to(external_parakeet)
+
+    (legacy_models / "pocket-tts-onnx").mkdir()
+    (legacy_models / "pocket-tts-onnx" / "manifest.json").write_text("{}")
+    (legacy_models / ".stale.dl.tmp").mkdir()
+
+    legacy_state.parent.mkdir(parents=True)
+    legacy_state.write_text(
+        json.dumps({"active": {"asr": "transcribepsy2-0.6b-int8"}}),
+        encoding="utf-8",
+    )
+
+    reg = ModelRegistryService(
+        models_dir=new_models,
+        state_file=new_state,
+        legacy_models_dir=legacy_models,
+        legacy_state_file=legacy_state,
+        file_downloader=_make_stub_downloader(),
+        file_sizes_fetcher=lambda _repo, _files: {},
+        verify_checksums=False,
+    )
+
+    assert reg.is_downloaded("transcribepsy2-0.6b-int8")
+    assert reg.is_downloaded("parakeet-tdt-0.6b-v3-int8")
+    assert (new_models / "parakeet-tdt-0.6b-v3-int8").is_symlink()
+    assert (new_models / "pocket-tts-onnx" / "manifest.json").is_file()
+    assert not (new_models / ".stale.dl.tmp").exists()
+    assert reg.get_active_model("asr") == "transcribepsy2-0.6b-int8"
+    assert new_state.is_file()
+    assert json.loads(new_state.read_text(encoding="utf-8")) == {
+        "active": {"asr": "transcribepsy2-0.6b-int8"}
+    }

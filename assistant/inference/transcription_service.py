@@ -225,6 +225,12 @@ class TranscriptionService:
         (falling back to DEFAULT_ASR_MODEL_KEY when running without a registry).
         Client code is responsible for chunking long audio and stitching outputs.
         """
+        if sample_rate <= 0:
+            raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+        if not np.isfinite(audio).all():
+            raise ValueError(
+                "Audio contains non-finite (NaN/Inf) samples; expected float32 PCM"
+            )
         with self._infer_lock:
             target = model_type
             if not target:
